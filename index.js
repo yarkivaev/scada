@@ -158,3 +158,16 @@ export { default as executeKubeSeed } from './src/infrastructure/deploy/executeK
 export { default as edgeTelemetryRuntime } from './src/infrastructure/ingest/telemetry/edgeTelemetryRuntime.js';
 export { default as kubeServiceAccount } from './src/infrastructure/management/kubeServiceAccount.js';
 export * from './src/infrastructure/deploy/index.js';
+export { default as plantReadPorts } from './src/application/mcp/plantReadPorts.js';
+export { default as analyticsMcpPort } from './src/application/mcp/analyticsMcpPort.js';
+export { default as analyticsNamespaceNodes } from './src/application/mcp/analyticsNamespaceNodes.js';
+export { default as analyticsTextContent } from './src/application/mcp/analyticsTextContent.js';
+export { modbusFloat } from './src/infrastructure/ingest/mqtt/registerPoint.js';
+export { default as cyclePrior } from './src/infrastructure/persistence/pg/cyclePrior.js';
+export { default as cyclePhaseQuery } from './src/infrastructure/persistence/pg/cyclePhaseQuery.js';
+export { default as operationPrefixes } from './src/application/operationPrefixes.js';
+export { default as cyclePhases } from './src/domain/timeline/cyclePhases.js';
+export { default as cycleTimelineFetch } from './src/application/cycleTimelineFetch.js';
+export { default as textContentCatalog } from './src/application/mcp/textContentCatalog.js';
+export { timelineSegments, measurementBounds, measurementPeaks } from './src/application/timelineMetrics.js';
+export { default as projectPlantShops } from './src/application/projectPlantShops.js';

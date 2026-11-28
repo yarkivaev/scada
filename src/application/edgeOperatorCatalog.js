@@ -3,7 +3,8 @@ import centralOperators from '../infrastructure/operators/centralOperators.js';
 import operatorsSync from '../infrastructure/operators/operatorsSync.js';
 import edgeOperators from '../infrastructure/operators/edgeOperators.js';
 import stateHttpClient from '../infrastructure/http/edge/stateHttpClient.js';
-import operatorRoute from '../infrastructure/http/plant/routes/operatorRoute.js';
+import operatorCatalogView from './operatorCatalogView.js';
+import { centralOperatorsUpdate, edgeOperatorsUpdate } from './siteRuntime/operatorUpdates.js';
 
 const DEFAULT_SYNC_INTERVAL_SEC = 30;
 
@@ -27,19 +28,20 @@ function syncIntervalMs(env) {
  * @example
  *   edgeOperatorCatalog('/api/v1', process.env);
  */
-export default function edgeOperatorCatalog(basePath, env) {
+export default function edgeOperatorCatalog(basePath, env, { update = false, ...extensions } = {}) {
     const cache = operators();
+    const createProvider = update ? edgeOperatorsUpdate : edgeOperators;
+    const createSource = update ? centralOperatorsUpdate : centralOperators;
     const centralUrl = env.CENTRAL_PLANT_URL;
     if (!centralUrl) {
-        const provider = edgeOperators(cache, undefined);
-        return { routes: operatorRoute(basePath, provider), sync: undefined, provider };
+        return { ...operatorCatalogView(basePath, createProvider(cache), extensions), sync: undefined };
     }
     const client = stateHttpClient({
         baseUrl: centralUrl,
         token: env.CENTRAL_PLANT_TOKEN
     });
-    const source = centralOperators(client, basePath);
-    const provider = edgeOperators(cache, source);
+    const source = createSource(client, basePath);
+    const provider = createProvider(cache, source);
     const sync = operatorsSync(source, cache, { intervalMs: syncIntervalMs(env) });
-    return { routes: operatorRoute(basePath, provider), sync, provider };
+    return { ...operatorCatalogView(basePath, provider, extensions), sync };
 }

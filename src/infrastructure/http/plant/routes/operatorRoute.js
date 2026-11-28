@@ -141,3 +141,28 @@ export default function operatorRoute(basePath, provider, logger) {
         })
     ];
 }
+
+function fieldFromBody(parsed, field, validate) {
+    if (!parsed || typeof parsed !== 'object') {
+        throw routeFailure('BAD_REQUEST', 'operator body must be a JSON object', 400);
+    }
+    if (!Object.hasOwn(parsed, field)) {
+        throw routeFailure('BAD_REQUEST', `operator body must include ${field}`, 400);
+    }
+    return { [field]: validate(parsed[field]) };
+}
+
+/** Add a PATCH route for a separately managed operator field. */
+export function operatorFieldRoute(basePath, provider, { field, validate }, logger) {
+    return [route('PATCH', `${basePath}/operators/:id`, async (req, res, params) => {
+        try {
+            const fields = fieldFromBody(JSON.parse(await readBody(req)), field, validate);
+            const updated = await provider.update(params.id, fields);
+            jsonResponse(operatorJson(updated)).send(res);
+        } catch (error) {
+            if (sendKnown(res, error)) { return; }
+            report(logger, `PATCH ${basePath}/operators/${params.id} failed: ${error?.message || 'unknown error'}`, error);
+            sendRouteError(res, error);
+        }
+    })];
+}

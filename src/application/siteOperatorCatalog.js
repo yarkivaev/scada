@@ -1,6 +1,6 @@
 import operatorsFromPg from '../infrastructure/persistence/pg/operators.js';
 import userDecisionsFromPg from '../infrastructure/persistence/pg/userDecisions.js';
-import operatorRoute from '../infrastructure/http/plant/routes/operatorRoute.js';
+import operatorCatalogView from './operatorCatalogView.js';
 import decisionRoute from '../infrastructure/http/plant/routes/decisionRoute.js';
 import edgeOperatorCatalog from './edgeOperatorCatalog.js';
 
@@ -12,15 +12,15 @@ import edgeOperatorCatalog from './edgeOperatorCatalog.js';
  * @param {object} [owners] - machineOwners registry for edge decision proxy
  * @returns {object} routes, provider, decisions
  */
-function centralOperatorRoutes(basePath, sink, owners) {
+function centralOperatorRoutes(basePath, sink, owners, extensions) {
     if (sink.sinkDbProfile !== 'central') {
         return { routes: [], provider: undefined, decisions: undefined };
     }
-    const provider = operatorsFromPg(sink.pool);
+    const { provider, routes } = operatorCatalogView(basePath, operatorsFromPg(sink.pool), extensions);
     const decisions = userDecisionsFromPg(sink.pool);
     return {
         routes: [
-            ...operatorRoute(basePath, provider),
+            ...routes,
             ...decisionRoute(basePath, decisions, owners)
         ],
         provider,
@@ -40,12 +40,13 @@ function centralOperatorRoutes(basePath, sink, owners) {
  * @example
  *   siteOperatorCatalog('/api/v1', sink, process.env, owners);
  */
-export default function siteOperatorCatalog(basePath, sink, env, owners) {
+export default function siteOperatorCatalog(basePath, sink, env, owners, { decorate, ...options } = {}) {
+    const extensions = { ...options, decorate: decorate && ((provider) => { return decorate(provider, sink); }) };
     if (sink.sinkDbProfile === 'central') {
-        return { ...centralOperatorRoutes(basePath, sink, owners), sync: undefined };
+        return { ...centralOperatorRoutes(basePath, sink, owners, extensions), sync: undefined };
     }
     if (sink.sinkDbProfile === 'edge') {
-        const edge = edgeOperatorCatalog(basePath, env);
+        const edge = edgeOperatorCatalog(basePath, env, extensions);
         if (!sink.pool) {
             return { ...edge, decisions: undefined };
         }
