@@ -122,3 +122,19 @@ export function collectorMemoryDeployment(config, node, options) {
         }
     });
 }
+
+/** Turn a chart collector into the single control-managed agent for its node. */
+export function applyControlCollector(collector, agent) {
+    if (!agent.image) { throw new TypeError('Candidate agentImage required when edge control is enabled'); }
+    const originalEnv = Object.fromEntries(Object.entries(collector.env).filter(([name]) => { return name !== 'COLLECTOR_MANIFEST'; }));
+    const env = { ...originalEnv, ...agent.env };
+    for (const [name, field] of [['COLLECTOR_CONTROL_USERNAME', 'authUsernameKey'], ['COLLECTOR_CONTROL_PASSWORD', 'authPasswordKey']]) {
+        env[name] = { valueFrom: { secretKeyRef: { name: agent.authSecret, key: agent[field] ?? name } } };
+    }
+    return withCollectorScratch({
+        ...collector, image: agent.image, startupProbe: agent.startupProbe, ...(agent.resources && { resources: agent.resources }), env,
+        envFrom: [...(collector.envFrom ?? []), { secretRef: { name: agent.deliverySecret } }],
+        volumeMounts: [...(collector.volumeMounts ?? []), { name: 'control-tls', mountPath: '/tls', readOnly: true }],
+        volumes: [...(collector.volumes ?? []), { name: 'control-tls', secret: { secretName: agent.tlsSecret } }]
+    });
+}

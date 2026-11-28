@@ -6,3 +6,5 @@ export { default as hmiReconcile } from './hmiReconcile.js';
 export { default as hmiRuntime } from './hmiRuntime.js';
 export { default as mdmeshClient } from './mdmeshClient.js';
 export { default as hmiPlan } from './hmiPlan.js';
+export { default as mdmeshServerRelease } from './mdmeshServerRelease.js';
+export { default as bootstrapMdmeshCredentials } from './bootstrapMdmeshCredentials.js';

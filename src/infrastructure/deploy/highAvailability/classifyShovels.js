@@ -1,0 +1,70 @@
+/**
+ * Classification shovels from the live classify-record.
+ *
+ * The home group's queue moves to the owner's broker while
+ * `active` is not home. A home owner has no shovel.
+ *
+ * {{{
+ * shovelsFor({ mix: { active: 'beta' } }, brokers, central, rules)
+ * }}}
+ */
+import { reconcileRabbitmqShovels } from '../../messaging/rabbitmq/reconcile.js';
+
+function guest(uri) {
+    const parsed = new URL(uri);
+    if (parsed.username) { return uri; }
+    parsed.username = 'guest';
+    parsed.password = 'guest';
+    return parsed.toString().replace(/\/$/u, '');
+}
+function assertEdge(uri, central) {
+    const { host } = new URL(uri);
+    if (host === new URL(central).host) { throw new TypeError(`Classification shovel must stay off the central broker ${host}`); }
+    return uri;
+}
+function homeOf(group, rules) {
+    const rule = rules.groups.find(({ id }) => { return id === group; });
+    if (!rule) { throw new TypeError(`Unknown classify group ${group}`); }
+    return rule.home ?? rule.preference[0];
+}
+function ownerOf(row) {
+    return row?.pending ?? row?.active;
+}
+
+/** Task holders from the pending owner, else classify-record.active. */
+export function holdersFrom(record) {
+    return Object.fromEntries(Object.entries(record).flatMap(([group, row]) => {
+        const owner = ownerOf(row);
+        return owner ? [[`classify/${group}`, owner]] : [];
+    }));
+}
+function shovel(group, home, owner, brokers, { central, prefix }) {
+    const source = brokers[home];
+    const destination = brokers[owner];
+    if (!source || !destination) { throw new TypeError(`Missing broker for ${group}`); }
+    assertEdge(source, central);
+    assertEdge(destination, central);
+    return { vhost: '/', component: 'shovel', name: `classify-${group}-to-${owner}`, value: {
+        'src-protocol': 'amqp091', 'src-uri': guest(source), 'src-queue': prefix + group,
+        'dest-protocol': 'amqp091', 'dest-uri': guest(destination), 'dest-queue': prefix + group,
+        'reconnect-delay': 30, 'dest-publish-properties': { 'delivery_mode': 2 }
+    } };
+}
+/** Edge-to-edge classify shovels for groups whose queue owner is not home. */
+export function shovelsFor(record, brokers, central, rules) {
+    return Object.entries(record).flatMap(([group, row]) => {
+        const owner = ownerOf(row);
+        if (!owner) { return []; }
+        const home = homeOf(group, rules);
+        return owner === home ? [] : [shovel(group, home, owner, brokers, { central, prefix: rules.mesh.groupQueuePrefix })];
+    });
+}
+function belongs(row, uri) {
+    return uri && new URL(row.value['src-uri']).host === new URL(uri).host;
+}
+/** Reconcile home-owned classification shovels on this broker. */
+export function applyShovels(record, brokers, options, rules) {
+    const desired = shovelsFor(record, brokers, options.central, rules).filter((row) => { return belongs(row, brokers[options.nodeId]); });
+    return reconcileRabbitmqShovels(desired, { ...options, vhost: options.vhost || '/',
+        ownsShovel(row) { return /^classify-/u.test(row.name); } });
+}
