@@ -1,5 +1,5 @@
 export { collectorDeployment, deploymentContext, peerNodePort, retiredDeployments, stageFor } from '../../application/deploy/deploymentPlan.js';
-export { collectorControlDeployment, deploymentResources, etcdMembership, versionedControlCatalog } from '../../application/deploy/controlPlan.js';
+export { collectorControlDeployment, collectorMemoryDeployment, withCollectorScratch, deploymentResources, etcdMembership, versionedControlCatalog } from '../../application/deploy/controlPlan.js';
 export { default as executeStagedDeployment } from './executeStagedDeployment.js';
 export { default as executeChartDeployment } from './executeChartDeployment.js';
 export { requireWorkloadEnvironment, validateDeploymentEvidence, verifyPostgresReadiness, waitForJob } from './deploymentChecks.js';
@@ -27,3 +27,10 @@ export { default as verifyPeerBrokerPerimeter } from './verifyPeerBrokerPerimete
 export { default as preflightKubeStorage } from './preflightKubeStorage.js';
 export { default as applyWhenChanged } from './applyWhenChanged.js';
 export { default as prepareKubePrerequisites } from './prepareKubePrerequisites.js';
+export { default as readDeploymentDocument } from '../../application/deploy/readDeploymentDocument.js';
+export { appendReplicaTopology, replicaShovels } from './brokerReplicaTopology.js';
+export { default as compileDeploymentHooks } from './compileDeploymentHooks.js';
+export { default as stagedStoragePreflight } from './stagedStoragePreflight.js';
+export { default as validateStagedDeploymentEvidence } from './validateStagedDeploymentEvidence.js';
+export { default as controlPlacement } from '../../application/deploy/controlPlacement.js';
+export { default as buildDeploymentStages } from './buildDeploymentStages.js';
