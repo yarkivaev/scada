@@ -1,6 +1,6 @@
 {
   "name": "@yarkivaev/scada",
-  "version": "2.18.0",
+  "version": "2.19.0",
   "description": "SCADA domain objects, state persistence, and plant monitoring",
   "repository": {
     "type": "git",
@@ -23,7 +23,9 @@
     "./control": "./src/application/control/index.js",
     "./mdmesh": "./src/infrastructure/mdmesh/index.js",
     "./deployment": "./src/infrastructure/deploy/index.js",
-    "./deployment/high-availability": "./src/infrastructure/deploy/highAvailability/index.js"
+    "./deployment/high-availability": "./src/infrastructure/deploy/highAvailability/index.js",
+    "./site/runtime": "./src/application/siteRuntime/index.js",
+    "./http/site-access": "./src/infrastructure/http/edge/siteAccess.js"
   },
   "bin": {
     "modbus-to-mqtt": "./src/bin/modbus-to-mqtt.js",

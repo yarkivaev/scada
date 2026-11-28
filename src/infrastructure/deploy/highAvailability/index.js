@@ -12,3 +12,4 @@ export { acceptEpoch, admitWriter, applyReplica, readyToLead, restored } from '.
 export { default as runHistoryReceiver, segmentCollector } from './historyReceiver.js';
 export { fromPool as replicaWatermarkFromPool, watermark as replicaWatermark } from './historyWatermark.js';
 export { default as segmentAdmit, grantedEpoch } from './segmentAdmit.js';
+export { default as configuredBrokerReconciliation } from './configuredBrokerReconciliation.js';

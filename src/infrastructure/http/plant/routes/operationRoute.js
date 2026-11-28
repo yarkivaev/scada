@@ -5,16 +5,7 @@ import operationWrites from './operationWrites.js';
 import httpOperations from '../../../messaging/ownership/httpOperations.js';
 import { jsonResponse, route, sendRouteError } from '@yarkivaev/simple-server';
 
-function parseRange(query) {
-    const range = {};
-    if (query.from) {
-        range.from = new Date(query.from);
-    }
-    if (query.to) {
-        range.to = new Date(query.to);
-    }
-    return range;
-}
+import { operationRange } from './machineOperationList.js';
 
 function resolveKinds(query) {
     if (query.kinds) {
@@ -45,7 +36,7 @@ async function listLocal(plant, machineId, query) {
     const rows = await plant.operations.listForMachine(
         machineId,
         resolveKinds(query),
-        parseRange(query)
+        operationRange(query)
     );
     return { items: rows.map(operationJson) };
 }

@@ -8,3 +8,6 @@ export { default as mdmeshClient } from './mdmeshClient.js';
 export { default as hmiPlan } from './hmiPlan.js';
 export { default as mdmeshServerRelease } from './mdmeshServerRelease.js';
 export { default as bootstrapMdmeshCredentials } from './bootstrapMdmeshCredentials.js';
+export { default as adminReconciliation } from './adminReconciliation.js';
+export { default as controllerOperation } from './controllerOperation.js';
+export { default as publishApk } from './publishApk.js';

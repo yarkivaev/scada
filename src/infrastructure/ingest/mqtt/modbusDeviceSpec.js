@@ -1,3 +1,7 @@
+import serialLine from '../../streams/serialLine.js';
+
+export { serialLine as parseModbusLineFormat };
+
 /**
  * Parses Modbus device connection specs from MODBUS_DEVICES entries.
  *
@@ -8,33 +12,6 @@
  * parseModbusDeviceSpec('cooling-1:rtu:/dev/ttyUSB0:9600:8N1:1');
  * parseModbusDeviceSpec('m-2:192.0.2.11:502');
  */
-
-/**
- * Parses serial line format such as 8N1 into modbus-serial options.
- *
- * @param {string} line - Data bits, parity letter, stop bits (e.g. 8N1)
- * @returns {object} dataBits, parity, stopBits
- */
-export function parseModbusLineFormat(line) {
-  if (typeof line !== 'string' || line.length !== 3) {
-    throw new Error(`Serial line format must be three characters such as 8N1, got: ${line}`);
-  }
-  const dataBits = parseInt(line.charAt(0), 10);
-  const parityLetter = line.charAt(1).toUpperCase();
-  const stopBits = parseInt(line.charAt(2), 10);
-  let parity = '';
-  if (parityLetter === 'N') {
-    parity = 'none';
-  } else if (parityLetter === 'E') {
-    parity = 'even';
-  } else if (parityLetter === 'O') {
-    parity = 'odd';
-  }
-  if (parity.length === 0 || Number.isNaN(dataBits) || Number.isNaN(stopBits)) {
-    throw new Error(`Serial line format must be such as 8N1, got: ${line}`);
-  }
-  return { dataBits, parity, stopBits };
-}
 
 /**
  * Parses RTU device spec parts into connection parameters.
@@ -65,7 +42,7 @@ function parseRtuDeviceSpec(spec, parts) {
     serial: {
       baudRate,
       slaveId,
-      ...parseModbusLineFormat(line)
+      ...serialLine(line)
     }
   };
 }

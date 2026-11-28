@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-function hash(input) {
+export function mdmeshPasswordHash(input) {
     return createHash('sha1').update(`${createHash('md5').update(input).digest('hex').toUpperCase()}5YdSYHyg2U`).digest('hex');
 }
 
@@ -13,9 +13,9 @@ function connectionSecret(name, namespace, declared) {
     const monitor = password();
     const values = {
         DB_USER: 'mdmesh', DB_PASSWORD: password(), HASH_SECRET: randomBytes(32).toString('hex'), JWT_SECRET: randomBytes(64).toString('hex'),
-        ADMIN_PASSWORD: admin, ADMIN_PASSWORD_HASH: hash(admin), ADMIN_RESET_TOKEN: randomBytes(20).toString('hex'),
-        API_LOGIN: 'hmi-controller', API_PASSWORD: api, API_PASSWORD_HASH: hash(api),
-        MONITOR_LOGIN: 'hmi-monitor', MONITOR_PASSWORD: monitor, MONITOR_PASSWORD_HASH: hash(monitor), CONTROL_TOKEN: password()
+        ADMIN_PASSWORD: admin, ADMIN_PASSWORD_HASH: mdmeshPasswordHash(admin), ADMIN_RESET_TOKEN: randomBytes(20).toString('hex'),
+        API_LOGIN: 'hmi-controller', API_PASSWORD: api, API_PASSWORD_HASH: mdmeshPasswordHash(api),
+        MONITOR_LOGIN: 'hmi-monitor', MONITOR_PASSWORD: monitor, MONITOR_PASSWORD_HASH: mdmeshPasswordHash(monitor), CONTROL_TOKEN: password()
     };
     return { apiVersion: 'v1', kind: 'Secret', metadata: { name, namespace }, type: 'Opaque',
         data: Object.fromEntries(Object.entries(values).map(([key, value]) => { return [key, Buffer.from(value).toString('base64')]; })) };
