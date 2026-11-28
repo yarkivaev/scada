@@ -8,8 +8,11 @@
  * openClassify(ctx)
  * }}}
  */
-import { deploymentPatch, reconcileDeployments, reconcileStoredChoice, serveReconciliation } from '@yarkivaev/scada/deployment';
-import { jsonAssignments } from '@yarkivaev/scada/control';
+import deploymentPatch from '../deploymentPatch.js';
+import reconcileDeployments from '../reconcileDeployments.js';
+import reconcileStoredChoice from '../../../application/control/reconcileStoredChoice.js';
+import serveReconciliation from '../../management/serveReconciliation.js';
+import jsonAssignments from '../../../application/control/jsonAssignments.js';
 import { decide, groupAck, permit, prepared, writers } from './classifyGate.js';
 import { stamp, tagged } from './classifyWatermark.js';
 

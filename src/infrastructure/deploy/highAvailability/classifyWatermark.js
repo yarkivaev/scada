@@ -6,7 +6,7 @@
  * }}}
  */
 
-import { jsonAssignments } from '@yarkivaev/scada/control';
+import jsonAssignments from '../../../application/control/jsonAssignments.js';
 
 async function fetchWatermark(url) {
     if (!url) { return undefined; }

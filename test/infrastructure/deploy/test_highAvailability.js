@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { brokerOwnership, classifierFederation, compileClassifierRules, federationOwnership, reconciliationBundle, shovelsFor } from '../../../src/infrastructure/deploy/highAvailability/index.js';
 
 const rules = {
@@ -47,14 +52,22 @@ describe('declarative high-availability reconciliation', function() {
         assert.equal(owns.ownsShovel({ name: 'new-to-archive', value: { 'src-queue': 'foreign' } }), false);
     });
 
-    it('ships only relative dependencies present in the old-image mount', function() {
+    it('loads the mounted entrypoint without an installed SCADA package', function() {
         const { files } = reconciliationBundle(rules, { apply: true, catalogSecret: 'fixture' });
         assert.deepEqual(JSON.parse(files['rules.json']), rules);
-        const scripts = Object.entries(files).filter(([name]) => { return name.endsWith('.js'); });
-        for (const [name, body] of scripts) {
-            for (const { groups } of body.matchAll(/from '\.\/(?<dependency>[^']+\.js)'/gu)) {
-                assert.ok(files[groups.dependency], `${name} requires unmounted dependency ${groups.dependency}`);
+        const mount = mkdtempSync(join(tmpdir(), 'controller-mount-'));
+        try {
+            writeFileSync(join(mount, 'package.json'), '{"type":"module"}');
+            for (const [name, body] of Object.entries(files)) {
+                assert.ok(/^[\w.-]+$/u.test(name), `${name} is not a flat ConfigMap key`);
+                writeFileSync(join(mount, name), body);
             }
+            const entry = pathToFileURL(join(mount, 'catalogReconciler.js'));
+            execFileSync(process.execPath, ['--input-type=module', '-'], {
+                input: `import ${JSON.stringify(entry.href)}`, env: { ...process.env, NODE_OPTIONS: '' }, stdio: 'pipe'
+            });
+        } finally {
+            rmSync(mount, { recursive: true, force: true });
         }
     });
 });

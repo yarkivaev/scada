@@ -9,13 +9,15 @@
  * withCatalog(store, { version: 'v', nodes: [], tasks: [] })
  * }}}
  */
-import fs, { realpathSync } from 'node:fs';
+import fs, { existsSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { clientFromEnv, controller, controlStore } from '@yarkivaev/scada/control';
+import { clientFromEnv } from '../../../application/control/controlClient.js';
+import controller from '../../../application/control/controller.js';
+import controlStore from '../../../application/control/controlStore.js';
 import { visible } from './classifyGate.js';
 import { openClassify } from './classifyLoop.js';
 import { classifierFederation, federationOwnership } from './classifyFederation.js';
-import { reconcileRabbitmqFederation } from '@yarkivaev/scada/rabbitmq/reconcile';
+import { reconcileRabbitmqFederation } from '../../messaging/rabbitmq/reconcile.js';
 import { applyShovels } from './classifyShovels.js';
 
 /** Collector tasks only. A classification adapter must not reach a collector. */
@@ -54,6 +56,6 @@ function start() {
     for (const signal of ['SIGTERM', 'SIGINT']) { process.once(signal, () => { void host.stop(); gate.stop(); }); }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
     try { start(); } catch (error) { process.stderr.write(`catalog reconciler: ${error.name}\n`); process.exitCode = 1; }
 }

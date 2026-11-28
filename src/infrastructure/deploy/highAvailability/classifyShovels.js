@@ -8,7 +8,7 @@
  * shovelsFor({ mix: { active: 'beta' } }, brokers, central, rules)
  * }}}
  */
-import { reconcileRabbitmqShovels } from '@yarkivaev/scada/rabbitmq/reconcile';
+import { reconcileRabbitmqShovels } from '../../messaging/rabbitmq/reconcile.js';
 
 function guest(uri) {
     const parsed = new URL(uri);
