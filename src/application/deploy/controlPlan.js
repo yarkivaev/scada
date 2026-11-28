@@ -40,15 +40,15 @@ function recoveryTimeout(value = 900000) {
     return value;
 }
 
-function agentCapacity(config, node) {
+function agentCapacity(config, node, limits, extra = {}) {
     if (node.agent !== undefined && (!node.agent || typeof node.agent !== 'object' || Array.isArray(node.agent))) {
         throw new TypeError('Invalid collector capacity');
     }
     const result = {
-        storage: config.agentStorage, spoolMaxBytes: config.spoolMaxBytes, spoolMaxRecords: config.spoolMaxRecords,
+        ...extra, ...Object.fromEntries(limits.map((key) => { return [key, config[key]]; })),
         recoveryTimeoutMs: config.recoveryTimeoutMs, resources: config.agentResources, ...node.agent
     };
-    for (const key of ['spoolMaxBytes', 'spoolMaxRecords']) {
+    for (const key of limits) {
         if (!Number.isSafeInteger(result[key]) || result[key] < 1) { throw new TypeError(`Invalid collector ${key}`); }
     }
     deploymentResources(result.resources);
@@ -70,7 +70,7 @@ function collectorStartupProbe(timeout) {
 
 /** Render the standard SCADA collector agent runtime with caller-provided credential references. */
 export function collectorControlDeployment(config, node, { endpoints, brokerEndpoints, hostDevices, deliverySecret, renderDeployment = false }) {
-    const capacity = agentCapacity(config, node);
+    const capacity = agentCapacity(config, node, ['spoolMaxBytes', 'spoolMaxRecords'], { storage: config.agentStorage });
     const recoveryMs = recoveryTimeout(capacity.recoveryTimeoutMs);
     return {
         nodeId: node.id, renderDeployment, image: config.agentImage,
@@ -90,4 +90,35 @@ export function collectorControlDeployment(config, node, { endpoints, brokerEndp
             COLLECTOR_SPOOL_MAX_BYTES: String(capacity.spoolMaxBytes), COLLECTOR_SPOOL_MAX_RECORDS: String(capacity.spoolMaxRecords)
         }
     };
+}
+
+/** Mount writable temporary storage in a collector with a read-only root filesystem. */
+export function withCollectorScratch(collector) {
+    return { ...collector, readOnlyRootFilesystem: true,
+        env: { ...collector.env, TMPDIR: '/tmp', XDG_CONFIG_HOME: '/tmp/config' },
+        volumeMounts: [...(collector.volumeMounts ?? []), { name: 'collector-tmp', mountPath: '/tmp' }],
+        volumes: [...(collector.volumes ?? []), { name: 'collector-tmp', emptyDir: { medium: 'Memory', sizeLimit: '64Mi' } }] };
+}
+
+/** Render a control agent using bounded in-memory queues and temporary storage. */
+export function collectorMemoryDeployment(config, node, options) {
+    const { endpoints, brokerEndpoints, hostDevices, deliverySecret, extraEnv = {}, renderDeployment = false } = options;
+    const capacity = agentCapacity(config, node, ['queueMaxBytes', 'queueMaxRecords']);
+    const recoveryMs = recoveryTimeout(capacity.recoveryTimeoutMs);
+    return withCollectorScratch({
+        nodeId: node.id, renderDeployment, image: config.agentImage,
+        tlsSecret: node.clientTlsSecret ?? `${node.id}-control-client`, authSecret: node.authSecret ?? `${node.id}-control-auth`,
+        authUsernameKey: config.authUsernameKey, authPasswordKey: config.authPasswordKey, deliverySecret, resources: capacity.resources,
+        hostDevices, startupProbe: collectorStartupProbe(recoveryMs),
+        env: {
+            ...extraEnv, ...(capacity.heapMb !== undefined && { NODE_OPTIONS: `--max-old-space-size=${capacity.heapMb}` }),
+            COLLECTOR_RECOVERY_TIMEOUT_MS: String(recoveryMs), COLLECTOR_NODE_ID: node.id,
+            COLLECTOR_BROKER_ENDPOINTS: JSON.stringify(brokerEndpoints), COLLECTOR_CONTROL_ENDPOINTS: endpoints,
+            COLLECTOR_CONTROL_PREFIX: config.prefix,
+            COLLECTOR_CONTROL_CA: '/tls/ca.crt', COLLECTOR_CONTROL_CERT: '/tls/tls.crt', COLLECTOR_CONTROL_KEY: '/tls/tls.key',
+            COLLECTOR_HEALTH_HOST: '0.0.0.0', COLLECTOR_HEALTH_PORT: '9091', COLLECTOR_STARTUP_PORT: '9092',
+            COLLECTOR_LIVE_STALE_MS: '2147483647',
+            COLLECTOR_QUEUE_MAX_BYTES: String(capacity.queueMaxBytes), COLLECTOR_QUEUE_MAX_RECORDS: String(capacity.queueMaxRecords)
+        }
+    });
 }

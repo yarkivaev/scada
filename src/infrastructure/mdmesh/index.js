@@ -5,3 +5,4 @@ export { default as hmiMonitor, metrics } from './hmiMonitor.js';
 export { default as hmiReconcile } from './hmiReconcile.js';
 export { default as hmiRuntime } from './hmiRuntime.js';
 export { default as mdmeshClient } from './mdmeshClient.js';
+export { default as hmiPlan } from './hmiPlan.js';

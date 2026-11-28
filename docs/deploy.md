@@ -30,6 +30,28 @@ options. A module can provide a `plan(options)` projection and a
 `deploy(options)` port. Keep installation identifiers, business policies,
 credentials references and domain-specific hooks in the application.
 
+## Deployment phases
+
+`readDeploymentDocument` resolves includes from the document's directory and
+applies a declared phase when a path or file URL ends in `#phase-name`.
+
+```yaml
+deploymentPhase:
+  section: controller
+  selection: selectedPhase
+  fields:
+    - enabled
+controller:
+  enabled: false
+  phases:
+    active:
+      enabled: true
+```
+
+The example keeps the controller disabled by default. Opening
+`deployment.yaml#active` or setting `selectedPhase: active` enables it.
+The loader checks that each phase supplies exactly the declared boolean fields.
+
 ## System document
 
 A server has four parts. Each part is optional.
