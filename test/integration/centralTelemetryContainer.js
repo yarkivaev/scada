@@ -306,7 +306,8 @@ describe('ClickHouse native admission and immutable compact history', function()
         }
     });
     it('starts archive recovery in the actual external-mode site composition without a new source delivery', async function() {
-        const database = await new GenericContainer('postgres:16-alpine').withEnvironment({POSTGRES_PASSWORD:'test'}).withExposedPorts(5432).start();
+        const database = await new GenericContainer('postgres:16-alpine').withEnvironment({ POSTGRES_PASSWORD: 'test' })
+            .withExposedPorts(5432).withWaitStrategy(Wait.forLogMessage('database system is ready to accept connections', 2)).start();
         const adminUrl = `postgresql://postgres:test@${database.getHost()}:${database.getMappedPort(5432)}/postgres`;
         const admin = new pg.Pool({connectionString:adminUrl});
         let site;

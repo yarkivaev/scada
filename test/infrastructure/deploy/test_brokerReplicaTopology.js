@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendReplicaTopology, replicaShovels } from '../../../src/infrastructure/deploy/brokerReplicaTopology.js';
+import { appendBrokerReplicas, appendReplicaTopology, brokerReplicaPlan, replicaShovels } from '../../../src/infrastructure/deploy/brokerReplicaTopology.js';
 
 const pair = {
     leader: 'primary',
@@ -25,6 +25,20 @@ describe('broker replica topology', () => {
     it('refuses a blocked endpoint in either direction', () => {
         const brokers = { ...pair.brokers, secondary: pair.blocked };
         assert.throws(() => { replicaShovels({ ...pair, brokers, streams: [stream] }); }, /blocked broker/u);
+    });
+
+    it('selects publications by broker and keeps the configured vhost on the entire local topology', () => {
+        const source = { ...stream, id: 'readings', source: 'cell.live', keys: ['cell.#'] };
+        const replica = { ...pair, epoch: 7, streams: [source], landings: [{ exchange: 'cell.restore', queue: 'cell.ready', keys: ['#'] }] };
+        const plan = brokerReplicaPlan(replica);
+        assert.deepEqual(plan.ingest, { node: 'secondary', readings: 'cell.records' });
+        assert.deepEqual(plan.restore, { node: 'primary', readings: 'cell.restore' });
+        const result = { queues: [], exchanges: [], bindings: [], parameters: [] };
+        appendBrokerReplicas(result, { node: 'primary', brokers: pair.brokers, blocked: pair.blocked, replicas: [replica], vhost: 'plant' });
+        assert.deepEqual(result.parameters.map(({ name, vhost }) => { return [name, vhost]; }), [['copy-cell-to-secondary', 'plant']]);
+        assert.deepEqual(result.bindings.map(({ source: from, routing_key: key, vhost }) => { return [from, key, vhost]; }),
+            [['cell.restore', '#', 'plant'], ['cell.live', 'cell.#', 'plant']]);
+        assert.throws(() => { brokerReplicaPlan({ ...replica, epoch: 0 }); }, /Writer epoch/u);
     });
 
     it('adds landing and source queues without redeclaring existing resources', () => {

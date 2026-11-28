@@ -1,3 +1,13 @@
+/** AMQP 0-9-1 forwarder with persistent messages, supporting queues and exchanges. */
+export function brokerShovel({ name, sourceUri, queue, destinationUri, exchange, destinationQueue, reconnectDelay, vhost = '/' }) {
+    return { vhost, component: 'shovel', name, value: {
+        'src-protocol': 'amqp091', 'src-uri': sourceUri, 'src-queue': queue,
+        'dest-protocol': 'amqp091', 'dest-uri': destinationUri,
+        ...(destinationQueue === undefined ? { 'dest-exchange': exchange } : { 'dest-queue': destinationQueue }),
+        'reconnect-delay': reconnectDelay, 'dest-publish-properties': { delivery_mode: 2 }
+    } };
+}
+
 /** Builds durable topic exchanges, queues and AMQP 0-9-1 outboxes for one virtual host. */
 export default function rabbitmqDefinitions({ vhost, users = [], permissions = [], exchanges = [],
     queues = [], bindings = [], outboxes = [] }) {
@@ -13,12 +23,8 @@ export default function rabbitmqDefinitions({ vhost, users = [], permissions = [
             return { source, vhost, destination, destination_type: 'queue', routing_key: key, arguments: {} };
         }),
         parameters: outboxes.filter(({ shovel }) => { return shovel; }).map(({ queue, shovel }) => {
-            return { vhost, component: 'shovel', name: shovel.name, value: {
-                'src-protocol': 'amqp091', 'src-uri': shovel.sourceUri, 'src-queue': queue,
-                'dest-protocol': 'amqp091', 'dest-uri': shovel.destinationUri,
-                'dest-exchange': shovel.destinationExchange, 'reconnect-delay': shovel.reconnectDelay,
-                'dest-publish-properties': { delivery_mode: 2 }
-            } };
+            const { name, sourceUri, destinationUri, destinationExchange, reconnectDelay } = shovel;
+            return brokerShovel({ name, vhost, queue, sourceUri, destinationUri, exchange: destinationExchange, reconnectDelay });
         })
     };
 }

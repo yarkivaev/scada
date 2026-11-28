@@ -1,3 +1,5 @@
+export const centralTelemetryVersion = 4;
+
 function keys(value, allowed) {
     if (!value || typeof value !== 'object' || Array.isArray(value)
         || Object.keys(value).some((key) => { return !allowed.includes(key); })) {
@@ -22,20 +24,20 @@ export function centralRule(value, fallback = ruleDefaults) {
     }
     return rule;
 }
-/** Native point storage with a bounded immutable archive. */
-export default function centralPolicy(input = {}) {
-    const config = typeof input === 'string' ? JSON.parse(input) : input;
+function parsePolicy(config, strict = false) {
     keys(config, ['enabled', 'default', 'topics', 'queue', 'queueMaxBytes', 'maxPendingBatches', 'batchSize']);
-    if (config.enabled !== undefined && typeof config.enabled !== 'boolean') { throw new TypeError('Invalid central policy enabled'); }
+    if ((strict || config.enabled !== undefined) && typeof config.enabled !== 'boolean') { throw new TypeError('Invalid central policy enabled'); }
     keys(config.default ?? {}, CENTRAL_RULE_FIELDS);
     const defaults = centralRule(config.default ?? {});
-    if (!Array.isArray(config.topics ?? [])) { throw new TypeError('Invalid central policy topics'); }
+    const entries = config.topics === undefined || (!strict && config.topics === null) ? [] : config.topics;
+    if (!Array.isArray(entries)) { throw new TypeError('Invalid central policy topics'); }
     const topics = new Map();
-    (config.topics ?? []).forEach((entry) => {
+    entries.forEach((entry) => {
         keys(entry, ['topic', ...CENTRAL_RULE_FIELDS]);
         if (typeof entry.topic !== 'string' || !entry.topic || entry.topic.length > 1024
             // eslint-disable-next-line no-control-regex
-            || /[\s\u0000-\u001f\u007f#+*]/u.test(entry.topic) || topics.has(entry.topic)) {
+            || /[\s\u0000-\u001f\u007f#+*]/u.test(entry.topic) || topics.has(entry.topic)
+            || (strict && /[\p{Cc}{}]/u.test(entry.topic))) {
             throw new TypeError('Invalid or duplicate central policy topic');
         }
         topics.set(entry.topic, centralRule(entry, defaults));
@@ -44,8 +46,27 @@ export default function centralPolicy(input = {}) {
     if (typeof queue !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$/u.test(queue) || queue.startsWith('amq.')) {
         throw new TypeError('Invalid central policy queue');
     }
-    return { enabled: config.enabled === true, queue, forTopic(topic) { return topics.get(topic) ?? defaults; },
+    return { enabled: config.enabled === true, defaults, topics, queue,
         queueMaxBytes: positive(config.queueMaxBytes ?? 1073741824, 'queue bytes'),
         maxPendingBatches: positive(config.maxPendingBatches ?? 100000, 'pending batches', 2147483647),
         batchSize: positive(config.batchSize ?? 500, 'batch size', 1000) };
+}
+
+
+function serializedRule({ compactWindowMs, maxGapMs, ...rest }) {
+    return { compactWindowMs, maxGapMs, ...rest };
+}
+
+/** Normalize and validate the policy object serialized into deployment values and collector specs. */
+export function normalizeCentralPolicy(config) {
+    const { enabled, defaults, topics, ...options } = parsePolicy(config, true);
+    return { enabled, default: serializedRule(defaults),
+        topics: [...topics].map(([topic, rule]) => { return { topic, ...serializedRule(rule) }; }), ...options };
+}
+
+/** Native point storage with a bounded immutable archive. */
+export default function centralPolicy(input = {}) {
+    const config = typeof input === 'string' ? JSON.parse(input) : input;
+    const { enabled, defaults, topics, queue, ...limits } = parsePolicy(config);
+    return { enabled, queue, forTopic(topic) { return topics.get(topic) ?? defaults; }, ...limits };
 }
