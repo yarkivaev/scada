@@ -81,3 +81,6 @@ export { configuredSiteAssets } from './configuredSiteAssets.js';
 export { default as configuredBrokerRoutes } from './configuredBrokerRoutes.js';
 export { default as controlPlaneCli } from './controlPlaneCli.js';
 export { default as configuredCollectorChartDeployment } from './configuredCollectorChartDeployment.js';
+export { default as configuredRuntimeArtifacts } from './configuredRuntimeArtifacts.js';
+export { secretEnvironment } from './configuredSiteAssets.js';
+export { default as configuredBundleCapabilities } from './configuredBundleCapabilities.js';
