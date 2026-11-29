@@ -1,5 +1,7 @@
 import deploymentTemplate, { deploymentCondition } from '../../infrastructure/deploy/deploymentTemplate.js';
 import expand from './expand.js';
+import compileCollectorTasks from './compileCollectorTasks.js';
+import { deploymentContext } from './deploymentPlan.js';
 import releases from './releases.js';
 import collectorProcesses from './collectorProcesses.js';
 
@@ -84,6 +86,45 @@ export function collectorConsumerTasks(declarations, cluster, bindings, generati
     return declarations.filter(({ when }) => { return !when || deploymentCondition(when, bindings); }).map(({ id, spec }) => {
         return { taskId: `${cluster}/${id}`, specVersion: 1, generation, spec: { ...deploymentTemplate(spec, bindings), delivery: 'durable' } };
     });
+}
+
+/**
+ * Use the same assignment compiler from rollout, control catalog and collector CLI.
+ * Device projections provide typed specs and stable logical identities.
+ */
+export function configuredCollectorAssignments(policy, collect, validateBindings) {
+    const settings = {
+        rules: policy.adapters, sourceTypes: policy.sourceTypes ?? [], collect,
+        compile(processes, generation) { return compileCollectorTasks(processes, {}, generation); }
+    };
+    const pattern = new RegExp(policy.site.pattern, 'u');
+
+    function devices(document, selection = {}) {
+        return collectorDeviceAssignments(document, selection, settings);
+    }
+
+    function site(document, server, app, generation = 1) {
+        const cluster = server.id;
+        const match = pattern.exec(cluster);
+        if (!match) { throw new TypeError(`Unknown collector site ${cluster}`); }
+        const bindings = deploymentTemplate(policy.site.bindings, { cluster, app, ...match.groups });
+        validateBindings?.(bindings);
+        const consumers = collectorConsumerTasks(policy.consumers, cluster, bindings, generation);
+        const readers = settings.sourceTypes.length ? devices(document, { cluster, generation }) : [];
+        return [...readers, ...consumers];
+    }
+
+    function manifest(document, selection) {
+        const { cluster, stream, adapter, generation } = selection;
+        if (!pattern.test(cluster ?? '') || stream || adapter) { return devices(document, selection); }
+        if (document.edgeControlPlane?.enabled) {
+            throw new TypeError('Control-mode assignments are managed through the declarative control catalog');
+        }
+        const { server, profile } = deploymentContext(document, cluster);
+        return site(document, server, profile.apps.scada, generation);
+    }
+
+    return { devices, site, manifest };
 }
 
 /** Project release mappings with an injected fieldbus point decoder. */

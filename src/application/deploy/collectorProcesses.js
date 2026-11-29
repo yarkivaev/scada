@@ -38,6 +38,7 @@ export default function collectorProcesses(machines, describe, project) {
         });
         return { name: descriptor.name, command: descriptor.command, env: { ...descriptor.env, ...settings.env },
             hostDevices, resources: descriptor.resources,
+            ...(settings.spec === undefined ? {} : { spec: settings.spec, identity: settings.identity }),
             ...(descriptor.image === undefined ? {} : { image: descriptor.image }) };
     });
 }

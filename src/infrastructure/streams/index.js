@@ -18,3 +18,4 @@ export { default as namedSerialDevices } from './namedSerialDevices.js';
 export { default as boundedTextFrames } from './boundedTextFrames.js';
 export { default as windowPublication } from './windowPublication.js';
 export { default as watchCurrentReading } from './watchCurrentReading.js';
+export { default as pollSnapshot } from './pollSnapshot.js';

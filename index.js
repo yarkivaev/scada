@@ -171,3 +171,7 @@ export { default as cycleTimelineFetch } from './src/application/cycleTimelineFe
 export { default as textContentCatalog } from './src/application/mcp/textContentCatalog.js';
 export { timelineSegments, measurementBounds, measurementPeaks } from './src/application/timelineMetrics.js';
 export { default as projectPlantShops } from './src/application/projectPlantShops.js';
+export { default as taggedTimeline } from './src/domain/timeline/taggedTimeline.js';
+export { default as taggedSegment } from './src/domain/timeline/taggedSegment.js';
+export { default as timelineSegment } from './src/domain/timeline/timelineSegment.js';
+export { default as taggedCycleWindows } from './src/domain/timeline/taggedCycleWindows.js';

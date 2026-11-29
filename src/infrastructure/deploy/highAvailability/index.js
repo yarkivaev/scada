@@ -10,6 +10,7 @@ export { reconcileBrokerThroughController } from './reconcileBrokerThroughContro
 export { reconciliationBundle } from './reconciliationBundle.js';
 export { acceptEpoch, admitWriter, applyReplica, readyToLead, restored } from './supervisorReplica.js';
 export { default as runHistoryReceiver, segmentCollector } from './historyReceiver.js';
-export { fromPool as replicaWatermarkFromPool, watermark as replicaWatermark } from './historyWatermark.js';
+export { fromPool as replicaWatermarkFromPool, watermark as replicaWatermark, watermarkRoute as replicaWatermarkRoute } from './historyWatermark.js';
 export { default as segmentAdmit, grantedEpoch } from './segmentAdmit.js';
 export { default as configuredBrokerReconciliation } from './configuredBrokerReconciliation.js';
+export { default as replicaHistoryStore } from './replicaHistoryStore.js';
