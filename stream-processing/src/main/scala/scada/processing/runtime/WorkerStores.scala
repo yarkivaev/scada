@@ -1,10 +1,11 @@
 package scada.processing.runtime
 
-import cats.effect.{IO, Ref}
+import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
 import io.circe.{Decoder, Encoder}
-import io.yarkivaev.streamworker.{Checkpoint, CheckpointStore, StaleOwnership, TaskIdentity}
+import io.yarkivaev.streamworker.{Checkpoint, CheckpointStore, Output, OutputId, ProcessorVersion, StaleOwnership, TaskIdentity}
 import io.yarkivaev.streamworker.postgres.PgCheckpointStore
+import scada.processing.infra.state.StateJournal
 
 object WorkerStores:
   final case class Binding[S, O](store: CheckpointStore[S, O], task: TaskIdentity, ownership: Long)
@@ -41,3 +42,31 @@ object WorkerStores:
                 IO.raiseUnless(current.revision == expectedRevision)(IllegalStateException("Worker checkpoint revision changed")) *>
                   persist(next) *> state.set(next)
       Binding(store, initial.task, owner)
+
+
+  /** Stable receipt metadata for application-owned journal formats. */
+  final case class JournalCursor(runId: String, position: Option[Long], revision: Long, closedThrough: Long)
+      derives Encoder.AsObject, Decoder
+
+  final case class JournalSnapshot[S, O](state: S, pending: Option[O], cursor: Option[JournalCursor], observedThrough: Long)
+
+  /** Restore a local outbox without changing its wire format or replay identity. */
+  def journal[A, S, O](open: Resource[IO, StateJournal[A]], machine: String, source: String,
+      version: ProcessorVersion, publishedThrough: Long)(
+      read: A => JournalSnapshot[S, O], restore: (S, Long) => S, attachCursor: (A, JournalCursor) => A,
+      write: (Checkpoint[S, O], JournalCursor) => Option[A], closedThrough: S => Long
+  ): Resource[IO, Binding[S, O]] =
+    open.evalMap: journal =>
+      for
+        record <- journal.load
+        saved <- IO(read(record))
+        edge = math.max(publishedThrough, math.max(saved.observedThrough, saved.cursor.fold(0L)(_.closedThrough)))
+        cursor <- saved.cursor.fold(IO.randomUUID.map(id => JournalCursor(id.toString, None, 0L, edge)))(IO.pure)
+        task = TaskIdentity(machine, source, cursor.runId)
+        pending = saved.pending.map(value => Output(OutputId(task, cursor.position.getOrElse(0L), 0), value))
+        start = Checkpoint(task, version, cursor.revision, cursor.position, restore(saved.state, edge), pending.toVector)
+        _ <- IO.whenA(saved.cursor.isEmpty && saved.pending.nonEmpty)(journal.save(attachCursor(record, cursor)))
+        binding <- local(start): next =>
+          val receipt = JournalCursor(next.task.runId, next.position, next.revision, closedThrough(next.state))
+          write(next, receipt).fold(IO.unit)(journal.save)
+      yield binding

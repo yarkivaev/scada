@@ -41,3 +41,38 @@ final class WorkerStoresSpec extends CatsEffectSuite:
         assertEquals(saved.state, 2)
         assertEquals(saved.position, Some(7L))
         assertEquals(saved.pendingOutputs, Vector(output))
+
+  test("a legacy journal saves the generated receipt before replay and preserves it on restart"):
+    import cats.effect.Resource
+    import io.circe.{Decoder, Encoder}
+    import java.nio.file.Files
+    import scada.processing.infra.state.StateJournal
+    import WorkerStores.{JournalCursor, JournalSnapshot}
+
+    case class Saved(state: Int, pending: Option[String], cursor: Option[JournalCursor]) derives Encoder.AsObject, Decoder
+    val initial = Saved(4, Some("7"), None)
+    Resource.make(IO.blocking(Files.createTempDirectory("worker-store-test")))(directory =>
+      IO.blocking {
+        Files.deleteIfExists(directory.resolve("state.json"))
+        Files.deleteIfExists(directory.resolve("state.json.lock"))
+        Files.deleteIfExists(directory)
+      }.void
+    ).use: directory =>
+      val journal = StateJournal.open(directory.resolve("state.json").toString, initial)
+      def binding = WorkerStores.journal(journal, "machine-test", "input", version, 10)(
+        saved => JournalSnapshot(saved.state, saved.pending, saved.cursor, 8),
+        (state, edge) => state + edge.toInt,
+        (saved, cursor) => saved.copy(cursor = Some(cursor)),
+        (next, cursor) => Some(Saved(next.state, next.pendingOutputs.headOption.map(_.value), Some(cursor))),
+        _.toLong
+      )
+      for
+        first <- binding.use(bound => bound.store.load(bound.task, bound.ownership))
+        stored <- journal.use(_.load)
+        second <- binding.use(bound => bound.store.load(bound.task, bound.ownership))
+      yield
+        assertEquals(first.state, 14)
+        assertEquals(first.pendingOutputs.map(_.value), Vector("7"))
+        assertEquals(stored.cursor.map(_.runId), Some(first.task.runId))
+        assertEquals(stored.cursor.map(_.closedThrough), Some(10L))
+        assertEquals(first, second)

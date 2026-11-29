@@ -3,6 +3,7 @@ import { brokerClientEnvironment } from './brokerSecurity.js';
 import buildDeploymentStages from './buildDeploymentStages.js';
 import { databaseSecurity } from './databaseSecurity.js';
 import deploymentTemplate from './deploymentTemplate.js';
+import { secretEnvironment as environmentFromSecret } from './configuredSiteAssets.js';
 import { brokerPolicy } from './securityPolicy.js';
 
 function nodeAddress(server, service) {
@@ -84,7 +85,8 @@ function supervisor(state, policy, ports) {
     const machine = deploymentTemplate(policy.supervisor.machineId, { number: cluster.at(-1) });
     const config = ports.supervisorConfig(cluster, Boolean(brokerEnvironment), [machine], policy.supervisor.checkpointUrl);
     const environment = { ...(document.edgeControlPlane && { [policy.supervisor.groupVariable]: machine }),
-        ...deploymentTemplate(policy.supervisorEnvironment, { app }), ...brokerEnvironment };
+        ...deploymentTemplate(policy.supervisorEnvironment ?? {}, { app }),
+        ...environmentFromSecret(app.api.secret, policy.supervisorSecretKeys ?? {}), ...brokerEnvironment };
     return { values: { ...profile.apps.supervisor, ...deploymentTemplate(policy.supervisorValues, { app, image, config, environment }) } };
 }
 
