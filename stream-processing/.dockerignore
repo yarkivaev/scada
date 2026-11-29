@@ -1,0 +1,6 @@
+*
+!target/
+target/*
+!target/scala-3.5.2/
+target/scala-3.5.2/*
+!target/scala-3.5.2/scada-stream-processing.jar

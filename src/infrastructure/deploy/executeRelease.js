@@ -31,6 +31,9 @@ function validate(plan, action) {
         || plan.podsAbsentBeforeApply.some((selector) => {
             return typeof selector !== 'string' || !/^[A-Za-z0-9_./-]+=[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_./-]+=[A-Za-z0-9_.-]+)*$/u.test(selector);
         }))) { throw new Error('podsAbsentBeforeApply requires exact equality label selectors'); }
+    if (plan.transformManifests !== undefined && typeof plan.transformManifests !== 'function') {
+        throw new TypeError('transformManifests must be a function');
+    }
     if (plan.beforeApply !== undefined && typeof plan.beforeApply !== 'function') {
         throw new Error('beforeApply must be a function');
     }
@@ -97,8 +100,9 @@ function applyRelease(plan, action, kube, manifests) {
 }
 
 export function renderRelease(plan, execute = execFileSync) {
-    return execute('helm', ['template', plan.release, plan.chart, '--namespace', plan.namespace, '-f', '-'],
+    const manifests = execute('helm', ['template', plan.release, plan.chart, '--namespace', plan.namespace, '-f', '-'],
         { input: JSON.stringify(plan.values), encoding: 'utf8' });
+    return plan.transformManifests ? plan.transformManifests(manifests) : manifests;
 }
 
 /**
@@ -109,6 +113,7 @@ export function renderRelease(plan, execute = execFileSync) {
  * selector: "app=label" }; callers bind these to the old declarative app. They are
  * removed after preflight and before any writes, with no selected pods remaining.
  * podsAbsentBeforeApply equality selectors must have no pods before any mutation.
+ * transformManifests(manifests) projects the same Helm output for all actions.
  * beforeApply(plan, kube) provides caller-owned live gates; throwing stops writes.
  * afterReady(plan, kube) runs after a successful apply.
  */

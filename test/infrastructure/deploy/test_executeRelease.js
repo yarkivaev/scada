@@ -50,6 +50,20 @@ describe('executeRelease', () => {
         });
     }
 
+    it('uses the projected Helm output in both Kubernetes apply operations', () => {
+        const plan = { ...release(), transformManifests(manifests) {
+            assert.equal(manifests, 'manifests');
+            return 'projected';
+        } };
+        const applied = [];
+        executeRelease(plan, 'apply', (command, args, options) => {
+            if (command === 'helm') { return 'manifests'; }
+            if (args.includes('apply')) { applied.push(options.input); }
+            return '';
+        });
+        assert.deepEqual(applied, ['projected', 'projected']);
+    });
+
     for (const failOn of ['secret/registry', '--dry-run=server', 'statefulset/bus']) {
         it(`stops on a failed ${failOn} without follow-up mutations`, () => {
             const calls = [];

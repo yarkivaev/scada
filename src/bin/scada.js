@@ -16,6 +16,8 @@ const usage = `Usage:
   scada logs COMPONENT --context NAME [--tail LINES]
   scada plan --context NAME
   scada apply --context NAME
+  scada run --dsl PATH --service NAME [-- ARGUMENTS]
+  scada run --dsl PATH --job NAME [-- ARGUMENTS]
 
 Client options: --server URL (or SCADA_SERVER), --output text|json
 Client credential: SCADA_TOKEN
@@ -127,8 +129,11 @@ async function serve(args) {
 
 const args = process.argv.slice(2);
 try {
-    if (args.length === 0 || args.includes('--help') || args[0] === 'help') {
+    if (args.length === 0 || (args[0] !== 'run' && args.includes('--help')) || args[0] === 'help') {
         process.stdout.write(usage);
+    } else if (args[0] === 'run') {
+        const { default: applicationCommand } = await import('../application/runtime/applicationCommand.js');
+        await applicationCommand(args.slice(1));
     } else if (args[0] === 'serve') {
         await serve(args.slice(1));
     } else {
@@ -136,5 +141,5 @@ try {
     }
 } catch (error) {
     process.stderr.write(`scada: ${error.message}\n`);
-    process.exitCode = 1;
+    process.exitCode = Number.isInteger(error.status) && error.status > 0 ? error.status : 1;
 }

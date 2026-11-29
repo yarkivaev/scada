@@ -30,6 +30,12 @@ jobs:
           for file in src/infrastructure/management/kiosk/*.sh; do bash -n "$file"; done
           node --input-type=module --check < src/infrastructure/management/kiosk/listen.mjs.txt
 
+  runtime-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s scripts -p 'test_scada_install_app.py'
+
   stream-processing:
     runs-on: ubuntu-latest
     services:
@@ -80,9 +86,14 @@ jobs:
           SCADA_HISTORY_TEST_STOMP_LOGIN: history_test
           SCADA_HISTORY_TEST_STOMP_PASSCODE: history_test
           SCADA_STREAM_WORKER_TEST_JDBC: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/scada_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-stream-processing-assembly
+          path: stream-processing/target/scala-3.5.2/scada-stream-processing.jar
+          if-no-files-found: error
 
   tag:
-    needs: [check-version, lint, test, control, kiosk-assets, stream-processing]
+    needs: [check-version, lint, test, control, kiosk-assets, runtime-bundle, stream-processing]
     if: needs.check-version.outputs.should_release == 'true'
     uses: yarkivaev/npm-workflows/.github/workflows/tag.yml@main
     with:
@@ -98,3 +109,74 @@ jobs:
     permissions:
       contents: read
       id-token: write
+
+  publish-runtime-images:
+    needs: [check-version, stream-processing, tag, publish]
+    if: github.ref == 'refs/heads/main' && needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      NODE_IMAGE: ghcr.io/${{ github.repository }}-node
+      JVM_IMAGE: ghcr.io/${{ github.repository }}-jvm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify release revision
+        run: |
+          git fetch --no-tags origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$GITHUB_SHA"
+          test "$(node -p "require('./package.json').version")" = "$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: checked-stream-processing-assembly
+          path: stream-processing/target/scala-3.5.2/
+      - name: Build and check runtime images
+        run: |
+          labels=(
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+            --label "org.opencontainers.image.version=$VERSION"
+          )
+          docker build "${labels[@]}" -t "$NODE_IMAGE:$VERSION" .
+          docker build "${labels[@]}" -t "$JVM_IMAGE:$VERSION" -f stream-processing/Dockerfile stream-processing
+          docker run --rm "$NODE_IMAGE:$VERSION" --help
+          docker run --rm --entrypoint scada-install-app "$NODE_IMAGE:$VERSION" --help
+          docker run --rm --entrypoint node "$NODE_IMAGE:$VERSION" --input-type=module -e \
+            "import Database from 'better-sqlite3'; new Database(':memory:').close()"
+          docker run --rm "$JVM_IMAGE:$VERSION" --capabilities
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish image digests
+        run: |
+          push_ref() {
+            local image=$1 output digest
+            output=$(docker push "$image:$VERSION") || return 1
+            printf '%s\n' "$output" >&2
+            digest=$(awk '$2 == "digest:" { print $3 }' <<< "$output")
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              printf 'Expected a registry digest for %s\n' "$image" >&2
+              return 1
+            fi
+            printf '%s@%s\n' "$image" "$digest"
+          }
+          node_ref=$(push_ref "$NODE_IMAGE")
+          jvm_ref=$(push_ref "$JVM_IMAGE")
+          NODE_REF="$node_ref" JVM_REF="$jvm_ref" jq -n \
+            '{version: env.VERSION, revision: env.GITHUB_SHA, node: env.NODE_REF, jvm: env.JVM_REF}' \
+            > scada-runtime-images.json
+          {
+            printf '### SCADA runtime images %s\n\n' "$VERSION"
+            printf -- '- Node image %s\n- JVM image %s\n' "$node_ref" "$jvm_ref"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scada-runtime-images
+          path: scada-runtime-images.json
+          if-no-files-found: error

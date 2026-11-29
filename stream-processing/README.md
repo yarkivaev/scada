@@ -97,9 +97,34 @@ The profile can load a plant-specific machine mode, select a live stream or
 history worker, and define segment annotation and publication policies.
 The engine supplies the shared execution, writer leases and transport.
 
-A plant build pins the SCADA npm package and compiles its processing sources
-with the plant profile. The package includes the exact JARs pinned by version
-and SHA-256 in the two lock files. Both libraries publish independently.
+The shared JRE image starts `ProcessingApp`. Mount the plant profile JAR under
+`/app/profile` and set `SCADA_RUNTIME_PROFILE` to the fully qualified name of
+its public `RuntimeProfile` implementation with a public no-argument
+constructor. An invalid selection fails at startup. When the variable is
+unset, the launcher uses the built-in rules-based worker.
+
+After building the assembly above, build and check the image from the
+repository root:
+
+```sh
+docker build -f stream-processing/Dockerfile -t scada-jvm:local stream-processing
+docker run --rm scada-jvm:local --capabilities
+```
+
+The image defaults to `/app/config/application.conf`. For a profile and
+configuration mounted from local directories, validate the configuration with:
+
+```sh
+docker run --rm \
+  -v "$PWD/profile:/app/profile:ro" \
+  -v "$PWD/config:/app/config:ro" \
+  -e SCADA_RUNTIME_PROFILE=example.WorkshopRuntimeProfile \
+  scada-jvm:local --check /app/config/application.conf
+```
+
+Build the profile against the SCADA version used by the JRE image. The SCADA
+npm package includes the processing sources and the exact JARs pinned by
+version and SHA-256 in the two lock files. Both libraries publish independently.
 [Stream Worker](https://github.com/yarkivaev/stream-worker)
 [Timeline Segmentation](https://github.com/yarkivaev/timeline-segmentation)
 

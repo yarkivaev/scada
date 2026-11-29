@@ -43,7 +43,7 @@ async function brokerFederation(record, rules) {
         central: process.env.CONTROL_CENTRAL_BUS || 'amqp://central.invalid' }, rules);
 }
 
-function start() {
+export function startCatalogController() {
     if (!process.env.CONTROL_NODE_ID || !process.env.CONTROL_CATALOG_FILE) { throw new Error('Catalog reconciler requires a node id and catalog file'); }
     const catalog = JSON.parse(fs.readFileSync(process.env.CONTROL_CATALOG_FILE, 'utf8'));
     const rules = process.env.CONTROL_CLASSIFY_RULES && JSON.parse(fs.readFileSync(process.env.CONTROL_CLASSIFY_RULES, 'utf8'));
@@ -57,5 +57,5 @@ function start() {
 }
 
 if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-    try { start(); } catch (error) { process.stderr.write(`catalog reconciler: ${error.name}\n`); process.exitCode = 1; }
+    try { startCatalogController(); } catch (error) { process.stderr.write(`catalog reconciler: ${error.name}\n`); process.exitCode = 1; }
 }

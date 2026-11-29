@@ -22,6 +22,7 @@ export { default as readDocument } from '../../application/deploy/readDocument.j
 export { default as expand } from '../../application/deploy/expand.js';
 export { deploymentKube, readKube, verifyKubeNode, preserveKubeRestart } from './deploymentKube.js';
 export { default as executeRelease } from './executeRelease.js';
+export { applicationBundle, projectApplicationBundle } from './applicationBundle.js';
 export { default as verifyCollectorCoverage } from './verifyCollectorCoverage.js';
 export { default as verifyPeerBrokerPerimeter } from './verifyPeerBrokerPerimeter.js';
 export { default as preflightKubeStorage } from './preflightKubeStorage.js';
@@ -40,7 +41,7 @@ export { default as clickhouseTelemetryPolicy } from './clickhouseTelemetryPolic
 export { default as compileControlCatalog, matchesDeviceInput, scopeControlSecrets } from '../../application/deploy/compileControlCatalog.js';
 export { default as projectControlPlane } from '../../application/deploy/projectControlPlane.js';
 export { brokerUri, brokerEndpoint, attachBrokerMesh, brokerStreamRoutes, brokerStreamBindings, brokerStreams, brokerPeerOutboxes, brokerOutboxes, brokerShovel, appendBrokerResources, brokerSinkOptions } from './brokerTopology.js';
-export { default as deploymentTemplate } from './deploymentTemplate.js';
+export { default as deploymentTemplate, deploymentCondition } from './deploymentTemplate.js';
 export { default as deploymentRecovery } from './deploymentRecovery.js';
 export { default as kioskDeployment } from '../management/kiosk/kioskDeployment.js';
 export { default as compileCollectorTasks, portableCollectorSpec } from '../../application/deploy/compileCollectorTasks.js';

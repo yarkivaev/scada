@@ -8,8 +8,8 @@ export function historyCapabilities(role, requiredProtocol = historyProtocol) {
     return { role, historyProtocols };
 }
 
-export function capabilityExit(role, requiredProtocol) {
-    if (process.argv.includes('--capabilities')) {
+export function capabilityExit(role, requiredProtocol, argv = process.argv) {
+    if (argv.includes('--capabilities')) {
         process.stdout.write(`${JSON.stringify(historyCapabilities(role, requiredProtocol))}\n`);
         process.exit(0);
     }
