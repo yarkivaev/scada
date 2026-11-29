@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
 
-function capabilities({ image, role, entrypoint, args = [] }, subject, execute) {
+function capabilities({ image, role, entrypoint, args = [], runArgs = [] }, subject, execute) {
     let result;
     try {
         const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000 };
-        const output = execute('docker', ['run', '--rm', '--read-only', '--network=none', '--tmpfs', '/tmp', '--entrypoint', entrypoint, image, ...args], options);
+        const output = execute('docker', ['run', '--rm', '--read-only', '--network=none', '--tmpfs', '/tmp', ...runArgs, '--entrypoint', entrypoint, image, ...args], options);
         result = JSON.parse(String(output));
     } catch {
         throw new Error(`Unable to verify ${subject} ${role} candidate`);

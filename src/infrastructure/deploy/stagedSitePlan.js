@@ -36,7 +36,7 @@ function buildSiteState(context, policy, ports) {
     const controlCatalog = document.edgeControlPlane?.enabled ? ports.catalog(cluster, document) : null;
     const brokerEnvironment = broker && broker.phase !== 'prepare' && brokerClientEnvironment(broker);
     const peers = peerResources(context, policy);
-    const authorizationJob = ports.authorizationJob(target.namespace, app);
+    const authorizationJob = ports.authorizationJob(target.namespace, app, cluster);
     const address = nodeAddress(server, policy.target.address);
     return { ...context, assignments, controlCatalog, brokerEnvironment, nodeAddress: address,
         kiosk: ports.kioskPlan(cluster, address, profile.kiosk),

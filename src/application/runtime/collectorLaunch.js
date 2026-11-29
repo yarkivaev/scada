@@ -3,9 +3,10 @@ import collectorOptions from './collectorOptions.js';
 import controlDeliveryEnvironment from './controlDeliveryEnvironment.js';
 
 /** Run a live or bounded manifest while preserving the same reload path. */
-export async function collectorLaunch(options, registry, manifest, { run = runCollector, env = process.env } = {}) {
+export async function collectorLaunch(options, registry, manifest, { run = runCollector, env = process.env, requireOnce = false } = {}) {
     if (env.COLLECTOR_MANIFEST || env.COLLECTOR_MANIFEST_PATH) { throw new TypeError('Choose DSL or compiled manifest, not both'); }
     const initial = manifest(options);
+    if (requireOnce && initial.execution?.mode !== 'once') { throw new Error('collector jobs require an explicit one-shot task'); }
     if (options.render) {
         for (const { spec } of initial.assignments) {
             // Match runtime validation order and stop on the first invalid assignment.
@@ -23,12 +24,16 @@ export async function collectorLaunch(options, registry, manifest, { run = runCo
 /** Run the collector command with the application's registry and manifest bindings. */
 export async function launchCollectorCommand(argv, {
     registry, manifest, delivery, env = process.env, run = runCollector,
+    requireOnce = false,
     write = (body) => { process.stdout.write(body); }
 }) {
     controlDeliveryEnvironment(env, delivery);
     const adapters = registry();
     if (argv.some((arg) => { return arg.startsWith('--'); })) {
-        const result = await collectorLaunch(collectorOptions(argv), adapters, manifest, { run, env });
+        const result = await collectorLaunch(collectorOptions(argv), adapters, manifest, { run, env, requireOnce });
         if (result) { write(`${JSON.stringify(result, null, 2)}\n`); }
-    } else { await run({ registry: adapters, env, argv }); }
+    } else {
+        if (requireOnce) { throw new Error('collector jobs require explicit DSL selection'); }
+        await run({ registry: adapters, env, argv });
+    }
 }

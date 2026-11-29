@@ -28,3 +28,14 @@ trait RuntimeProfile:
 
 object RuntimeProfile:
   val default: RuntimeProfile = new RuntimeProfile {}
+
+  private[runtime] def load(className: Option[String], loader: ClassLoader): RuntimeProfile =
+    className.fold(default): name =>
+      try
+        Class.forName(name, false, loader).asSubclass(classOf[RuntimeProfile]).getConstructor().newInstance()
+      catch
+        case error @ (_: ReflectiveOperationException | _: ClassCastException | _: LinkageError) =>
+          throw IllegalArgumentException(
+            s"Cannot load SCADA_RUNTIME_PROFILE '$name': expected a RuntimeProfile class with a public no-argument constructor",
+            error
+          )

@@ -15,7 +15,7 @@ export default function configuredCollectorChartDeployment(policy, { chartRoot, 
                 const compiled = plan(cluster, document, security);
                 return { plan: action === 'render' ? publicBrokerPlan(compiled) : compiled, bindings: { security, broker } };
             },
-            preflight(current) { preflight(current, execute); },
+            preflight(current, kube) { preflight(current, execute, kube); },
             afterReady(current, kube) { reconcile(current, kube, broker, execute); }
         });
     };
