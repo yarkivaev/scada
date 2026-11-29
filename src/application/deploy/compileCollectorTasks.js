@@ -22,10 +22,10 @@ function declaredTasks(input, generation) {
 }
 
 /** Compile source-derived descriptors to stable assignments or use explicitly declared identities. */
-export default function compileCollectorTasks(input, { describe, identity }, generation = 1) {
+export default function compileCollectorTasks(input, { describe, identity } = {}, generation = 1) {
     if (!Array.isArray(input)) { return declaredTasks(input, generation); }
     return input.map((process) => {
         const spec = process.spec ? structuredClone(process.spec) : describe(process);
-        return { taskId: `${spec.adapter}:${digest(identity(spec)).slice(0, 20)}`, generation, specVersion: 1, spec };
+        return { taskId: `${spec.adapter}:${digest(process.identity ?? identity(spec)).slice(0, 20)}`, generation, specVersion: 1, spec };
     });
 }

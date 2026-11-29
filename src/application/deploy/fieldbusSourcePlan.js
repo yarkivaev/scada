@@ -1,4 +1,5 @@
 import { parseSerialSource } from './collectorSourcePlan.js';
+import serialLine from '../../infrastructure/streams/serialLine.js';
 
 function registerOrigin(address) {
     const text = new URL(address).searchParams.get('at');
@@ -55,8 +56,7 @@ export function sharedRegisterBus(rows, { label, count }) {
     return { at, count: size, ports };
 }
 
-/** Validate independent raw serial inputs and produce the runtime's device-list ABI. */
-export function rawSerialDeviceList(rows, { label, name }) {
+function rawSerialPorts(rows, label) {
     const ports = rows.map(({ from }) => { return parseSerialSource(from); });
     if (new Set(ports.map(({ path }) => { return path; })).size !== ports.length) {
         throw new Error(`duplicate ${label} port`);
@@ -64,7 +64,21 @@ export function rawSerialDeviceList(rows, { label, name }) {
     if (ports.some(({ slave, query }) => { return slave || query.toString(); })) {
         throw new Error(`${label} serial sources cannot specify a Modbus slave or register range`);
     }
-    return ports.map(({ path, baud, line }, index) => { return `${name(rows[index])}:${path}:${baud}:${line}`; }).join(',');
+    return ports;
+}
+
+/** Validate independent inputs and produce typed serial settings. */
+export function rawSerialDevices(rows, { label, name }) {
+    return rawSerialPorts(rows, label).map(({ path, baud, line }, index) => {
+        const baudRate = Number(baud);
+        if (!Number.isFinite(baudRate) || baudRate <= 0) { throw new Error(`Invalid ${label} baud rate`); }
+        return { name: name(rows[index]), path, baudRate, ...serialLine(line) };
+    });
+}
+
+/** Validate independent raw serial inputs and produce the runtime's device-list ABI. */
+export function rawSerialDeviceList(rows, { label, name }) {
+    return rawSerialPorts(rows, label).map(({ path, baud, line }, index) => { return `${name(rows[index])}:${path}:${baud}:${line}`; }).join(',');
 }
 
 /** Group stream URLs by database endpoint in source order, ignoring URL query selectors. */

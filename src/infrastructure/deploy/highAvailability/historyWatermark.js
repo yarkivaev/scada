@@ -27,8 +27,8 @@ export function watermark(history, pool) {
 }
 
 /** GET /v1/history/watermark for the restored home's classify loop. */
-export function watermarkRoute(history) {
-    return route('GET', '/v1/history/watermark', async (req, res) => {
+export function watermarkRoute(history, basePath = '/v1') {
+    return route('GET', `${basePath}/history/watermark`, async (req, res) => {
         jsonResponse(await watermark(history)).send(res);
     });
 }
