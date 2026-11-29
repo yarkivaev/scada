@@ -14,3 +14,4 @@ export { default as operatorField } from './operatorField.js';
 export { default as reconcileOperationSnapshot } from './operationSnapshot.js';
 export { default as operatorFieldStore, verifyPostgresRelation } from '../../infrastructure/persistence/pg/operatorFieldStore.js';
 export { operatorFieldRoute } from '../../infrastructure/http/plant/routes/operatorRoute.js';
+export { edgeTelemetryReaders, startEdgeMetrics, startInboundOperations } from './edgeIngress.js';

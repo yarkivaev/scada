@@ -33,6 +33,14 @@ function supervisorConfig(policy, text, observationUrl) {
     };
 }
 
+/** Materialize an explicit environment-to-key mapping for a shared Kubernetes Secret. */
+export function secretEnvironment(name, keys) {
+    return Object.fromEntries(Object.entries(keys).map(([variable, mapping]) => {
+        const { key, optional } = typeof mapping === 'string' ? { key: mapping } : mapping;
+        return [variable, { valueFrom: { secretKeyRef: { name, key, ...(optional !== undefined && { optional }) } } }];
+    }));
+}
+
 /** Render concrete site environment, Kubernetes objects and supervisor file assets. */
 export function configuredSiteAssets(settings, base, startupHistoryPolicy) {
     function text(file) { return readFileSync(new URL(file, base), 'utf8'); }
@@ -43,7 +51,9 @@ export function configuredSiteAssets(settings, base, startupHistoryPolicy) {
         siteEnvironment(cluster, app, security) {
             const repairHistoryOnStart = startupHistoryPolicy(app.ingest.stomp.repairHistoryOnStart);
             const bindings = { app, number: cluster.at(-1), repairHistoryOnStart };
-            return databaseEnvironment(deploymentTemplate(settings.apiEnvironment, bindings), security, app.api.secret);
+            const environment = deploymentTemplate(settings.apiEnvironment, bindings);
+            return databaseEnvironment({ ...environment,
+                ...secretEnvironment(app.api.secret, settings.apiSecretKeys ?? {}) }, security, app.api.secret);
         },
         siteObjects(namespace, app) { return deploymentTemplate(settings.apiObjects, { namespace, app }, { text }); }
     };

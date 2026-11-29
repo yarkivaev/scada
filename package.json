@@ -1,6 +1,6 @@
 {
   "name": "@yarkivaev/scada",
-  "version": "2.21.0",
+  "version": "2.22.0",
   "description": "SCADA domain objects, state persistence, and plant monitoring",
   "repository": {
     "type": "git",
@@ -50,6 +50,7 @@
     "@yarkivaev/source-to-sink": "^2.0.1",
     "amqplib": "^0.10.9",
     "better-sqlite3": "^11.0.0",
+    "js-yaml": "4.2.0",
     "modbus-serial": "^8.0.0",
     "mqtt": "^5.0.0",
     "node-opcua": "2.179.0",
