@@ -47,6 +47,27 @@ jobs:
         assert.deepEqual(JSON.parse(result.stdout), ['Fixture room', ['--read-only', 'pond']]);
     });
 
+    it('uses a named configuration with explicit workload overrides', function() {
+        writeFileSync(dsl, `
+modules:
+  - id: sample
+    entry: ./extension.mjs
+configProfiles:
+  shared:
+    room:
+      $export: sample/room
+services:
+  demo:
+    driver: sample/demo
+    profile: shared
+    config:
+      room: Local room
+`);
+        const result = run('--service', 'demo');
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), ['Local room', []]);
+    });
+
     it('requires an explicit, single workload selection', function() {
         const result = run('--service', 'demo', '--job', 'demo');
         assert.equal(result.status, 1);

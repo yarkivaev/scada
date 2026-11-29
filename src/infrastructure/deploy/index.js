@@ -84,3 +84,4 @@ export { default as configuredCollectorChartDeployment } from './configuredColle
 export { default as configuredRuntimeArtifacts } from './configuredRuntimeArtifacts.js';
 export { secretEnvironment } from './configuredSiteAssets.js';
 export { default as configuredBundleCapabilities } from './configuredBundleCapabilities.js';
+export { default as installVerifiedTools } from './installVerifiedTools.js';

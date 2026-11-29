@@ -7,11 +7,13 @@ const identifier = z.string().regex(/^[a-z0-9][a-z0-9-]*$/u);
 const qualified = /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/u;
 const workload = z.strictObject({
     driver: z.string().regex(qualified),
+    profile: identifier.optional(),
     config: z.record(z.string(), z.unknown()).default({}),
     args: z.array(z.string()).default([])
 });
 const runtimeDocument = z.strictObject({
     modules: z.array(z.strictObject({ id: identifier, entry: z.string().min(1) })).default([]),
+    configProfiles: z.record(identifier, z.record(z.string(), z.unknown())).default({}),
     services: z.record(identifier, workload).default({}),
     jobs: z.record(identifier, workload).default({})
 });
@@ -71,13 +73,14 @@ export default async function applicationRuntime(file, { kind, name, args = [] }
     core, env = process.env, write = (body) => { process.stdout.write(body); }
 }) {
     if (!['service', 'job'].includes(kind)) { throw new TypeError('expected service or job'); }
-    const { modules, services, jobs } = runtimeDocument.parse(readDocumentFile(file));
+    const { modules, configProfiles, services, jobs } = runtimeDocument.parse(readDocumentFile(file));
     const declarations = kind === 'service' ? services : jobs;
     if (!Object.hasOwn(declarations, name)) { throw new Error(`unknown ${kind} ${name}`); }
     const selected = declarations[name];
+    if (selected.profile && !Object.hasOwn(configProfiles, selected.profile)) { throw new Error(`unknown configuration profile ${selected.profile}`); }
     const load = moduleResolver(file, moduleEntries(modules), core);
     const driver = await resolveExport(selected.driver, `${kind}s`, load);
     if (typeof driver !== 'function') { throw new TypeError(`driver ${selected.driver} must be a function`); }
-    const config = await configuration(selected.config, load);
+    const config = await configuration({ ...(selected.profile && configProfiles[selected.profile]), ...selected.config }, load);
     return driver({ config, args: [...selected.args, ...args], env, write, file });
 }

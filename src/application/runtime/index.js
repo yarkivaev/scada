@@ -16,3 +16,5 @@ export { default as embeddedCollectors } from './embeddedCollectors.js';
 export { collectorLaunch, launchCollectorCommand } from './collectorLaunch.js';
 export { default as pagedDelivery } from './pagedDelivery.js';
 export { default as runApplication } from './runApplication.js';
+export { default as runCommand } from './runCommand.js';
+export { default as runService } from './runService.js';
