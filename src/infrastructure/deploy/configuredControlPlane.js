@@ -2,6 +2,7 @@ import compileControlCatalog, { matchesDeviceInput, scopeControlSecrets } from '
 import controlReaderSpec from '../../application/deploy/controlReaderSpecs.js';
 import expand from '../../application/deploy/expand.js';
 import projectControlPlane from '../../application/deploy/projectControlPlane.js';
+import { profileDefinitionFor } from '../../application/deploy/releaseNodes.js';
 import { brokerSinkOptions } from './brokerTopology.js';
 import deploymentTemplate from './deploymentTemplate.js';
 import { reconciliationBundle } from './highAvailability/reconciliationBundle.js';
@@ -11,7 +12,7 @@ function serverFor(document, name) {
 }
 
 function historyBindings(expanded, server, policy) {
-    const app = expanded.profiles[server.profile.id].apps.scada;
+    const app = profileDefinitionFor(expanded, server).apps.scada;
     const contracts = app.applicationContracts.filter(({ family }) => { return family === policy.historyFamily; });
     const device = server.id.slice(policy.historyDeviceOffset);
     return contracts.flatMap(({ publisherContracts, key }) => {
@@ -41,7 +42,7 @@ function readerOptions(spec, owner, config, document, { policy, ports }) {
         sinkOptions(exchange) {
             const expanded = expand(document);
             const server = serverFor(expanded, owner);
-            const profile = expanded.profiles[server.profile.id];
+            const profile = profileDefinitionFor(expanded, server);
             return brokerSinkOptions(ports.readerBroker({ ...expanded, edgeControlPlane: config }, server, profile), exchange);
         },
         historyAdapter: policy.historyAdapter,

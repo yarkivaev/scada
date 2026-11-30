@@ -1,5 +1,6 @@
 import expand from './expand.js';
 import { versionedControlCatalog } from './controlPlan.js';
+import { profileDefinitionFor } from './releaseNodes.js';
 
 function readerPolicy(config, node, task, rows, { placement, pinned, oneCopy, matchesInput }) {
     const matched = rows.filter(({ from }) => { return from.includes('://'); }).filter((row) => { return matchesInput(task, row, node); });
@@ -19,7 +20,7 @@ function readerPolicy(config, node, task, rows, { placement, pinned, oneCopy, ma
 
 function nodeTasks(document, expanded, config, node, ports) {
     const server = expanded.servers.find(({ id }) => { return id === node.id; });
-    const profile = expanded.profiles[server.profile.id];
+    const profile = profileDefinitionFor(expanded, server);
     const readers = ports.readers(document, node.id);
     const readerIds = new Set(readers.map(({ taskId }) => { return taskId; }));
     const tasks = ports.assignments(document, server, profile, readers);

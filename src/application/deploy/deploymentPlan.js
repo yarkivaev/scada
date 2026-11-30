@@ -1,13 +1,13 @@
 import { isIP } from 'node:net';
 import expand from './expand.js';
 import { releaseFor } from './releases.js';
-import { serverFor } from './releaseNodes.js';
+import { profileDefinitionFor, serverFor } from './releaseNodes.js';
 
 /** Resolve deployment inputs once for a plant module that builds chart values. */
 export function deploymentContext(document, cluster) {
     const expanded = expand(document);
     const server = serverFor(expanded, cluster);
-    const profile = expanded.profiles[server.profile.id];
+    const profile = profileDefinitionFor(expanded, server);
     return { expanded, server, profile, ...releaseFor(expanded, server) };
 }
 
