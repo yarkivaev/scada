@@ -68,6 +68,36 @@ the declared order and rejects duplicate IDs. Use either `serverIncludes` or
 an inline `servers` list in a document. Both forms replace any server list
 inherited from ordinary `include` files.
 
+Use a shared source catalog and routing document to keep data flows separate
+from server configuration. Include the catalog and routes with the main
+deployment document.
+
+```yaml
+sources:
+  scale:
+    address: mysql://scales.example.invalid:3306/measurements
+routes:
+  reader:
+    objects:
+      - mill
+    fan_in:
+      - source: scale
+        query:
+          unit: 3
+        name: mill/weight
+    publishes:
+      bus:
+        - name: mill/weight
+          contract: weights
+```
+
+A route is keyed by server ID. It can supply `fan_in`, `fan_out`, `objects`,
+`ownership`, and `publishes` keyed by API ID. An input can use `source` to
+reference an address or the existing `from` field. An optional `query` sets
+parameters for that input without changing the catalog entry. Both local
+deployment and control-plane placement use the resolved flows. The loader
+rejects unknown IDs and fields declared both in routes and on a server.
+
 A server has four parts. Each part is optional.
 
 | Part | What it answers |
