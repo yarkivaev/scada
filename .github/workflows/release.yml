@@ -35,6 +35,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest discover -s scripts -p 'test_scada_install_app.py'
+      - run: python3 -m unittest discover -s test/infrastructure/deploy/ci -p 'test_*.py'
+        env:
+          PYTHONPATH: src/infrastructure/deploy/ci
 
   stream-processing:
     runs-on: ubuntu-latest

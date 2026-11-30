@@ -1,6 +1,6 @@
 {
   "name": "@yarkivaev/scada",
-  "version": "2.23.0",
+  "version": "2.24.0",
   "description": "SCADA domain objects, state persistence, and plant monitoring",
   "repository": {
     "type": "git",
@@ -75,6 +75,7 @@
     "db/",
     "stream-processing/src/main/scala/",
     "stream-processing/src/main/resources/",
+    "stream-processing/project/plugins.sbt",
     "stream-processing/vendor/",
     "stream-processing/dependencies/stream-worker.jar",
     "stream-processing/stream-worker.lock",

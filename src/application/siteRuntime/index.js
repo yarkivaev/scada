@@ -16,3 +16,7 @@ export { default as operatorFieldStore, verifyPostgresRelation } from '../../inf
 export { operatorFieldRoute } from '../../infrastructure/http/plant/routes/operatorRoute.js';
 export { edgeTelemetryReaders, startEdgeMetrics, startInboundOperations } from './edgeIngress.js';
 export { default as centralConnections } from './centralConnections.js';
+export { default as startAnalyticsRuntime } from './startAnalyticsRuntime.js';
+export { startEdgeReceivers, edgeHistoryEnvironment } from './edgeIngress.js';
+export { default as backfillOperationPayloads } from './backfillOperationPayloads.js';
+export { default as orderedRows } from '../../infrastructure/persistence/pg/orderedRows.js';
