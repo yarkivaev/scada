@@ -77,7 +77,7 @@ export { default as configuredRuntimeCapabilities } from './configuredRuntimeCap
 export { classificationEnvironment, configuredClassification, configuredSupervisor } from './configuredClassification.js';
 export { default as configuredArchivePlan } from './configuredArchivePlan.js';
 export { default as configuredEtcdInventory } from './configuredEtcdInventory.js';
-export { configuredSiteAssets } from './configuredSiteAssets.js';
+export { configuredSiteAssets, startupHistoryPolicy } from './configuredSiteAssets.js';
 export { default as configuredBrokerRoutes } from './configuredBrokerRoutes.js';
 export { default as controlPlaneCli } from './controlPlaneCli.js';
 export { default as configuredCollectorChartDeployment } from './configuredCollectorChartDeployment.js';
@@ -85,3 +85,4 @@ export { default as configuredRuntimeArtifacts } from './configuredRuntimeArtifa
 export { secretEnvironment } from './configuredSiteAssets.js';
 export { default as configuredBundleCapabilities } from './configuredBundleCapabilities.js';
 export { default as installVerifiedTools } from './installVerifiedTools.js';
+export { branchRevision, checkoutRevision, downloadReleaseArtifact, requireCurrentReleaseRevision, stableImageTag, verifyReleaseArtifact } from './ci/releaseArtifacts.js';

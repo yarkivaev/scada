@@ -2,6 +2,8 @@ import { createClient } from '@clickhouse/client';
 import operationSyncIngest from '../../infrastructure/sync/operationSyncIngest.js';
 import clickhouseMetricsState from '../../infrastructure/persistence/clickhouse/metricsState.js';
 import { withTelemetryState } from '../../infrastructure/persistence/stateDataFromPool.js';
+import embeddedCollectors from '../runtime/embeddedCollectors.js';
+import { historySettings } from './history.js';
 import { orderedMetricsIngest } from './telemetry.js';
 
 async function start(writer) {
@@ -32,4 +34,27 @@ export function edgeTelemetryReaders(env, { readingsTable, createHistory, histor
         localHistory: createHistory && createHistory(client, historyPool()),
         stateData(data, pool) { return withTelemetryState(data, metrics, createHistory ? createHistory(client, pool) : data.history); }
     };
+}
+
+/** Start the core receivers before installation-owned embedded input adapters. */
+export function startEdgeReceivers(env, { operations, metrics }, starters = [], {
+    inbound = startInboundOperations, edgeMetrics = startEdgeMetrics
+} = {}) {
+    return embeddedCollectors(env.COLLECTOR_MODE || undefined, [
+        () => { return inbound(env, operations); },
+        () => { return edgeMetrics(env, metrics); },
+        ...starters
+    ]);
+}
+
+/** Read the history policy and compose the receiver environment before opening storage. */
+export function edgeHistoryEnvironment(env, protocol) {
+    const settings = historySettings(env, protocol);
+    if (!settings) { return { settings }; }
+    if (env.TELEMETRY_BACKEND !== 'clickhouse' || !env.STATE_HTTP_TOKEN) {
+        throw new Error('ClickHouse history requires telemetry backend and STATE_HTTP_TOKEN');
+    }
+    return { settings, env: { ...env,
+        HISTORY_REPLICA_AMQP_URL: env.HISTORY_REPLICA_AMQP_URL || env.HISTORY_AMQP_URL || env.AMQP_URL || undefined
+    } };
 }

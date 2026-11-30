@@ -909,4 +909,96 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         assert.equal(Number(kept.rows[0].n),1,'operator cause was deleted with the identical cuts');
     });
 
+    describe('opt-in metric claim trigger', function () {
+        const bucket = 30000;
+        const time = Math.floor(Date.now() / bucket) * bucket - 60000;
+
+        function workRows(machines) {
+            return pool.query(`SELECT machine,token,from_ms,until_ms,cursor_ms,end_ms FROM history_work
+                WHERE machine=ANY($1::text[]) ORDER BY machine`, [machines]);
+        }
+
+        function mapTopic(topic, machines) {
+            return pool.query(`INSERT INTO history_topics (machine,topic,channel)
+                SELECT machine,$1,'power' FROM unnest($2::text[]) AS machine`, [topic, [...machines].reverse()]);
+        }
+
+        async function installClaimTrigger() {
+            const sql = await readFile(new URL('../../db/migrations/E0027__metric_claim_trigger.sql', import.meta.url), 'utf8');
+            await pool.query(sql);
+        }
+
+        function selectClaimTrigger() {
+            return pool.query(`CREATE OR REPLACE TRIGGER metrics_history AFTER INSERT ON metrics
+                FOR EACH ROW EXECUTE FUNCTION history_from_metric_claim()`);
+        }
+
+        afterEach(async function () {
+            await pool.query(`CREATE OR REPLACE TRIGGER metrics_history AFTER INSERT ON metrics
+                FOR EACH ROW EXECUTE FUNCTION history_from_metric()`);
+        });
+
+        it('migrates installed history separately from selecting the claim policy', async function () {
+            const topic = 'assembly-line/power';
+            const machines = ['assembly-line-a', 'assembly-line-b'];
+            await mapTopic(topic, machines);
+            const sink = metricsSinkFromPool(pool);
+            await sink.write([{ topic, ts: time + 1000, value: 1 }]);
+            const initial = await workRows(machines);
+            await installClaimTrigger();
+            await sink.write([{ topic, ts: time + 2000, value: 2 }]);
+            const defaultPolicy = await workRows(machines);
+            assert.equal(defaultPolicy.rowCount, machines.length);
+            assert(defaultPolicy.rows.every((row, index) => { return row.token !== initial.rows[index].token; }));
+
+            await pool.query(`UPDATE history_work SET cursor_ms=$2,end_ms=$3 WHERE machine=$1`,
+                [machines[0], time + 1000, time + 2000]);
+            await selectClaimTrigger();
+            const installed = await workRows(machines);
+            assert.deepEqual(installed.rows.map((row) => { return row.token; }), defaultPolicy.rows.map((row) => { return row.token; }));
+            assert.equal(installed.rows[0].cursor_ms, String(time + 1000));
+
+            await sink.write([{ topic, ts: time + 3000, value: 3 }]);
+            const advanced = await workRows(machines);
+            assert.notEqual(advanced.rows[0].token, installed.rows[0].token);
+            assert.equal(advanced.rows[1].token, installed.rows[1].token);
+            assert(advanced.rows.every((row) => { return row.cursor_ms === null && row.end_ms === null; }));
+            assert(advanced.rows.every((row) => { return row.until_ms === String(time + 3000); }));
+        });
+
+        it('merges concurrent producers while the history machine lock is held', async function () {
+            const topic = 'packing-line/power';
+            const machines = ['packing-line-a', 'packing-line-b'];
+            await installClaimTrigger();
+            await selectClaimTrigger();
+            await mapTopic(topic, machines);
+            const sink = metricsSinkFromPool(pool);
+            await sink.write([{ topic, ts: time + 1000, value: 1 }]);
+            const baseline = await workRows(machines);
+            const owner = await pool.connect();
+            try {
+                await owner.query('BEGIN');
+                await owner.query("SELECT pg_advisory_xact_lock(hashtextextended('history:' || $1,0))", [machines[0]]);
+                const offsets = [500, 3500, 4500, 5000, 7000];
+                await Promise.all(offsets.map((offset) => {
+                    return pool.query({ text: 'INSERT INTO metrics (topic,ts,value) VALUES ($1,$2,$3)',
+                        values: [topic, new Date(time + offset), offset], query_timeout: 5000 });
+                }));
+            } finally {
+                await owner.query('ROLLBACK');
+                owner.release();
+            }
+            await sink.write([{ topic, ts: time + 7000, value: 99 }, { topic, ts: time - 31 * 86400000, value: 1 }]);
+            const merged = await workRows(machines);
+            assert.equal(merged.rowCount, machines.length);
+            for (const [index, row] of merged.rows.entries()) {
+                assert.equal(row.token, baseline.rows[index].token);
+                assert.equal(row.from_ms, String(time + 500));
+                assert.equal(row.until_ms, String(time + 7000));
+            }
+            const { rows } = await pool.query('SELECT value FROM history_observations WHERE machine=ANY($1::text[]) AND time_ms=$2',
+                [machines, time + 7000]);
+            assert.deepEqual(rows, [{ value: 7000 }, { value: 7000 }]);
+        });
+    });
 });

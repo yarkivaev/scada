@@ -41,15 +41,21 @@ export function secretEnvironment(name, keys) {
     }));
 }
 
+/** Require a concrete startup history repair decision from deployment policy. */
+export function startupHistoryPolicy(value) {
+    if (typeof value !== 'boolean') { throw new TypeError('repairHistoryOnStart must be boolean'); }
+    return value;
+}
+
 /** Render concrete site environment, Kubernetes objects and supervisor file assets. */
-export function configuredSiteAssets(settings, base, startupHistoryPolicy) {
+export function configuredSiteAssets(settings, base, repairPolicy = startupHistoryPolicy) {
     function text(file) { return readFileSync(new URL(file, base), 'utf8'); }
     const observationUrl = configuredObservationUrl(settings.observation);
     return {
         observationUrl,
         supervisorConfig: supervisorConfig(settings.supervisor, text, observationUrl),
         siteEnvironment(cluster, app, security) {
-            const repairHistoryOnStart = startupHistoryPolicy(app.ingest.stomp.repairHistoryOnStart);
+            const repairHistoryOnStart = repairPolicy(app.ingest.stomp.repairHistoryOnStart);
             const bindings = { app, number: cluster.at(-1), repairHistoryOnStart };
             const environment = deploymentTemplate(settings.apiEnvironment, bindings);
             return databaseEnvironment({ ...environment,

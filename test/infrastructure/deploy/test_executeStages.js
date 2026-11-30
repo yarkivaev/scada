@@ -15,6 +15,22 @@ function runner(calls, pods = '') {
     };
 }
 describe('executeStages', () => {
+    it('builds declared chart dependencies once before any affected release is rendered', () => {
+        const calls = [];
+        const plans = stages().map((plan) => { return { ...plan, buildDependencies: true }; });
+        executeStages(plans, 'apply', runner(calls));
+        assert.equal(calls[0], 'helm dependency build --skip-refresh chart');
+        assert.equal(calls.filter((call) => { return call.startsWith('helm dependency '); }).length, 1);
+    });
+    it('stops before rendering any stage when chart dependency preparation fails', () => {
+        const plans = stages();
+        plans[1].buildDependencies = true;
+        assert.throws(() => { executeStages(plans, 'apply', (program, [action]) => {
+            assert.equal(program, 'helm');
+            assert.equal(action, 'dependency');
+            throw new Error('local chart missing');
+        }); }, /local chart missing/u);
+    });
     it('validates legacy adoption before writes and checks SSA only after that stage hands off its fields', () => {
         const calls = []; const adopted = new Set(); const run = runner(calls);
         function ownership(command, args, options) {
