@@ -63,4 +63,42 @@ describe('readDocument', function() {
             'readDocument dropped an included mapping'
         );
     });
+
+    it('loads one server per file in the declared order', function() {
+        const files = {
+            'catalog.yaml': 'servers:\n  - id: spare\nprofiles:\n  edge:\n    enabled: true\n',
+            'servers/line.yaml': 'id: line\nprofile: edge\n',
+            'servers/archive.yaml': 'id: archive\napi: https://archive.example.test\n'
+        };
+        const document = readDocument([
+            'include: catalog.yaml',
+            'serverIncludes:',
+            '  - servers/line.yaml',
+            '  - servers/archive.yaml'
+        ].join('\n'), (name) => { return files[name]; });
+        assert.deepStrictEqual(document, {
+            profiles: { edge: { enabled: true } },
+            servers: [
+                { id: 'line', profile: 'edge' },
+                { id: 'archive', api: 'https://archive.example.test' }
+            ]
+        });
+    });
+
+    it('rejects ambiguous, malformed and duplicate server declarations', function() {
+        const load = () => { return 'id: line\n'; };
+        const includes = 'serverIncludes:\n  - servers/line.yaml\n';
+        assert.throws(() => { readDocument(includes); }, /needs a reader/u);
+        assert.throws(() => { readDocument(`${includes}servers: []\n`, load); }, /inline servers/u);
+        assert.throws(() => { readDocument('serverIncludes: servers/line.yaml', load); }, /list of paths/u);
+        assert.throws(() => { readDocument(includes, () => { return 'profile: edge'; }); }, /servers\/line\.yaml.*server id/u);
+        assert.throws(() => { readDocument(`${includes}  - servers/other.yaml\n`, load); }, /duplicate server id line/u);
+    });
+
+    it('keeps the existing merge rule for ordinary server lists', function() {
+        const document = readDocument('include: catalog.yaml\nservers: []\n', () => {
+            return 'servers:\n  - id: spare\n';
+        });
+        assert.deepStrictEqual(document.servers, []);
+    });
 });
