@@ -54,6 +54,20 @@ The loader checks that each phase supplies exactly the declared boolean fields.
 
 ## System document
 
+For larger deployments, use `serverIncludes` at the top level.
+
+```yaml
+serverIncludes:
+  - servers/line.yaml
+  - servers/archive.yaml
+```
+
+Each path points to a YAML mapping with one server, starting with its `id`. Paths
+are relative to the system document. The loader builds the `servers` list in
+the declared order and rejects duplicate IDs. Use either `serverIncludes` or
+an inline `servers` list in a document. Both forms replace any server list
+inherited from ordinary `include` files.
+
 A server has four parts. Each part is optional.
 
 | Part | What it answers |
