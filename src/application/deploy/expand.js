@@ -2,6 +2,7 @@ import { expandTree, treePaths } from './expandNamespace.js';
 import { expandProfiles } from './expandProfiles.js';
 import { expandServers } from './expandFlows.js';
 import resolveDeploymentRouting from './deploymentRouting.js';
+import projectCollectionRoutes from './projectCollectionRoutes.js';
 import frozen from './frozen.js';
 
 /**
@@ -36,7 +37,7 @@ export default function expand(document) {
     if (!document || typeof document !== 'object' || Array.isArray(document)) {
         throw new Error('system document is empty');
     }
-    const input = resolveDeploymentRouting(document);
+    const input = projectCollectionRoutes(resolveDeploymentRouting(document));
     const namespace = expandTree(input.namespace, input.templates || {});
     const paths = treePaths(namespace);
     const profiles = expandProfiles(input.profiles || {});

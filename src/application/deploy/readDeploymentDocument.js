@@ -1,4 +1,5 @@
 import readDocumentFile, { selectDeploymentPhase } from './readDocumentFile.js';
+import readDocument from './readDocument.js';
 import resolveDeploymentRouting from './deploymentRouting.js';
 
 function fileSelection(file) {
@@ -9,10 +10,33 @@ function fileSelection(file) {
     return fragment < 0 ? { path: file } : { path: file.slice(0, fragment), phase: file.slice(fragment + 1) };
 }
 
+function controlFragments(document, load, parse) {
+    const { fragments, ...controlPlane } = document.controlPlane ?? {};
+    if (fragments === undefined) { return document; }
+    if (!Array.isArray(fragments) || fragments.some((name) => { return typeof name !== 'string' || !name.trim(); })) {
+        throw new TypeError('Control plane fragments must be paths');
+    }
+    for (const name of fragments) {
+        const fragment = parse(load(name), load);
+        const section = fragment?.controlPlane;
+        if (Object.keys(fragment ?? {}).length !== 1 || !section || typeof section !== 'object' || Array.isArray(section)) {
+            throw new TypeError(`Control plane fragment ${name} must declare controlPlane`);
+        }
+        for (const [key, value] of Object.entries(section)) {
+            if (key === 'fragments' || Object.hasOwn(controlPlane, key)) {
+                throw new TypeError(`Duplicate control plane key ${key} in ${name}`);
+            }
+            Object.defineProperty(controlPlane, key, { value, enumerable: true, configurable: true, writable: true });
+        }
+    }
+    return { ...document, controlPlane };
+}
+
 /** A deployment document can declare its phase policy and be opened as path#phase. */
-export default function readDeploymentDocument(file, parse) {
+export default function readDeploymentDocument(file, parse = readDocument) {
     const { path, phase } = fileSelection(file);
-    const { deploymentPhase: policy, ...document } = resolveDeploymentRouting(readDocumentFile(path, parse));
+    const loaded = readDocumentFile(path, (text, load) => { return controlFragments(parse(text, load), load, parse); });
+    const { deploymentPhase: policy, ...document } = resolveDeploymentRouting(loaded);
     if (policy === undefined) {
         if (phase !== undefined) { throw new TypeError('Deployment phase policy is missing'); }
         return document;

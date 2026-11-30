@@ -42,6 +42,12 @@ Module entries are local JS files relative to the declaring runtime document. Th
 
 The release workflow publishes Node.js and JVM images and records their digests alongside the release revision. The Node image includes `scada-install-app URL SHA256 DESTINATION`, which verifies and extracts an application bundle for read-only mounting. The JVM image loads an optional profile JAR with the class named by `SCADA_RUNTIME_PROFILE`. The application selects compatible image and bundle digests in the deployment.
 
+## Collection deployment DSL
+
+A deployment document can declare equipment endpoints in `sources`, logical inputs in `streams`, and assignment policy in `controlPlane.readers`. Each reader refers to one stream through its key or to a list under `streams`. Its ordered `eligible` nodes and requested `copies` guide the controller. The `delivery` map names destinations by stream. Archive destinations can receive readings without joining the set of eligible reader nodes.
+
+`readDeploymentDocument` loads additional `controlPlane.fragments` relative to the root document and rejects duplicate control-plane keys across those files. `resolveCollection` resolves input and delivery references, and `compileNamedControlCatalog` combines placement with adapter specifications supplied by the application. Nodes default to a scheduling capacity of 100 and can select a shared agent resource profile from `controlPlane.deployment.agentProfiles`.
+
 ## Package boundary
 
 SCADA owns the shared collection and processing engines, storage and APIs. Plant applications supply the deployment DSL, device mappings, business rules, routes and HMI. See the [package boundary](docs/architecture/package-boundary.md).
