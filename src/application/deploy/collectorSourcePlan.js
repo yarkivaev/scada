@@ -4,6 +4,7 @@ import compileCollectorTasks from './compileCollectorTasks.js';
 import { deploymentContext } from './deploymentPlan.js';
 import releases from './releases.js';
 import collectorProcesses from './collectorProcesses.js';
+import { profileDefinitionFor } from './releaseNodes.js';
 
 function sourceScheme(from) {
     const text = String(from);
@@ -72,7 +73,7 @@ export function collectorDeviceAssignments(document, selection, { rules, sourceT
     const servers = expanded.servers.filter((server) => { return !cluster || server.id === cluster; });
     if (cluster && !servers.length) { throw new TypeError(`Unknown collector cluster ${cluster}`); }
     return servers.flatMap((server) => {
-        const profile = expanded.profiles[server.profile.id];
+        const profile = profileDefinitionFor(expanded, server);
         const rows = (releases(document, server.id).scada.machines || []).filter((row) => { return accepts(row, selection, rules); });
         const processes = sourceTypes.flatMap(({ schemes, projection }) => {
             return collect[projection](rows.filter((row) => { return schemes.includes(sourceScheme(row.from)); }), profile.apps.scada);

@@ -297,6 +297,28 @@ Profile:
 | `apps.*.url` | app | published address, when the app has one name for the whole profile |
 | `apps.*.nodePort` | app | port on every server of this profile. The host is that server |
 
+A server can override settings of the named profile in its own `profile` block.
+For example, this server uses the shared archive profile and sets its own image
+and frontend address.
+
+```yaml
+id: primary
+profile:
+  id: archive
+  variables:
+    cluster: primary
+  apps:
+    scada:
+      image: example.invalid/plant:2
+    frontend:
+      url: https://primary.example.invalid
+```
+
+Nested maps merge, lists such as `command` and `env` replace the inherited list,
+and a null setting removes an inherited key. Server profile variables keep
+their existing shallow override rules. Top-level server `modules` also keep
+their existing behavior and take precedence when projecting the release.
+
 The document does not choose how many processes run or how they are replicated. The driver does. `apps` are the applications the user adds. Tag catalogs, cycle phases, and reports are not fields of this document.
 
 `releases(document, cluster)` joins the selected server with its profile and returns that scada release plus the other apps of that profile. A `cluster` that matches no `profile.variables.cluster` is an error. Passwords are not fields of this document.

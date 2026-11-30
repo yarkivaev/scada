@@ -59,6 +59,15 @@ export function serverById(document, id) {
     return found;
 }
 
+function namedProfileFor(document, server) {
+    const label = server.profile && server.profile.id;
+    const profile = document.profiles && document.profiles[label];
+    if (!profile) {
+        throw new Error(`system document has no profile ${label}`);
+    }
+    return profile;
+}
+
 /**
  * Reads the cluster a server selects.
  *
@@ -69,11 +78,7 @@ export function serverById(document, id) {
  *   clusterOf({ profiles: { cell: {} } }, { profile: { id: 'cell', variables: { cluster: 'cell' } } });
  */
 export function clusterOf(document, server) {
-    const label = server.profile && server.profile.id;
-    const profile = document.profiles && document.profiles[label];
-    if (!profile) {
-        throw new Error(`system document has no profile ${label}`);
-    }
+    const profile = namedProfileFor(document, server);
     const values = { ...(profile.variables || {}), ...(server.profile.variables || {}) };
     return values.cluster;
 }
@@ -100,8 +105,17 @@ export function serverFor(document, cluster) {
     return found[0];
 }
 
+/** Resolve inline profile settings, leaving server variables and top-level modules to release projection. */
+export function profileDefinitionFor(document, server) {
+    const profile = namedProfileFor(document, server);
+    const overrides = { ...server.profile };
+    delete overrides.id;
+    delete overrides.variables;
+    return Object.keys(overrides).length ? mergeMaps(profile, overrides) : profile;
+}
+
 /**
- * Loads the profile a server names, with server variables overlaid.
+ * Loads the effective release profile, including server variables and modules.
  *
  * @param {object} document - expanded document
  * @param {object} server - selected server
@@ -110,11 +124,7 @@ export function serverFor(document, cluster) {
  *   profileFor({ profiles: { cell: {} } }, { profile: { id: 'cell' } });
  */
 export function profileFor(document, server) {
-    const label = server.profile && server.profile.id;
-    const profile = document.profiles && document.profiles[label];
-    if (!profile) {
-        throw new Error(`system document has no profile ${label}`);
-    }
+    const profile = profileDefinitionFor(document, server);
     const values = { ...(profile.variables || {}), ...(server.profile.variables || {}) };
     return { ...profile, ...(server.modules && { modules: mergeMaps(profile.modules, server.modules) }), variables: values };
 }
