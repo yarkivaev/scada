@@ -16,7 +16,7 @@ function compileCollectors(context, policy, ports) {
     const machines = scada.machines.filter(({ from }) => {
         return !policy.excludedSources.some((prefix) => { return from.startsWith(prefix); });
     });
-    const sources = ports.processes(machines, app);
+    const sources = ports.processes(machines, app, context);
     const initial = sources[0];
     const defaults = initial ? deploymentTemplate(policy.environment, target) : {};
     const environment = Object.fromEntries(Object.entries(defaults).map(([key, value]) => {

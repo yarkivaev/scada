@@ -1,3 +1,5 @@
+import { expandProfiles } from '../../application/deploy/expandProfiles.js';
+import { profileFor } from '../../application/deploy/releaseNodes.js';
 import readDeploymentDocument from '../../application/deploy/readDeploymentDocument.js';
 import centralTelemetryPolicy, { centralTelemetryVersion, normalizeCentralPolicy } from '../ingest/telemetry/centralPolicy.js';
 
@@ -5,7 +7,14 @@ const policyRuntime = { centralTelemetryPolicy, centralTelemetryVersion };
 const metricsAdapters = new Set(['amqp-metrics', 'mqtt-metrics', 'amqp-pg-metrics', 'mqtt-pg-metrics', 'silent-streams']);
 
 export function centralTelemetryValues(document) {
-    return normalizeCentralPolicy(document.centralTelemetry);
+    if (Object.hasOwn(document, 'centralTelemetry')) { return normalizeCentralPolicy(document.centralTelemetry); }
+    const profiles = expandProfiles(document.profiles ?? {});
+    const stores = (document.servers ?? []).filter(({ profile }) => { return profile?.id && profiles[profile.id]; }).map((server) => {
+        return profileFor({ ...document, profiles }, server).modules?.telemetry_store;
+    }).filter((store) => { return store?.policy && store.enabled !== false; });
+    const store = stores[0] ?? profiles.archive?.modules?.telemetry_store;
+    if (stores.length > 1) { throw new TypeError('Central telemetry policy requires a single archive store'); }
+    return normalizeCentralPolicy(store?.policy ? { enabled: store.enabled, ...store.policy } : undefined);
 }
 
 export function centralTelemetryChartEnv(document, file, previous = []) {

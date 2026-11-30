@@ -45,6 +45,7 @@ export default function expand(document) {
     const servers = expandServers(input.servers || [], paths, input.mappings || {});
     return frozen({
         ...(input.hmi !== undefined && { hmi: input.hmi }),
+        ...(input.eventDelivery !== undefined && { eventDelivery: input.eventDelivery }),
         mappings: input.mappings || {},
         namespace,
         profiles,

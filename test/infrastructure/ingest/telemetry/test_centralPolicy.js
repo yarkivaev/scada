@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import centralPolicy from '../../../../src/infrastructure/ingest/telemetry/centralPolicy.js';
+import { centralTelemetryValues } from '../../../../src/infrastructure/deploy/centralTelemetry.js';
 
 describe('central telemetry policy', function() {
+    it('takes archive admission from the installed telemetry store and applies server overrides', function() {
+        const document = {
+            profiles: { shared: { modules: { telemetry_store: { enabled: true, policy: { default: { compactWindowMs: 1000 } } } } } },
+            servers: [{ id: 'warehouse', profile: { id: 'shared', modules: {
+                telemetry_store: { policy: { default: { compactWindowMs: 0 } } }
+            } } }]
+        };
+        assert.equal(centralTelemetryValues(document).default.compactWindowMs, 0);
+    });
+
     it('freezes a positive gap threshold independently of the compact window',()=>{
         const policy=centralPolicy({default:{maxGapMs:300},topics:[{topic:'slow',maxGapMs:5000}]});
         assert.equal(policy.forTopic('fast').maxGapMs,300);

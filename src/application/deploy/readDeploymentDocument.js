@@ -1,6 +1,7 @@
 import readDocumentFile, { selectDeploymentPhase } from './readDocumentFile.js';
 import readDocument from './readDocument.js';
 import resolveDeploymentRouting from './deploymentRouting.js';
+import { readProcessingProfiles } from './namedProcessing.js';
 
 function fileSelection(file) {
     if (file instanceof URL) {
@@ -35,7 +36,10 @@ function controlFragments(document, load, parse) {
 /** A deployment document can declare its phase policy and be opened as path#phase. */
 export default function readDeploymentDocument(file, parse = readDocument) {
     const { path, phase } = fileSelection(file);
-    const loaded = readDocumentFile(path, (text, load) => { return controlFragments(parse(text, load), load, parse); });
+    const loaded = readDocumentFile(path, (text, load) => {
+        const document = controlFragments(parse(text, load), load, parse);
+        return readProcessingProfiles(document, load, parse);
+    });
     const { deploymentPhase: policy, ...document } = resolveDeploymentRouting(loaded);
     if (policy === undefined) {
         if (phase !== undefined) { throw new TypeError('Deployment phase policy is missing'); }

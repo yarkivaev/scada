@@ -44,9 +44,11 @@ The release workflow publishes Node.js and JVM images and records their digests 
 
 ## Collection deployment DSL
 
-A deployment document can declare equipment endpoints in `sources`, logical inputs in `streams`, and assignment policy in `controlPlane.readers`. Each reader refers to one stream through its key or to a list under `streams`. Its ordered `eligible` nodes and requested `copies` guide the controller. The `delivery` map names destinations by stream. Archive destinations can receive readings without joining the set of eligible reader nodes.
+A deployment document can declare equipment endpoints in `sources`, logical inputs in `streams`, and assignment policy in `controlPlane.readers`. Each reader refers to one stream through its key or to a list under `streams`. Its ordered `eligible` nodes and requested `copies` guide the controller. A source address can be a `$secret` reference that the executing adapter resolves. Push sources declare their API and event type through a stream.
 
-`readDeploymentDocument` loads additional `controlPlane.fragments` relative to the root document and rejects duplicate control-plane keys across those files. `resolveCollection` resolves input and delivery references, and `compileNamedControlCatalog` combines placement with adapter specifications supplied by the application. Nodes default to a scheduling capacity of 100 and can select a shared agent resource profile from `controlPlane.deployment.agentProfiles`.
+`delivery` can group streams and processing outputs with the same destination under a `streams` list and a `to` target. It derives senders from reader or workload placement. A `$ref: localState` target uses the machine's home from `controlPlane.localState.placements`. Archive destinations may receive data without participating in reads.
+
+`readDeploymentDocument` loads `controlPlane.fragments` and machine type processing profiles relative to the root document. It rejects duplicate control-plane keys across fragments. `resolveCollection` resolves inputs and delivery references. `compileNamedControlCatalog` combines placement with application adapter specifications. `bindControlInstallation` joins topology with installation settings and agent options from server profiles. The default node scheduling capacity is 100.
 
 ## Package boundary
 

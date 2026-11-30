@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import compileNamedControlCatalog from '../../src/application/deploy/compileNamedControlCatalog.js';
-import normalizeControlPlane from '../../src/application/deploy/normalizeControlPlane.js';
+import normalizeControlPlane, { bindControlInstallation } from '../../src/application/deploy/normalizeControlPlane.js';
 import projectCollectionRoutes from '../../src/application/deploy/projectCollectionRoutes.js';
 import readDeploymentDocument from '../../src/application/deploy/readDeploymentDocument.js';
 import { resolveCollection } from '../../src/application/deploy/namedCollection.js';
@@ -96,5 +96,97 @@ describe('named deployment collection', () => {
         document.controlPlane.readers.meter.eligible.pop();
         document.controlPlane.readers.other = { streams: ['meter'], eligible: ['cell-a'] };
         assert.throws(() => { return resolveCollection(document); }, /more than one reader/u);
+    });
+
+    it('combines delivery groups from files without turning them into a map', () => {
+        const directory = mkdtempSync(join(tmpdir(), 'scada-delivery-'));
+        try {
+            const root = join(directory, 'plant.yaml');
+            writeFileSync(root, 'include:\n  - delivery.yaml\ndelivery:\n  - streams:\n      - second\n    to: cell-b\n');
+            writeFileSync(join(directory, 'delivery.yaml'), 'delivery:\n  - streams:\n      - first\n    to: cell-a\n');
+            assert.deepEqual(readDeploymentDocument(root).delivery, [
+                { streams: ['first'], to: 'cell-a' }, { streams: ['second'], to: 'cell-b' }
+            ]);
+        } finally {
+            rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('resolves scoped readers and grouped delivery without looking up secrets or polling push sources', () => {
+        const document = fixture();
+        delete document.objectOwners;
+        document.namespace = [{ id: 'works', nodes: [{ id: 'meter' }] }];
+        document.controlPlane.localState = { placements: { 'cell-a': ['meter'] } };
+        document.sources.samples = { address: { $secret: 'SAMPLES_URL' } };
+        document.sources.console = { mode: 'push', api: 'state' };
+        document.streams.samples = { source: 'samples', path: 'works/meter' };
+        document.streams.decisions = { source: 'console', type: 'decision' };
+        document.controlPlane.readers.samples = { adapter: 'sample-reader', eligible: [{ $ref: 'localState' }] };
+        document.delivery = [
+            { streams: ['meter', 'samples'], to: ['archive', { $ref: 'localState' }] },
+            { streams: ['decisions'], to: 'archive' }
+        ];
+        const { readers, delivery, objectOwners } = resolveCollection(document);
+        assert.deepEqual(objectOwners, { 'works/meter': 'cell-a' });
+        assert.deepEqual(readers.map(({ id }) => { return id; }), ['meter', 'samples']);
+        const [, samples] = readers;
+        assert.equal(samples.adapter, 'sample-reader');
+        assert.deepEqual(samples.eligible, ['cell-a']);
+        assert.deepEqual(samples.streams[0].from, { $secret: 'SAMPLES_URL' });
+        assert.deepEqual(delivery.samples.to, ['archive', 'cell-a']);
+        assert.deepEqual(delivery.decisions.to, ['archive']);
+        document.delivery[0].from = 'cell-a';
+        assert.throws(() => { return resolveCollection(document); }, /cannot declare from/u);
+    });
+
+    it('loads processing profiles and resolves output placement from workload assignments', () => {
+        const directory = mkdtempSync(join(tmpdir(), 'scada-processing-'));
+        try {
+            const root = join(directory, 'plant.yaml');
+            writeFileSync(root, 'machineTypes:\n  gauge:\n    signalTemplates:\n      - gauge\n    processingProfile: gauge.yaml\n');
+            writeFileSync(join(directory, 'gauge.yaml'), 'outputs:\n  quality:\n    type: result\n');
+            const document = {
+                ...fixture(), ...readDeploymentDocument(root),
+                namespace: [{ id: 'works', nodes: [{ id: 'meter', template: 'gauge' }] }]
+            };
+            document.controlPlane.workloads = { gauge: { run: 'processor', placement: { nodes: ['cell-a','cell-b'] },
+                assignments: { meters: { machines: { type: 'gauge' }, placement: { preferred: 'cell-a', standby: 'cell-b' } } } } };
+            document.delivery.quality = { to: 'archive' };
+            const { outputs, delivery } = resolveCollection(document);
+            assert.deepEqual(outputs.quality, {
+                type: 'result', producers: [{ workload: 'gauge', machine: 'works/meter', nodes: ['cell-a','cell-b'] }]
+            });
+            assert.deepEqual(delivery.quality.to, ['archive']);
+            document.servers[0].api = [{ id: 'state', url: 'https://192.0.2.10:8080' }];
+            document.sources.console = { mode: 'push', api: 'state' };
+            document.streams.ack = { source: 'console', type: 'ack' };
+            document.delivery.ack = { to: ['archive', { $ref: 'localState' }] };
+            const { events } = resolveCollection(document);
+            assert.deepEqual(events.map(({ id, node, machine, to }) => { return [id, node, machine, to]; }), [
+                ['quality', 'cell-a', 'works/meter', ['archive']], ['quality', 'cell-b', 'works/meter', ['archive']],
+                ['ack', 'cell-a', 'works/meter', ['archive', 'cell-a']]
+            ]);
+        } finally {
+            rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('binds topology to deployment settings without duplicating node profiles', () => {
+        const document = fixture();
+        document.controlPlane.deployment = {};
+        document.controlPlane.nodes[0] = { id: 'cell-a', voter: true };
+        document.profiles = { edge: { apps: { scada: { collector: { controlAgent: { heapMb: 64 } } } } } };
+        document.servers[0].profile = { id: 'edge' };
+        const config = bindControlInstallation(document, {
+            namespace: 'works', etcd: { initialClusterToken: 'works-cluster', clientPort: 12379, peerPort: 12380 },
+            secrets: { nodeTls: '{{node}}-client', controllerAuth: 'control-auth' }
+        });
+        assert.equal(config.namespace, 'works');
+        assert.equal(config.initialClusterToken, 'works-cluster');
+        assert.equal(config.queueMaxRecords, 8192);
+        assert.equal(config.controllerAuthSecret, 'control-auth');
+        assert.deepEqual(config.nodes[0], {
+            id: 'cell-a', voter: true, clientTlsSecret: 'cell-a-client', capacity: 100, agent: { heapMb: 64 }
+        });
     });
 });
