@@ -68,6 +68,13 @@ function mergeNodes(left, right) {
     return Array.from(value.values());
 }
 
+function mergeDelivery(left, right) {
+    if (!Array.isArray(left) && !Array.isArray(right)) { return mergeMaps(left, right); }
+    const groups = [left, right].filter((value) => { return value !== undefined; });
+    if (!groups.every(Array.isArray)) { throw new TypeError('Cannot mix delivery lists and maps'); }
+    return groups.flat();
+}
+
 /**
  * Overlays one system document on another.
  *
@@ -88,9 +95,10 @@ export default function mergeDocuments(base, extra) {
     if (base.mappings || extra.mappings) {
         document.mappings = mergeMaps(base.mappings, extra.mappings);
     }
-    for (const key of ['sources', 'streams', 'delivery', 'objectOwners', 'externalPublications', 'routes']) {
+    for (const key of ['sources', 'streams', 'objectOwners', 'externalPublications', 'routes', 'machineTypes']) {
         if (base[key] || extra[key]) { document[key] = mergeMaps(base[key], extra[key]); }
     }
+    if (base.delivery || extra.delivery) { document.delivery = mergeDelivery(base.delivery, extra.delivery); }
     if (base.profiles || extra.profiles) {
         document.profiles = mergeMaps(base.profiles, extra.profiles);
     }

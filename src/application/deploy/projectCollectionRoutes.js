@@ -1,5 +1,6 @@
 import { resolveCollection } from './namedCollection.js';
 import { fits, zipped } from './expandPattern.js';
+import { profileDefinitionFor } from './releaseNodes.js';
 
 function addPublications(servers, declarations) {
     for (const [node, publications] of Object.entries(declarations)) {
@@ -42,22 +43,22 @@ function addExternalRoutes(servers, primary, stream, route, declarations) {
 }
 
 function deliveryApi(plane, objectOwners, origin, path) {
-    const { addressApi, brokerApi } = plane.deployment ?? {};
+    const { addressApi = 'plant', brokerApi = 'bus' } = plane.deployment ?? {};
     const owns = Object.entries(objectOwners).some(([object, owner]) => {
-        return owner === origin && (path === object || path.startsWith(`${object}/`));
+        return owner === origin.id && (path === object || path.startsWith(`${object}/`));
     });
-    return owns ? addressApi : brokerApi;
+    return owns && origin.api?.some(({ id }) => { return id === addressApi; }) ? addressApi : brokerApi;
 }
 
-function brokerServices(servers, plane) {
-    const { addressApi, brokerApi } = plane.deployment ?? {};
-    const port = plane.brokerService?.nodePort;
-    if (!addressApi || !brokerApi || !port) { return; }
-    const nodes = plane.nodes.map(({ id }) => { return servers.get(id); });
-    const missing = nodes.filter((server) => { return !server.api?.some(({ id }) => { return id === brokerApi; }); });
-    for (const server of missing) {
-        const address = server.api?.find(({ id }) => { return id === addressApi; });
-        if (address) {
+function brokerServices(servers, document) {
+    const plane = document.controlPlane;
+    const { addressApi = 'plant', brokerApi = 'bus' } = plane.deployment ?? {};
+    for (const { id } of plane.nodes) {
+        const server = servers.get(id);
+        const peer = server.profile && profileDefinitionFor(document, server).modules?.message_bus?.peerService;
+        const port = peer?.nodePort ?? plane.brokerService?.nodePort;
+        const address = server.api?.find(({ id: api }) => { return api === addressApi; });
+        if (port && address && !server.api.some(({ id: api }) => { return api === brokerApi; })) {
             const { hostname } = new URL(address.url);
             server.api = [...server.api, { id: brokerApi, url: `amqp://${hostname}:${port}` }];
         }
@@ -82,18 +83,19 @@ function routeServers(declarations, objectOwners) {
 /** Derive the static transport view used by runtime and broker plan consumers. */
 export default function projectCollectionRoutes(document) {
     if (document.controlPlane?.readers === undefined) { return document; }
-    const { readers, delivery, objectOwners, externalPublications } = resolveCollection(document);
+    const { readers, delivery, objectOwners, externalPublications, events } = resolveCollection(document);
     const servers = routeServers(document.servers, objectOwners);
-    brokerServices(servers, document.controlPlane);
+    brokerServices(servers, document);
     addPublications(servers, externalPublications);
     for (const { eligible: [primary], streams } of readers) {
         const origin = servers.get(primary);
-        for (const stream of streams) {
-            origin.fan_in.push({ from: stream.from, name: stream.path, ...(stream.mapping !== undefined && { mapping: stream.mapping }) });
+        for (const stream of streams.filter(({ from }) => { return typeof from === 'string'; })) {
+            const { from, path: name, mapping, sampling } = stream;
+            origin.fan_in.push({ from, name, ...(mapping !== undefined && { mapping }), ...(sampling !== undefined && { sampling }) });
             const route = delivery[stream.id];
-            addRoute(servers, origin, stream, route, deliveryApi(document.controlPlane, objectOwners, origin.id, stream.path));
+            addRoute(servers, origin, stream, route, deliveryApi(document.controlPlane, objectOwners, origin, stream.path));
             addExternalRoutes(servers, primary, stream, route, externalPublications);
         }
     }
-    return { ...document, servers: [...servers.values()] };
+    return { ...document, servers: [...servers.values()], eventDelivery: events };
 }

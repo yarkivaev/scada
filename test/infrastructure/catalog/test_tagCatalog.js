@@ -23,6 +23,12 @@ describe('tagCatalog', function () {
         assert.deepEqual(tagCatalog({}).entries(), []);
     });
 
+    it('uses declared rows when no file is configured and prefers a configured file', function () {
+        const rows = [{ id: 'active', label: 'Active', parent: null }];
+        assert.deepEqual(tagCatalog({}, rows).entries(), rows);
+        assert.ok(tagCatalog({ TAG_CATALOG_PATH: path }, rows).get('leaf'));
+    });
+
     it('loads the configured hierarchy and labels from disk', function () {
         const catalog = tagCatalog({ TAG_CATALOG_PATH: path });
         assert.deepEqual(catalog.children('parent'), ['leaf']);

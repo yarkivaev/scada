@@ -35,10 +35,10 @@ function chartValues(config, server, servers, policy, ports) {
 
 /** Project one control release from a plant document and supplied policy and runtime bindings. */
 export default function projectControlPlane(cluster, document, policy, ports) {
-    const config = controlPlaneConfiguration(normalizeControlPlane(document[policy.section]), document.servers, policy);
+    const { servers } = projectCollectionRoutes(document);
+    const config = controlPlaneConfiguration(normalizeControlPlane(document[policy.section]), servers, policy);
     const server = config.nodes.find(({ id }) => { return id === cluster; });
     if (!server) { throw new TypeError(`Unknown edge ${cluster}`); }
-    const { servers } = projectCollectionRoutes(document);
     const catalog = ports.catalog(document, config);
     const classification = ports.classification(document, config, catalog);
     return {

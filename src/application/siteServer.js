@@ -167,6 +167,7 @@ export default async function siteServer(config) {
         port: config.port || parseInt(env.PORT || '3000', 10),
         basePath,
         translations: config.translations,
+        tagCatalog: config.tagCatalog,
         requirePool: config.requirePool,
         stomp: stompFromEnv(env),
         plantFactory: plantFactoryWithOperations(config.plantFactory, ops, sink),

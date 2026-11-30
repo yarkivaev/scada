@@ -110,6 +110,7 @@ export default async function plantServer(config) {
         heartbeat: config.heartbeat || 1000,
         requestTimeoutMs,
         extraRoutes: extra,
+        tagCatalog: config.tagCatalog,
         timelineOperator: config.timelineOperator,
         operationDecisions: config.operationDecisions,
         owners: config.owners,

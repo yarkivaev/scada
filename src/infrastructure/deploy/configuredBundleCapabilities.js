@@ -46,7 +46,7 @@ export default function configuredBundleCapabilities(policy, runtime) {
         try {
             installBundle(artifact, volume, execute, kube);
             const candidates = bundleCandidates(policy.applicationBundle, runtime, artifact, volume);
-            const { protocol } = deploymentTemplate(policy.selection, plan);
+            const protocol = deploymentTemplate(policy.applicationBundle.protocol ?? policy.selection.protocol, plan);
             verifyRuntimeCapabilities({ candidates, required: [protocol], match: policy.match,
                 subject: policy.subject, mismatch: policy.mismatch }, execute);
         } finally {
