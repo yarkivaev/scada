@@ -1,4 +1,5 @@
 import readDocumentFile, { selectDeploymentPhase } from './readDocumentFile.js';
+import resolveDeploymentRouting from './deploymentRouting.js';
 
 function fileSelection(file) {
     if (file instanceof URL) {
@@ -11,7 +12,7 @@ function fileSelection(file) {
 /** A deployment document can declare its phase policy and be opened as path#phase. */
 export default function readDeploymentDocument(file, parse) {
     const { path, phase } = fileSelection(file);
-    const { deploymentPhase: policy, ...document } = readDocumentFile(path, parse);
+    const { deploymentPhase: policy, ...document } = resolveDeploymentRouting(readDocumentFile(path, parse));
     if (policy === undefined) {
         if (phase !== undefined) { throw new TypeError('Deployment phase policy is missing'); }
         return document;

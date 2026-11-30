@@ -29,6 +29,7 @@ export { default as preflightKubeStorage } from './preflightKubeStorage.js';
 export { default as applyWhenChanged } from './applyWhenChanged.js';
 export { default as prepareKubePrerequisites } from './prepareKubePrerequisites.js';
 export { default as readDeploymentDocument } from '../../application/deploy/readDeploymentDocument.js';
+export { sourceAddress } from '../../application/deploy/deploymentRouting.js';
 export { appendReplicaTopology, replicaShovels, brokerReplicaPlan, appendBrokerReplicas } from './brokerReplicaTopology.js';
 export { default as compileDeploymentHooks } from './compileDeploymentHooks.js';
 export { default as stagedStoragePreflight } from './stagedStoragePreflight.js';
