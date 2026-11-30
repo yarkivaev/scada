@@ -1,6 +1,8 @@
 import { collectorMemoryDeployment, etcdMembership } from './controlPlan.js';
 import controlPlaneConfiguration from './controlPlaneConfiguration.js';
 import { controlSecretKey } from './compileControlCatalog.js';
+import projectCollectionRoutes from './projectCollectionRoutes.js';
+import normalizeControlPlane from './normalizeControlPlane.js';
 
 function hostDevices(servers, node) {
     const streams = servers.find(({ id }) => { return id === node; })?.fan_in ?? [];
@@ -33,10 +35,10 @@ function chartValues(config, server, servers, policy, ports) {
 
 /** Project one control release from a plant document and supplied policy and runtime bindings. */
 export default function projectControlPlane(cluster, document, policy, ports) {
-    const { servers } = document;
-    const config = controlPlaneConfiguration(document[policy.section], servers, policy);
+    const config = controlPlaneConfiguration(normalizeControlPlane(document[policy.section]), document.servers, policy);
     const server = config.nodes.find(({ id }) => { return id === cluster; });
     if (!server) { throw new TypeError(`Unknown edge ${cluster}`); }
+    const { servers } = projectCollectionRoutes(document);
     const catalog = ports.catalog(document, config);
     const classification = ports.classification(document, config, catalog);
     return {

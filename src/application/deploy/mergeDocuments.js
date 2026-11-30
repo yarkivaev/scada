@@ -88,11 +88,8 @@ export default function mergeDocuments(base, extra) {
     if (base.mappings || extra.mappings) {
         document.mappings = mergeMaps(base.mappings, extra.mappings);
     }
-    if (base.sources || extra.sources) {
-        document.sources = mergeMaps(base.sources, extra.sources);
-    }
-    if (base.routes || extra.routes) {
-        document.routes = mergeMaps(base.routes, extra.routes);
+    for (const key of ['sources', 'streams', 'delivery', 'objectOwners', 'externalPublications', 'routes']) {
+        if (base[key] || extra[key]) { document[key] = mergeMaps(base[key], extra[key]); }
     }
     if (base.profiles || extra.profiles) {
         document.profiles = mergeMaps(base.profiles, extra.profiles);

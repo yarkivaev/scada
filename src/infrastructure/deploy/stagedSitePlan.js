@@ -67,7 +67,9 @@ function collector(state, policy, ports) {
     const process = deploymentTemplate(policy.collectorProcess, { app, collectorEnv, collectorResources: resources });
     return { values: { processes: [ports.controlCollector(document, cluster, process)] },
         ...(controlCatalog && { controlCatalog, cutoverTasks: controlCatalog.tasks.filter((task) => {
-            return !task.pinnedNode && assignments.some(({ taskId }) => { return taskId === task.taskId; });
+            if (task.pinnedNode) { return false; }
+            return document.controlPlane?.readers ? task.preference?.[0] === cluster
+                : assignments.some(({ taskId }) => { return taskId === task.taskId; });
         }) }) };
 }
 

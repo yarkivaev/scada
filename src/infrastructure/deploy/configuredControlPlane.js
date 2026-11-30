@@ -100,7 +100,9 @@ export default function configuredControlPlane(policy, ports) {
     return function plan(cluster, document = null) {
         const source = document || ports.read();
         return projectControlPlane(cluster, source, policy, {
-            catalog(input, config) { return compileControlCatalog(input, config, readers); },
+            catalog(input, config) {
+                return (ports.catalog ?? compileControlCatalog)(input, config, readers);
+            },
             classification(input, config, catalog) { return associatedTasks(ports.classification(input, config), catalog); },
             replicas(config, input) {
                 const central = serverFor(input, policy.central);
