@@ -39,7 +39,9 @@ const visible = `
     VALUES ($1,'phase',$2,$3,$4,$5,$6,$7,$8,$9,now())
     ON CONFLICT (machine,kind,start_time) DO UPDATE SET
         name=EXCLUDED.name,end_time=EXCLUDED.end_time,duration=EXCLUDED.duration,
-        options=EXCLUDED.options,properties=EXCLUDED.properties,updated_at=EXCLUDED.updated_at
+        options=EXCLUDED.options,properties=EXCLUDED.properties,updated_at=EXCLUDED.updated_at,
+        tags=CASE WHEN segments.name=EXCLUDED.name THEN segments.tags ELSE EXCLUDED.tags END,
+        resolved=CASE WHEN segments.name=EXCLUDED.name THEN segments.resolved ELSE EXCLUDED.resolved END
     WHERE segments.duration=0
       AND (EXCLUDED.duration>0 OR
            ((segments.name=EXCLUDED.name OR segments.start_time=segments.end_time)

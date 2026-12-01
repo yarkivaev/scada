@@ -41,7 +41,11 @@ function buildSuffix(options) {
   if (!Array.isArray(options.conflict) || options.conflict.length === 0) {return '';}
   const cols = options.conflict.join(', ');
   if (Array.isArray(options.update) && options.update.length > 0) {
-    const sets = options.update.map((col) => {return `${col} = EXCLUDED.${col}`}).join(', ');
+    const expressions = options.updateExpressions ?? {};
+    const sets = options.update.map((col) => {
+      const expression = Object.hasOwn(expressions, col) ? expressions[col] : `EXCLUDED.${col}`;
+      return `${col} = ${expression}`;
+    }).join(', ');
     const guard = typeof options.updateWhere === 'string' && options.updateWhere.length > 0
       ? ` WHERE ${options.updateWhere}`
       : '';
@@ -72,6 +76,7 @@ function buildSuffix(options) {
  * @param {object} [options] - Optional configuration
  * @param {Array<string>} [options.conflict] - Columns for ON CONFLICT clause
  * @param {Array<string>} [options.update] - Columns for DO UPDATE SET clause
+ * @param {object} [options.updateExpressions] - SQL expressions for columns in options.update
  * @param {string} [options.updateWhere] - Optional WHERE guard on DO UPDATE
  * @param {object} [options.pool] - Existing pg Pool to reuse
  * @returns {object} Sink with write(records, client?) method
