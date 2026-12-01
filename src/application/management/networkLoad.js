@@ -50,14 +50,14 @@ function matchingLinks(links, sites) {
 }
 
 export default function networkLoad(brokers, metrics, links) {
-    async function load(scope) {
+    async function load(scope, group) {
         function selected(name, { site }) {
-            return !scope || name === scope || site === scope;
+            return group ? group.includes(site) : !scope || name === scope || site === scope;
         }
         const [queueSources, metricSources] = await Promise.all([
             observations(brokers, 'queues', selected), observations(metrics, 'metrics', selected)
         ]);
-        if (scope && !queueSources.length && !metricSources.length) {
+        if (scope && !group && !queueSources.length && !metricSources.length) {
             throw new Error('no load sources for this site or source name');
         }
         return { load: { brokers: queueSources, metrics: metricSources } };

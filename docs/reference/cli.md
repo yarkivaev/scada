@@ -195,6 +195,29 @@ reconcile command. Restart the service to load inventory changes.
 
 ### Queue pressure and flow activity
 
+For a grouped context, `scada status` prints a terminal dashboard with site
+readiness, failing components, topology and configured observations. Use
+`scada status --watch` in a terminal for a live view. Up and Down select a site,
+Enter opens or closes its details, and Esc returns to the overview. Press
+`q` or Ctrl-C to quit. `--output json` keeps the single-snapshot management
+API format.
+
+Use `--topology PATH` or `SCADA_STATUS_TOPOLOGY` on the client to supply a
+declared topology file for grouped status. Site names match management
+members and roles are optional. Counts describe declared streams, while
+queue rates and metrics come from the gateway's configured observations.
+
+```json
+{
+  "groups": {
+    "production": {
+      "sites": [{"name": "cell", "role": "Collector"}, {"name": "archive", "role": "Archive"}],
+      "flows": [{"from": "cell", "to": "archive", "kind": "telemetry", "streams": 4}]
+    }
+  }
+}
+```
+
 Configure monitoring sources in the gateway inventory. The following fields
 can be added alongside `contexts` and `system`.
 
@@ -245,6 +268,12 @@ Set `tokenEnv` for bearer authentication. A controller source reads the existing
 quorum store using the specified environment prefix, such as `CONTROL_ENDPOINTS`
 and `CONTROL_USERNAME`. Use a read-only account for that key prefix. The result
 contains desired assignment counts, assigned cost and node capacity.
+
+Set `internalService: true` when an unauthenticated Prometheus server is
+available only through a Kubernetes Service. This accepts an HTTP origin
+ending in `.svc` or `.svc.cluster.local`. Keep HTTPS for authenticated
+Prometheus and RabbitMQ observations. A grouped context scopes `load` to
+observation sources belonging to its members.
 
 Bind a route only to a dedicated source queue whose consumer acknowledges after
 the destination broker confirms. The flow section shows `flowing` for a positive

@@ -55,8 +55,19 @@ async function measure(endpoint, headers, { name, query, unit, resourceLabel }) 
     }
 }
 
-export default function prometheusLoad({ site, url, tokenEnv, metrics }, env = process.env) {
-    const endpoint = new URL('/api/v1/query', urlOf(url));
+function queryOrigin(url, internalService, tokenEnv) {
+    if (!internalService) { return urlOf(url); }
+    const target = new URL(url);
+    const service = /^[a-z0-9-]+\.[a-z0-9-]+\.svc(?:\.cluster\.local)?$/u.test(target.hostname);
+    if (!service || target.protocol !== 'http:' || tokenEnv || target.username || target.password
+        || target.pathname !== '/' || target.search || target.hash) {
+        throw new Error('internal Prometheus must be an unauthenticated Kubernetes service origin');
+    }
+    return target;
+}
+
+export default function prometheusLoad({ site, url, tokenEnv, metrics, internalService }, env = process.env) {
+    const endpoint = new URL('/api/v1/query', queryOrigin(url, internalService, tokenEnv));
     const token = tokenEnv && env[tokenEnv];
     if (tokenEnv && !token) {
         throw new Error(`missing credential ${tokenEnv}`);
