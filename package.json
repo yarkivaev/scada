@@ -82,5 +82,8 @@
     "stream-processing/dependencies/timeline-segmentation.jar",
     "stream-processing/timeline-segmentation.lock",
     "src/"
-  ]
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
 }
