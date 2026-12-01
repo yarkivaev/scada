@@ -10,6 +10,7 @@ import {
 import {
     segmentColumns,
     segmentConflict,
+    segmentTagUpdate,
     segmentUpdateColumns
 } from '../../infrastructure/ingest/pipelines/segmentPipeline.js';
 
@@ -26,7 +27,8 @@ function segmentTarget(postgres, pool) {
     const sink = foldingSegments(postgresSink(postgres, 'segments', segmentColumns, {
         pool,
         conflict: segmentConflict,
-        update: segmentUpdateColumns
+        update: [...segmentUpdateColumns, 'tags'],
+        updateExpressions: segmentTagUpdate
     }), pool);
     return {
         async write(machine, body) {

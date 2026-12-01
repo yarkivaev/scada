@@ -24,6 +24,9 @@ export const segmentColumns = ['machine', 'kind', 'name', 'start_time', 'end_tim
                                'options', 'tags', 'properties', 'resolved', 'updated_at'];
 export const segmentConflict = ['machine', 'kind', 'start_time'];
 export const segmentUpdateColumns = ['name', 'end_time', 'duration', 'options', 'resolved', 'updated_at'];
+export const segmentTagUpdate = Object.freeze({
+    tags: 'CASE WHEN segments.name = EXCLUDED.name THEN segments.tags ELSE EXCLUDED.tags END'
+});
 export const splitUpdateColumns = ['name', 'end_time', 'duration', 'tags', 'options', 'properties', 'resolved'];
 export const segmentUpdateWhere = '(segments.duration = 0 OR EXCLUDED.duration > 0 OR EXCLUDED.end_time > segments.end_time) AND NOT (segments.duration > 0 AND EXCLUDED.duration = 0 AND COALESCE(segments.properties, \'\') LIKE \'%"split_of"%\' AND EXISTS (SELECT 1 FROM segments AS kin WHERE kin.machine = segments.machine AND kin.kind = segments.kind AND kin.start_time > segments.start_time AND COALESCE(kin.properties, \'\') LIKE \'%"split_of"%\')) AND (NOT EXISTS (SELECT 1 FROM segments AS later WHERE later.machine = segments.machine AND later.kind = segments.kind AND later.start_time > segments.start_time) OR (segments.duration > 0 AND EXCLUDED.duration = segments.duration AND EXCLUDED.name = segments.name AND EXCLUDED.end_time = segments.end_time))';
 const coveringSegmentUpdateWhere = '(segments.duration = 0 OR EXCLUDED.duration > 0 OR EXCLUDED.end_time > segments.end_time) AND NOT (EXCLUDED.duration = 0 AND EXCLUDED.end_time < segments.end_time) AND NOT (segments.duration > 0 AND EXCLUDED.duration = 0 AND COALESCE(segments.properties, \'\') LIKE \'%"split_of"%\' AND EXISTS (SELECT 1 FROM segments AS kin WHERE kin.machine = segments.machine AND kin.kind = segments.kind AND kin.start_time > segments.start_time AND COALESCE(kin.properties, \'\') LIKE \'%"split_of"%\')) AND NOT EXISTS (SELECT 1 FROM segments AS later WHERE later.machine = segments.machine AND later.kind = segments.kind AND later.start_time > segments.start_time)';
@@ -41,10 +44,11 @@ export { default as segmentDispatch } from '../../../domain/segment/dispatch.js'
 function segmentSinks(postgres, pool, policy) {
     const updateWhere = policy.preserveCoverage ? coveringSegmentUpdateWhere : segmentUpdateWhere;
     const shared = { pool, conflict: segmentConflict, updateWhere };
-    const update = policy.preserveCoverage ? [...segmentUpdateColumns, 'properties'] : segmentUpdateColumns;
+    const update = [...segmentUpdateColumns, 'tags'];
+    if (policy.preserveCoverage) { update.push('properties'); }
     return {
         segmentSink: foldingSegments(postgresSink(postgres, 'segments', segmentColumns,
-            { ...shared, update }), pool, policy),
+            { ...shared, update, updateExpressions: segmentTagUpdate }), pool, policy),
         splitSink: foldingSegments(postgresSink(postgres, 'segments', segmentColumns,
             { ...shared, update: splitUpdateColumns }), pool, policy)
     };

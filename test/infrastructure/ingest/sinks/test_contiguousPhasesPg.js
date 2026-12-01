@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import contiguousPhases, { phaseAnchors, validatePhaseAnchors } from '../../../../src/infrastructure/ingest/sinks/contiguousPhases.js';
+import { segmentRecipient } from '../../../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
 import ciContainerImage from '../../../helpers/ciContainerImage.js';
 
 const origin = Date.parse('2026-11-26T14:10:12.840Z');
@@ -45,7 +46,7 @@ describe('contiguous PostgreSQL phase storage', function () {
         await pool.query(`
             CREATE TABLE segments (
                 machine text, kind text, name text, start_time timestamptz, end_time timestamptz,
-                duration double precision, options text, tags text, properties text, resolved boolean, updated_at timestamptz,
+                duration double precision, options text, tags text, properties text, resolved boolean, consumed boolean DEFAULT true, updated_at timestamptz,
                 PRIMARY KEY(machine,kind,start_time)
             );
             CREATE TABLE contiguous_phase_inbox (
@@ -147,4 +148,31 @@ describe('contiguous PostgreSQL phase storage', function () {
         await dispatch().accept({ ...pending, properties: 'legacy text' });
         assert.deepEqual(await read(), { phase_revision: '12' });
     });
+    describe('phase tags on classification updates', () => {
+        async function checkTags(trackType) {
+            const machine = `${track}-${trackType}`;
+            const anchorsForTrack = trackType === 'contiguous' ? new Map([[machine, iso(origin)]]) : undefined;
+            const { dispatch: writer } = segmentRecipient(connectionString, pool, { phaseAnchors: anchorsForTrack });
+            const pending = { ...phase('initial', 0, 0), machine, resolved: true };
+            const initial = { ...pending, tags: '["initial-label"]' };
+            const same = { ...pending, tags: '[]' };
+            const changed = { ...same, name: 'different', resolved: false };
+            const read = async () => {
+                const { rows } = await pool.query('SELECT name,tags,resolved FROM segments WHERE machine=$1', [machine]);
+                return rows[0];
+            };
+
+            await writer.accept(initial);
+            await writer.accept(same);
+            assert.deepEqual(await read(), { name: 'initial', tags: initial.tags, resolved: true });
+            await writer.accept(changed);
+            assert.deepEqual(await read(), { name: 'different', tags: changed.tags, resolved: false });
+            await writer.accept({ ...initial, tags: '["replacement-label"]' });
+            assert.deepEqual(await read(), { name: 'initial', tags: '["replacement-label"]', resolved: true });
+        }
+
+        it('uses the new tags when the ordinary phase changes and preserves tags on replay', () => {return checkTags('ordinary')});
+        it('uses the new tags when the contiguous phase changes and preserves tags on replay', () => {return checkTags('contiguous')});
+    });
+
 });
