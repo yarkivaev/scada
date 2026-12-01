@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import prometheusLoad from '../../../src/infrastructure/management/prometheusLoad.js';
+import { observationConfig } from '../../../src/infrastructure/management/observations.js';
 
 async function withPrometheus(handle, exercise) {
     const server = createServer(handle);
@@ -133,5 +134,58 @@ describe('Prometheus load observations', () => {
         assert.throws(() => {
             prometheusLoad({ ...config, url: `${url}/proxy` }, {});
         }, /unauthenticated Kubernetes service/u);
+    });
+
+    it('reads instant queries from one exact Kubernetes service with query encoding', async () => {
+        const query = 'sum(rate(queue_messages{vhost="/",queue="line+1"}[5m]))';
+        const kubernetes = { context: 'edge', namespace: 'monitor', service: 'prometheus', port: 'http' };
+        const metrics = [{ name: 'delivery-rate', query, unit: 'messages/s', resourceLabel: 'queue' }];
+        const config = { site: 'edge', kubernetes, metrics };
+        assert.equal(observationConfig.safeParse({ prometheus: { edge: config } }).success, true);
+        for (const extra of [{ url: 'https://example.invalid' }, { tokenEnv: 'TOKEN' }, { internalService: false }]) {
+            assert.equal(observationConfig.safeParse({ prometheus: { edge: { ...config, ...extra } } }).success, false);
+        }
+        const requests = [];
+        const source = prometheusLoad(config, {}, {
+            async run(binary, args, timeout) {
+                requests.push({ binary, args, timeout });
+                return JSON.stringify({ status: 'success', data: {
+                    resultType: 'vector', result: [{ metric: { queue: 'line+1' }, value: [10, '1.5'] }]
+                } });
+            }
+        });
+        assert.deepEqual(await source.sample(), [
+            { name: 'delivery-rate', unit: 'messages/s', resource: 'line+1', value: 1.5 }
+        ]);
+        assert.equal(requests.length, 1);
+        const [{ binary, args, timeout }] = requests;
+        const url = new URL(args.at(-1), 'https://kubernetes.invalid');
+        assert.equal(binary, 'kubectl');
+        assert.deepEqual(args.slice(0, -1), ['get', '--context=edge', '--request-timeout=5s', '--raw']);
+        assert.equal(url.pathname, '/api/v1/namespaces/monitor/services/http:prometheus:http/proxy/api/v1/query');
+        assert.equal(url.searchParams.get('query'), query);
+        assert.equal(url.searchParams.get('limit'), '201');
+        assert.equal(timeout, 6000);
+    });
+
+    it('bounds concurrent Kubernetes queries across monitoring sources and hides command failures', async () => {
+        const kubernetes = { context: 'edge', namespace: 'monitor', service: 'prometheus', port: 'http' };
+        const metrics = Array.from({ length: 6 }, (unused, index) => {
+            return { name: `queue-${index}`, query: `queue_${index}`, unit: 'messages' };
+        });
+        let current = 0;
+        let peak = 0;
+        async function run() {
+            current += 1;
+            peak = Math.max(peak, current);
+            await new Promise((resolve) => { setImmediate(resolve); });
+            current -= 1;
+            throw new Error('private Kubernetes command output');
+        }
+        const sources = ['left', 'right'].map((site) => { return prometheusLoad({ site, kubernetes, metrics }, {}, { run }); });
+        const groups = await Promise.all(sources.map((source) => { return source.sample(); }));
+        assert.equal(peak, 6);
+        assert.equal(groups.flat().length, 12);
+        assert.ok(groups.flat().every(({ error }) => { return error === 'Prometheus query failed'; }));
     });
 });

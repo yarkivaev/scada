@@ -14,6 +14,7 @@ const kubeName = z.string().regex(/^[a-z0-9][a-z0-9.-]{0,252}$/u);
 const kubeTunnel = z.strictObject({
     context: contextName, namespace: kubeName, pod: kubeName, port: z.int().min(1).max(65535)
 });
+const kubeService = z.strictObject({ context: contextName, namespace: kubeName, service: kubeName, port: kubeName });
 const historyStore = z.strictObject({
     kubernetes: kubeTunnel, database: z.string().min(1).max(128),
     username: z.string().min(1).max(128), passwordEnv: credential
@@ -24,7 +25,7 @@ const history = z.strictObject({
 });
 const telemetry = z.strictObject({
     site: contextName,
-    kubernetes: z.strictObject({ context: contextName, namespace: kubeName, service: kubeName, port: kubeName }),
+    kubernetes: kubeService,
     sensors: z.record(contextName, z.array(z.string().min(1).max(200)).min(1).max(30))
 }).refine(({ sensors }) => {
     return Object.keys(sensors).length > 0 && Object.keys(sensors).length <= 25;
@@ -40,10 +41,12 @@ const metric = z.strictObject({
     name: contextName, query: z.string().min(1).max(5000), unit: z.string().max(40),
     resourceLabel: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/u).optional()
 });
-const prometheus = z.strictObject({
-    site: contextName, url: z.string().min(1), tokenEnv: credential.optional(), internalService: z.boolean().optional(),
-    metrics: z.array(metric).min(1).max(30)
-});
+const prometheusFields = { site: contextName, metrics: z.array(metric).min(1).max(30) };
+const prometheus = z.union([
+    z.strictObject({ ...prometheusFields, url: z.string().min(1), tokenEnv: credential.optional(),
+        internalService: z.boolean().optional() }),
+    z.strictObject({ ...prometheusFields, kubernetes: kubeService })
+]);
 const control = z.strictObject({
     site: contextName, envPrefix: credential.default('CONTROL'),
     quorum: z.boolean().optional(),
