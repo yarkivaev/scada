@@ -19,7 +19,7 @@ describe('quorum controller load observations', () => {
         } }, {}, {
             async run(binary, args) {
                 assert.equal(binary, 'kubectl');
-                assert.deepEqual(args, ['get', '--context=edge', '--request-timeout=5s', '--raw',
+                assert.deepEqual(args, ['get', '--context=edge', '--raw',
                     '/api/v1/namespaces/apps/services/http:control-observer:http/proxy/v1/observations/control']);
                 return JSON.stringify({ metrics: expected });
             }

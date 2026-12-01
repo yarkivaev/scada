@@ -24,7 +24,7 @@ describe('replicated history watermark observations', () => {
             { name: 'history-watermark-lag', resource: 'line', unit: 's', error: 'standby has no stored observations' }
         ]);
         for (const [index, context] of ['home', 'backup'].entries()) {
-            assert.deepEqual(calls[index], ['get', `--context=${context}`, '--request-timeout=5s', '--raw',
+            assert.deepEqual(calls[index], ['get', `--context=${context}`, '--raw',
                 '/api/v1/namespaces/apps/services/http:watermarks:http/proxy/v1/history/last-observations?machines=mill%2Cline']);
         }
     });
