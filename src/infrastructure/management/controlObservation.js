@@ -27,7 +27,7 @@ export default function controlObservation({ keyPrefix, envPrefix = 'CONTROL', q
     }
 
     return async function observe(req, res) {
-        if (req.url !== '/v1/observations/control') {
+        if (req.url?.split('?', 1)[0] !== '/v1/observations/control') {
             reply(res, 404, { error: 'control observation not found' });
             return;
         }

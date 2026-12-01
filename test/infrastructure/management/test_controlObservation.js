@@ -28,7 +28,7 @@ describe('control observation endpoint', () => {
             const path = `${observer.url}/v1/observations/control`;
             assert.equal((await fetch(`${observer.url}/v3/kv/range`)).status, 404);
             assert.equal((await fetch(path, { method: 'POST' })).status, 405);
-            const [response, repeated] = await Promise.all([fetch(path), fetch(path)]);
+            const [response, repeated] = await Promise.all([fetch(path), fetch(`${path}?timeout=8s`)]);
             assert.equal(response.status, 200);
             assert.equal(response.headers.get('cache-control'), 'no-store');
             const data = await response.json();
