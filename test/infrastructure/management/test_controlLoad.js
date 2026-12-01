@@ -12,6 +12,21 @@ async function listening(handler) {
 }
 
 describe('quorum controller load observations', () => {
+    it('reads control observations through the dedicated Kubernetes Service without local etcd credentials', async () => {
+        const expected = [{ name: 'etcd-voters', unit: 'members', value: 3 }];
+        const source = controlLoad({ site: 'central', kubernetes: {
+            context: 'edge', namespace: 'apps', service: 'control-observer', port: 'http'
+        } }, {}, {
+            async run(binary, args) {
+                assert.equal(binary, 'kubectl');
+                assert.deepEqual(args, ['get', '--context=edge', '--request-timeout=5s', '--raw',
+                    '/api/v1/namespaces/apps/services/http:control-observer:http/proxy/v1/observations/control']);
+                return JSON.stringify({ metrics: expected });
+            }
+        });
+        assert.deepEqual(await source.sample(), expected);
+    });
+
     it('reads actual placement from the control store without requesting any writes', async () => {
         const requests = [];
         const kvs = Object.entries({

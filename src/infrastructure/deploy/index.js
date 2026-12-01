@@ -7,6 +7,7 @@ export { default as publishControlCatalog } from '../../application/control/publ
 export { default as deploymentPatch } from './deploymentPatch.js';
 export { default as reconcileDeployments } from './reconcileDeployments.js';
 export { default as serveReconciliation } from '../management/serveReconciliation.js';
+export { default as controlObservation, openControlObservation } from '../management/controlObservation.js';
 export { default as reconcileStoredChoice } from '../../application/control/reconcileStoredChoice.js';
 export { default as operateKiosk } from '../management/kiosk/operateKiosk.js';
 export { default as bootstrapKubeStorage } from './bootstrapKubeStorage.js';

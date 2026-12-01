@@ -541,6 +541,14 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
             await client.query("UPDATE history_checkpoints SET valid=false WHERE machine='role'");
             await client.query("DELETE FROM history_admissions WHERE event_id='role-event'");
             const rolePool={query:client.query.bind(client),async connect(){return {query:client.query.bind(client),release(){}};}};
+            const observed = historyPg(rolePool);
+            const latest = Date.now() - 1000;
+            assert.equal(await observed.latestObservation('role'), null);
+            await observed.accept('role', [
+                { eventId: 'role-last', channel: 'value', time: latest, value: 2 },
+                { eventId: 'role-previous', channel: 'value', time: latest - 1000, value: 1 }
+            ]);
+            assert.equal(await observed.latestObservation('role'), latest);
             const roleHistory=historyPg(rolePool,{observations:()=>{return {};}});
             const delivered=[{topic:'role/topic',ts:Date.now(),value:7}];
             await roleHistory.prepare(delivered);await roleHistory.complete(delivered);

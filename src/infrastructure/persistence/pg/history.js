@@ -10,6 +10,7 @@ import historyCorrection from './historyCorrection.js';
 import historyConfigure from './historyConfigure.js';
 import segmentContinue from '../../../domain/segment/segmentContinue.js';
 import pgHistorySession from './historySession.js';
+import { latestHistoryObservation } from './historyObservations.js';
 
 export const historyProtocol = 'stateful-correction-v1';
 
@@ -176,16 +177,16 @@ export default function historyPg(pool, { retentionDays = 30, now = Date.now, ob
     claimScope = false, classifierOrigin, statementTimeoutMs, purgeBatchSize, continuationSeconds } = {}) {
     if (![1,1000].includes(timeScale) || (timeScale!==1 && !observationSource)) {throw new TypeError('External history supports millisecond or microsecond coordinates');}
     if (!Number.isSafeInteger(retentionDays) || retentionDays <= 0) { throw new TypeError('Positive retentionDays required'); }
-    const ownedProperties = ownedProcessorProperties(processorProperties);
     if (!['oldest', 'live'].includes(workPolicy)) { throw new TypeError('Invalid history work policy'); }
     const settings = {
         observationSource, timeScale, workPolicy, claimScope, classifierOrigin, statementTimeoutMs,
-        processorProperties: ownedProperties, continueStoredPhase: continuationSeconds ? segmentContinue(continuationSeconds) : null
+        processorProperties: ownedProcessorProperties(processorProperties), continueStoredPhase: continuationSeconds ? segmentContinue(continuationSeconds) : null
     };
     function cutoff() { return (now() - retentionDays * 86400000)*timeScale; }
     const admission=observationSource ? historyAdmission(pool,{now:()=>{return now()*timeScale;},timeScale,timestamp}) : null;
     return {
         ...(admission ?? {}),
+        ...(!observationSource && { latestObservation: latestHistoryObservation(pool, statementTimeoutMs) }),
         configure(machine, topics, bucketMs = 30000, classifierKey = undefined) {
             if (classifierKey && !observationSource) {throw new TypeError('Stateful classification requires an external observation source');}
             if (!Array.isArray(topics) || topics.length > 500 || !Number.isSafeInteger(bucketMs) || bucketMs <= 0) { throw new TypeError('Invalid history topics'); }

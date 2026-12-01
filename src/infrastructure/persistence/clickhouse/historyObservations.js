@@ -119,6 +119,12 @@ async function registerSource(client, pool, machine, added, { now, reset }) {
 /** Raw measurements stay in ClickHouse; only topic mappings and correction state are in PostgreSQL. */
 export default function historyObservations(client, pool, { now = Date.now } = {}) {
     return {
+        async latestObservation(machine) {
+            const topics = await pool.query('SELECT 1 FROM history_topics WHERE machine=$1 LIMIT 1', [machine]);
+            if (!topics.rows.length) { return null; }
+            const times = await extremes(client, pool, machine, 'DESC', usableCutoff(await retentionFloor(pool)));
+            return times.length ? Math.floor(Math.max(...times) / 1000) : null;
+        },
         async start(machine) {
             const times = await extremes(client, pool, machine, 'ASC', usableCutoff(await retentionFloor(pool)));
             if (!times.length) { throw new Error('Raw ClickHouse history is unavailable; correction remains pending'); }

@@ -44,6 +44,7 @@ export default function clickhouseLocalHistory(client, pool, { retentionDays = 3
     });
     return {
         ...history, ready,
+        latestObservation(machine) { return observations(pool).latestObservation(machine); },
         watermark() { return historyWatermark(pool, observations); },
         purge() { return historyRetention(client, pool, { retentionDays, now, ready }); },
         async configure(...args) { await ready(); return history.configure(...args); }

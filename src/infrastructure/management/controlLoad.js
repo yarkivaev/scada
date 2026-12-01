@@ -1,7 +1,9 @@
 /** Read desired placement and observe the configured quorum endpoints. */
 import { clientFromEnv } from '../../application/control/controlClient.js';
 import controlStore from '../../application/control/controlStore.js';
-import { urlOf } from './protocol.js';
+import { z } from 'zod';
+import { managementMetric, urlOf } from './protocol.js';
+import kubeObservation from './kubeObservation.js';
 
 function placement({ catalog, assignments }) {
     if (!Array.isArray(catalog?.nodes) || !Array.isArray(catalog.tasks)) {
@@ -83,7 +85,19 @@ function quorumReader(endpoints, env, prefix) {
     };
 }
 
-export default function controlLoad({ site, envPrefix, keyPrefix, quorum }, env) {
+const serviceResponse = z.object({ metrics: z.array(managementMetric).max(500) });
+
+export default function controlLoad({ site, envPrefix, keyPrefix, quorum, kubernetes }, env, { run } = {}) {
+    if (kubernetes) {
+        return { site, async sample() {
+            try {
+                const data = await kubeObservation(kubernetes, '/v1/observations/control', run);
+                return serviceResponse.parse(data).metrics;
+            } catch {
+                throw new Error('control observation unavailable');
+            }
+        } };
+    }
     const endpoints = (env[`${envPrefix}_ENDPOINTS`] ?? '').split(',').map((endpoint) => { return endpoint.trim(); }).filter(Boolean);
     endpoints.forEach((endpoint) => { urlOf(endpoint); });
     const store = controlStore(clientFromEnv(env, envPrefix), keyPrefix);
