@@ -146,12 +146,22 @@ servers:
                 members: [{ name: 'lab', state: 'ready' }] }]);
             return true;
         });
-        const { stdout } = await exec(process.execPath, [cli, 'status', '--server', api.server, '--context', 'live'], {
+        const profile = join(directory, 'status-profile.json');
+        await writeFile(profile, JSON.stringify({ groups: { live: {
+            sites: [{ name: 'forge', role: 'Collector' }],
+            flows: [{ from: 'forge', to: 'mill', kind: 'telemetry', streams: 1 }]
+        } } }));
+        const args = [cli, 'status', '--server', api.server, '--context', 'live', '--topology', profile];
+        const { stdout } = await exec(process.execPath, args, {
             env: { ...process.env, SCADA_TOKEN: readToken }, timeout: 5000
         }).catch((error) => { return error; });
-        assert.match(stdout, /^live\tdegraded$/mu);
-        assert.match(stdout, /^live\tforge\/reader\.service\tready$/mu);
-        assert.match(stdout, /^live\tmill\tunknown\tfetch failed$/mu);
+        assert.match(stdout, /^SCADA \/ live {3}DEGRADED$/mu);
+        assert.match(stdout, /forge.*Collector.*ready.*1\/1/u);
+        assert.match(stdout, /mill: fetch failed/u);
+        assert.match(stdout, /forge -> mill.*telemetry \(1\)/u);
+        await assert.rejects(exec(process.execPath, [...args, '--watch'], {
+            env: { ...process.env, SCADA_TOKEN: readToken }, timeout: 5000
+        }), /--watch requires an interactive terminal/u);
         assert.equal((await api.run(['status', '--context', 'trial'], readToken)).contexts[0].state, 'ready');
         await tool(directory, 'systemctl', "process.stdout.write('LoadState=loaded\\nActiveState=inactive\\n');");
         await assert.rejects(api.run(['status', '--context', 'live'], readToken), ({ code, stdout: report }) => {
@@ -177,6 +187,33 @@ servers:
         await assert.rejects(launch({ forge: target }, {}, [], { groups: { live: [] } }), /invalid inventory at groups.live/u);
         await assert.rejects(launch({ forge: target }, {}, [], { groups: { live: ['forge', 'forge'] } }),
             /invalid inventory at groups.live/u);
+    });
+
+    it('loads only the observation sources of the selected group', async () => {
+        const metrics = createServer((_req, res) => {
+            res.end(JSON.stringify({ status: 'success', data: { resultType: 'scalar', result: [0, '4'] } }));
+        });
+        metrics.listen(0, '127.0.0.1');
+        await once(metrics, 'listening');
+        try {
+            const url = `http://127.0.0.1:${metrics.address().port}`;
+            const entries = ['forge', 'lab'].map((site) => {
+                return [site, { site, url, metrics: [{ name: 'readiness', query: 'sum(up)', unit: 'count' }] }];
+            });
+            const target = { runtime: 'systemd', units: { 'reader.service': 'running' } };
+            const api = await launch({ forge: target, lab: target, offline: target }, {}, [], {
+                groups: { live: ['forge'], trial: ['lab'], isolated: ['offline'] },
+                observations: { prometheus: Object.fromEntries(entries) }
+            });
+            const result = await api.run(['load', '--context', 'live'], readToken);
+            assert.deepEqual(result.load.metrics.map(({ site }) => { return site; }), ['forge']);
+            assert.equal(result.load.metrics[0].metrics[0].value, 4);
+            assert.deepEqual(await api.run(['load', '--context', 'isolated'], readToken), {
+                load: { brokers: [], metrics: [] }
+            });
+        } finally {
+            metrics.close();
+        }
     });
 
     it('shows the production document before runtime details and preserves declared flows', async () => {

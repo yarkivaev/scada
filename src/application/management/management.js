@@ -1,10 +1,10 @@
 import groupedContexts from './groupedContexts.js';
 import topologyStatus from './topologyStatus.js';
 
-function presentation(execute, topology, describe, network) {
+function presentation(execute, topology, describe, network, groups) {
     return (command) => {
         if (command.action === 'load') {
-            return network.load(command.context);
+            return network.load(command.context, groups?.get(command.context));
         }
         if (command.action === 'status' && topology) {
             return topologyStatus(topology, describe, command.context, network.traffic);
@@ -69,5 +69,5 @@ export default function management(targets, topology, network, groups) {
     }
 
     const handler = groups ? groupedContexts(groups, describe, targetOf) : execute;
-    return { execute: presentation(handler, groups ? undefined : topology, describe, network) };
+    return { execute: presentation(handler, groups ? undefined : topology, describe, network, groups) };
 }

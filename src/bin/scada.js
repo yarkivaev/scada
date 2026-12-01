@@ -3,15 +3,18 @@ import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import loadText from '../application/management/loadText.js';
 import terminalLabel from '../application/management/terminalLabel.js';
+import statusDashboard, { statusSelectionCount } from '../application/management/statusDashboard.js';
 import topologyText from '../application/management/topologyText.js';
 import management from '../application/management/management.js';
 import readInventory from '../infrastructure/management/inventory.js';
 import managementServer from '../infrastructure/management/server.js';
 import { request, send } from '../infrastructure/management/protocol.js';
+import { loadStatusSnapshot, readStatusProfile } from '../infrastructure/management/statusSnapshot.js';
+import statusWatch from '../infrastructure/management/statusWatch.js';
 
 const usage = `Usage:
   scada contexts
-  scada status [--context NAME]
+  scada status [--context NAME] [--watch] [--topology PATH]
   scada load [--context SITE]
   scada get components [--context NAME]
   scada logs COMPONENT --context NAME [--tail LINES]
@@ -32,7 +35,9 @@ const clientOptions = {
     server: { type: 'string' },
     context: { type: 'string' },
     output: { type: 'string', default: 'text' },
-    tail: { type: 'string' }
+    tail: { type: 'string' },
+    watch: { type: 'boolean', default: false },
+    topology: { type: 'string' }
 };
 const serverOptions = {
     config: { type: 'string' },
@@ -109,6 +114,28 @@ function incompleteLoad({ brokers, metrics }) {
         metrics.some((source) => { return source.error || source.metrics.some(({ error }) => { return Boolean(error); }); });
 }
 
+function validateStatusOptions(command, { output, watch, topology }) {
+    if ((watch || topology) && (command.action !== 'status' || output !== 'text')) {
+        throw new Error('--watch and --topology require text status');
+    }
+}
+
+async function statusOutput(url, token, command, values) {
+    const profile = await readStatusProfile(values.topology ?? process.env.SCADA_STATUS_TOPOLOGY);
+    if (values.watch) {
+        if (!process.stdin.isTTY || !process.stdout.isTTY) { throw new Error('--watch requires an interactive terminal'); }
+        return statusWatch({ fetchSnapshot: (options) => { return loadStatusSnapshot(url, token, command, profile, options); },
+            render: statusDashboard, getSelectionCount: statusSelectionCount, interval: 10000 });
+    }
+    const result = await send(url, token, command);
+    const grouped = result.contexts?.some(({ members }) => { return members; });
+    const text = grouped ? statusDashboard(await loadStatusSnapshot(url, token, command, profile, { status: result }),
+        { columns: process.stdout.columns }) : textOf(result);
+    process.stdout.write(`${text}\n`);
+    if (unhealthy(result)) { process.exitCode = 1; }
+    return undefined;
+}
+
 async function client(args) {
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: clientOptions });
     const command = commandOf(positionals, values);
@@ -117,12 +144,15 @@ async function client(args) {
     if (!url || !token || !['text', 'json'].includes(values.output)) {
         throw new Error('set --server (or SCADA_SERVER), SCADA_TOKEN and use text or json output');
     }
+    validateStatusOptions(command, values);
+    if (command.action === 'status' && values.output === 'text') { return statusOutput(url, token, command, values); }
     const result = await send(url, token, command);
     const text = values.output === 'json' ? JSON.stringify(result) : textOf(result);
     process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
     if ((command.action === 'status' && unhealthy(result)) || (result.load && incompleteLoad(result.load))) {
         process.exitCode = 1;
     }
+    return undefined;
 }
 
 async function serve(args) {

@@ -119,4 +119,19 @@ describe('Prometheus load observations', () => {
             prometheusLoad({ url: 'https://example.invalid', tokenEnv: 'MONITOR_TOKEN' }, {});
         }, /missing credential MONITOR_TOKEN/u);
     });
+
+    it('only allows explicit Kubernetes service HTTP for anonymous queries', () => {
+        const url = 'http://metrics.monitoring.svc:80';
+        const config = { site: 'central', url, internalService: true, metrics: [] };
+        assert.equal(prometheusLoad(config, {}).site, 'central');
+        assert.throws(() => {
+            prometheusLoad({ ...config, tokenEnv: 'MONITOR_TOKEN' }, { MONITOR_TOKEN: 'read-only-example' });
+        }, /unauthenticated Kubernetes service/u);
+        assert.throws(() => {
+            prometheusLoad({ ...config, url: 'http://metrics.monitoring.svc.example.invalid' }, {});
+        }, /unauthenticated Kubernetes service/u);
+        assert.throws(() => {
+            prometheusLoad({ ...config, url: `${url}/proxy` }, {});
+        }, /unauthenticated Kubernetes service/u);
+    });
 });

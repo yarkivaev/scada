@@ -91,18 +91,19 @@ function deadline({ action, forwarded }) {
     return forwarded ? 45000 : 90000;
 }
 
-export async function send(server, token, command) {
+export async function send(server, token, command, { signal } = {}) {
     const url = urlOf(server);
+    const timeout = AbortSignal.timeout(deadline(command));
     const response = await fetch(url, {
         method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify(command),
         redirect: 'error',
-        signal: AbortSignal.timeout(deadline(command))
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
     });
     const data = await response.json().catch(() => { return null; });
     if (command.action === 'status' && response.status === 400 && data?.error === 'invalid management command') {
-        return send(server, token, { ...command, action: 'components' });
+        return send(server, token, { ...command, action: 'components' }, { signal });
     }
     if (!response.ok) {
         throw new Error(typeof data?.error === 'string' ? data.error : `management HTTP ${response.status}`);

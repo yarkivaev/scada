@@ -17,7 +17,8 @@ const metric = z.strictObject({
     resourceLabel: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/u).optional()
 });
 const prometheus = z.strictObject({
-    site: contextName, url: z.string().min(1), tokenEnv: credential.optional(), metrics: z.array(metric).min(1).max(30)
+    site: contextName, url: z.string().min(1), tokenEnv: credential.optional(), internalService: z.boolean().optional(),
+    metrics: z.array(metric).min(1).max(30)
 });
 const control = z.strictObject({
     site: contextName, envPrefix: credential.default('CONTROL'),
