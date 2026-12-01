@@ -1,6 +1,7 @@
 /** Read bounded RabbitMQ queue snapshots through the management HTTP API. */
 import responseJson from './responseJson.js';
 import { urlOf } from './protocol.js';
+import { kubectlPortForward } from './kubectlPortForward.js';
 
 const pageSize = 100;
 const maxPages = 10;
@@ -33,9 +34,7 @@ function credentials({ username, passwordEnv }, env) {
     return { authorization: `Basic ${encoded}` };
 }
 
-export default function rabbitmqLoad({ site, url, vhost, prefix, username, passwordEnv }, env) {
-    const { origin } = urlOf(url);
-    const headers = credentials({ username, passwordEnv }, env);
+function queueEndpoint(origin, vhost, prefix) {
     const endpoint = new URL(`/api/queues/${encodeURIComponent(vhost)}`, origin);
     const search = endpoint.searchParams;
     search.set('pagination', 'true');
@@ -44,11 +43,22 @@ export default function rabbitmqLoad({ site, url, vhost, prefix, username, passw
         search.set('name', `^${prefix.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`);
         search.set('use_regex', 'true');
     }
+    return endpoint;
+}
 
-    async function page(index) {
+export default function rabbitmqLoad({ site, url, kubernetes, vhost, prefix, username, passwordEnv }, env,
+    { forward = kubectlPortForward } = {}) {
+    const origin = url && urlOf(url).origin;
+    const headers = credentials({ username, passwordEnv }, env);
+    const tunnel = kubernetes && {
+        context: kubernetes.context, namespace: kubernetes.namespace, target: `pod/${kubernetes.pod}`,
+        port: kubernetes.port, timeout: 4000
+    };
+
+    async function page(endpoint, index, signal) {
         const target = new URL(endpoint);
         target.searchParams.set('page', String(index));
-        const response = await fetch(target, { headers, redirect: 'error', signal: AbortSignal.timeout(8000) })
+        const response = await fetch(target, { headers, redirect: 'error', signal })
             .catch(() => { throw new Error('RabbitMQ management endpoint unavailable'); });
         if (!response.ok) {
             throw new Error(`RabbitMQ management HTTP ${response.status}`);
@@ -60,13 +70,15 @@ export default function rabbitmqLoad({ site, url, vhost, prefix, username, passw
         return data;
     }
 
-    async function sample() {
-        const first = await page(1);
+    async function readQueues(address) {
+        const endpoint = queueEndpoint(address, vhost, prefix);
+        const signal = AbortSignal.timeout(7000);
+        const first = await page(endpoint, 1, signal);
         if (first.page_count > maxPages) {
             throw new Error('RabbitMQ queue scope is too large; configure a narrower prefix');
         }
         const rest = await Promise.all(Array.from({ length: Math.max(0, first.page_count - 1) }, (unused, index) => {
-            return page(index + 2);
+            return page(endpoint, index + 2, signal);
         }));
         const rows = [first, ...rest].flatMap(({ items }) => { return items; });
         const queues = new Map(rows.filter((row) => {
@@ -75,5 +87,5 @@ export default function rabbitmqLoad({ site, url, vhost, prefix, username, passw
         return Array.from(queues.values());
     }
 
-    return { site, sample };
+    return { site, sample() { return tunnel ? forward(tunnel, readQueues) : readQueues(origin); } };
 }
