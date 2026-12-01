@@ -1,3 +1,4 @@
+import groupedContexts from './groupedContexts.js';
 import topologyStatus from './topologyStatus.js';
 
 function presentation(execute, topology, describe, network) {
@@ -16,7 +17,7 @@ function presentation(execute, topology, describe, network) {
  * Runtime port: components(), logs(id, tail), plan(), apply().
  * The application only knows context names and normalized results.
  */
-export default function management(targets, topology, network) {
+export default function management(targets, topology, network, groups) {
     const applying = new Set();
 
     function targetOf(name, forwarded) {
@@ -67,5 +68,6 @@ export default function management(targets, topology, network) {
         return action === 'plan' ? target.adapter.plan() : apply(target);
     }
 
-    return { execute: presentation(execute, topology, describe, network) };
+    const handler = groups ? groupedContexts(groups, describe, targetOf) : execute;
+    return { execute: presentation(handler, groups ? undefined : topology, describe, network) };
 }

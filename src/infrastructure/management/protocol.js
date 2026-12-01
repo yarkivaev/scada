@@ -11,7 +11,7 @@ export const request = z.discriminatedUnion('action', [
     z.strictObject({ action: z.literal('components'), context: contextName.optional(), ...scope }),
     z.strictObject({
         action: z.literal('logs'), context: contextName, ...scope,
-        component: z.string().min(1).max(300), tail: z.int().min(1).max(1000).default(100)
+        component: z.string().min(1).max(381), tail: z.int().min(1).max(1000).default(100)
     }),
     z.strictObject({ action: z.literal('plan'), context: contextName, ...scope }),
     z.strictObject({ action: z.literal('apply'), context: contextName, ...scope })
@@ -36,9 +36,12 @@ export function urlOf(value) {
 const component = z.object({
     id: z.string(), state: z.enum(['ready', 'stopped', 'pending', 'failed'])
 });
+const state = z.enum(['ready', 'degraded', 'unknown']);
+const groupMember = z.object({ name: contextName, state, error: z.string().optional() });
 const changes = z.object({ changes: z.array(z.object({ id: z.string(), action: z.string() })) });
 const components = z.object({ contexts: z.array(z.union([
-    z.object({ name: contextName, components: z.array(component) }),
+    z.object({ name: contextName, components: z.array(component), state: state.optional(),
+        members: z.array(groupMember).optional() }),
     z.object({ name: contextName, error: z.string() })
 ])) });
 const traffic = z.enum(['flowing', 'idle', 'unknown']);
@@ -59,7 +62,6 @@ const load = z.object({ load: z.object({
     brokers: z.array(z.union([z.object({ ...source, queues: z.array(queue) }), sourceError])),
     metrics: z.array(z.union([z.object({ ...source, metrics: z.array(metric) }), sourceError]))
 }) });
-const state = z.enum(['ready', 'degraded', 'unknown']);
 const topology = z.object({ topology: z.object({
     state,
     namespace: z.array(z.string()),

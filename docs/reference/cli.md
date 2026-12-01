@@ -23,7 +23,7 @@ can reach the runtimes. Put the inventory, kubeconfigs, release files and
 runtime credentials on that host.
 For systemd nodes on other hosts, run a service on each node and add a
 `remote` context to the central service. A context is an operator-chosen name
-for one managed target. It can represent a site, a cluster release, or a node.
+for a managed target, such as a cluster release or a node, or a named group of targets.
 
 Save an inventory such as `management.json` on the management host.
 
@@ -82,9 +82,44 @@ npx scada plan --context plant
 npx scada apply --context plant
 ```
 
+### Grouped management contexts
+
+Add `groups` to an inventory to expose named, read-only groups on a single
+management server. Each group needs at least one member. Member names must
+be unique within a group and refer to entries in `contexts`. Update workstation
+CLIs to the release that supports groups before enabling this option. Older CLIs
+can list observed components but omit member errors and aggregate readiness.
+
+```json
+{
+  "groups": {
+    "live": ["plant", "gateway"],
+    "trial": ["remote-edge"]
+  }
+}
+```
+
+`scada contexts` lists the group names. `scada status` reports readiness for
+every group, and `scada status --context live` limits the report to `live`.
+A group is `ready` when every member reports ready components and `unknown`
+when no member reports any components. A group with an unhealthy component
+or observations from only some members is `degraded`. The report includes
+each member's readiness, any runtime errors, and components from reachable
+members. `scada status` exits with code 1 when a selected group is `degraded`
+or `unknown`.
+
+`scada get components --context live` uses the same report. Component IDs
+include the member name so repeated workload and unit names stay distinct.
+Pass the full ID to `scada logs`, for example
+`scada logs gateway/scada-collector.service --context live`. With `groups`
+configured, the underlying target names are internal to the inventory and
+`scada status` shows the grouped runtime report even when a `system` document
+is configured. To use `plan` or `apply`, connect to a server that exposes the
+individual target through a flat inventory.
+
 ### Production topology
 
-To make `scada status` a production overview, add the plant's existing
+To make `scada status` a production overview for a flat inventory, add the plant's existing
 [system document](../deploy.md) to the gateway inventory. The gateway expands
 its includes, namespaces, templates and routes. A server in the document maps
 to a management context with the same name by default. Use `system.sites` to

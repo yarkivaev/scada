@@ -147,6 +147,7 @@ jobs:
           docker build "${labels[@]}" -t "$NODE_IMAGE:$VERSION" .
           docker build "${labels[@]}" -t "$JVM_IMAGE:$VERSION" -f stream-processing/Dockerfile stream-processing
           docker run --rm "$NODE_IMAGE:$VERSION" --help
+          docker run --rm --entrypoint kubectl "$NODE_IMAGE:$VERSION" version --client
           docker run --rm --entrypoint scada-install-app "$NODE_IMAGE:$VERSION" --help
           docker run --rm --entrypoint node "$NODE_IMAGE:$VERSION" --input-type=module -e \
             "import Database from 'better-sqlite3'; new Database(':memory:').close()"

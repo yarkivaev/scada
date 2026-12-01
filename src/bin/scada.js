@@ -2,6 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import loadText from '../application/management/loadText.js';
+import terminalLabel from '../application/management/terminalLabel.js';
 import topologyText from '../application/management/topologyText.js';
 import management from '../application/management/management.js';
 import readInventory from '../infrastructure/management/inventory.js';
@@ -59,6 +60,15 @@ function commandOf([verb, arg, ...rest], { context, tail }) {
     return result.data;
 }
 
+function groupRows(name, state, members, components) {
+    return [`${name}\t${state}`, ...members.map((member) => {
+        const row = `${name}\t${member.name}\t${member.state}`;
+        return member.error ? `${row}\t${terminalLabel(member.error)}` : row;
+    }), ...components.map((component) => {
+        return `${name}\t${terminalLabel(component.id)}\t${component.state}`;
+    })];
+}
+
 function textOf({ contexts, changes, logs, topology, load }) {
     if (topology) {
         return topologyText(topology);
@@ -67,7 +77,10 @@ function textOf({ contexts, changes, logs, topology, load }) {
         return loadText(load);
     }
     if (contexts) {
-        return contexts.flatMap(({ name, runtime, components, error }) => {
+        return contexts.flatMap(({ name, runtime, components, error, state: readiness, members }) => {
+            if (members) {
+                return groupRows(name, readiness, members, components);
+            }
             if (components?.length) {
                 return components.map(({ id, state }) => { return `${name}\t${id}\t${state}`; });
             }
@@ -80,7 +93,10 @@ function textOf({ contexts, changes, logs, topology, load }) {
     return logs;
 }
 
-function contextUnhealthy({ error, components }) {
+function contextUnhealthy({ error, components, state: readiness }) {
+    if (readiness) {
+        return readiness !== 'ready';
+    }
     return Boolean(error) || !components?.length || components.some(({ state }) => { return state !== 'ready'; });
 }
 
@@ -114,9 +130,9 @@ async function serve(args) {
     if (!config || Boolean(cert) !== Boolean(key) || !/^\d{1,5}$/u.test(port) || Number(port) > 65535) {
         throw new Error('serve requires --config and accepts --port 0-65535 and a --cert/--key pair');
     }
-    const { targets, topology, network } = await readInventory(config, process.env);
+    const { targets, topology, network, groups } = await readInventory(config, process.env);
     const tls = cert ? { cert: await readFile(cert), key: await readFile(key) } : undefined;
-    const { address, server } = await managementServer(management(targets, topology, network), {
+    const { address, server } = await managementServer(management(targets, topology, network, groups), {
         host, port: Number(port), tls, token: process.env.SCADA_TOKEN, readToken: process.env.SCADA_READ_TOKEN
     });
     function close() {

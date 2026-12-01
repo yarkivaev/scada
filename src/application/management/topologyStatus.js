@@ -1,5 +1,5 @@
 /** Add runtime evidence to declared sites without interpreting it as stream health. */
-function contextState(result) {
+export function contextState(result) {
     if (!result.components?.length) {
         return 'unknown';
     }
