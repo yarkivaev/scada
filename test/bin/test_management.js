@@ -18,9 +18,9 @@ async function tool(directory, name, body) {
     await writeFile(join(directory, name), `#!/usr/bin/env node\n${body}`, { mode: 0o755 });
 }
 
-async function serve(directory, contexts, extraEnv = {}, flags = [], { system, observations } = {}) {
+async function serve(directory, contexts, extraEnv = {}, flags = [], { system, observations, groups } = {}) {
     const config = join(directory, 'config.json');
-    await writeFile(config, JSON.stringify({ contexts, system, observations }));
+    await writeFile(config, JSON.stringify({ contexts, system, observations, groups }));
     const child = spawn(process.execPath, [cli, 'serve', '--config', config, '--port', '0', ...flags], {
         env: { ...process.env, SCADA_TOKEN: token, SCADA_READ_TOKEN: readToken,
             PATH: `${directory}:${process.env.PATH}`, ...extraEnv },
@@ -76,11 +76,108 @@ describe('SCADA management over HTTP', function () {
         await rm(directory, { recursive: true, force: true });
     });
 
-    async function launch(contexts, env, flags) {
-        const server = await serve(directory, contexts, env, flags);
+    async function launch(contexts, env, flags, config) {
+        const server = await serve(directory, contexts, env, flags, config);
         servers.push(server);
         return server;
     }
+
+    it('exposes only groups and scopes duplicate component IDs and logs to their members', async () => {
+        await writeFile(join(directory, 'plant.yaml'), `namespace:
+  - id: forge
+profiles:
+  cell:
+    variables:
+      cluster: sample
+servers:
+  - id: forge
+    profile:
+      id: cell
+`);
+        await tool(directory, 'kubectl', `
+            const args = process.argv.slice(2);
+            if (args[0] === 'logs') {
+                if (args[3] !== 'deployment/reader' || args[4] !== '--tail=12') process.exit(2);
+                process.stdout.write(args[1]);
+            } else {
+                process.stdout.write(JSON.stringify({ kind: 'Deployment', metadata: { name: 'reader', generation: 1 },
+                    status: { observedGeneration: 1, availableReplicas: 1, updatedReplicas: 1 } }));
+            }
+        `);
+        const target = { runtime: 'kubernetes', kubeContext: 'forge', namespace: 'plant',
+            workloads: ['deployment/reader'] };
+        const api = await launch({ forge: target, mill: { ...target, kubeContext: 'mill' },
+            lab: { ...target, kubeContext: 'lab' } }, {}, [], {
+            groups: { live: ['forge', 'mill'], trial: ['lab'] }, system: { file: 'plant.yaml' }
+        });
+        assert.deepEqual(await api.run(['contexts'], readToken), { contexts: [
+            { name: 'live', runtime: 'group' }, { name: 'trial', runtime: 'group' }
+        ] });
+        const expected = { contexts: [{ name: 'live', state: 'ready', components: [
+            { id: 'forge/deployment/reader', state: 'ready' }, { id: 'mill/deployment/reader', state: 'ready' }
+        ], members: [{ name: 'forge', state: 'ready' }, { name: 'mill', state: 'ready' }] }] };
+        assert.deepEqual(await api.run(['status', '--context', 'live'], readToken), expected);
+        assert.deepEqual(await api.run(['get', 'components', '--context', 'live'], readToken), expected);
+        assert.deepEqual(await api.run(['logs', 'mill/deployment/reader', '--context', 'live', '--tail', '12'], readToken),
+            { logs: '--context=mill' });
+        await assert.rejects(api.run(['logs', 'lab/deployment/reader', '--context', 'live'], readToken), /unknown component/u);
+        await assert.rejects(api.run(['plan', '--context', 'live']), /read-only/u);
+        await assert.rejects(api.run(['apply', '--context', 'forge']), /unknown context/u);
+    });
+
+    it('shows reachable members and independent group readiness when one member cannot be reached', async () => {
+        await tool(directory, 'systemctl', "process.stdout.write('LoadState=loaded\\nActiveState=active\\n');");
+        const target = { runtime: 'systemd', units: { 'reader.service': 'running' } };
+        const upstream = createServer((req) => { req.socket.destroy(); });
+        upstream.listen(0, '127.0.0.1');
+        servers.push(upstream);
+        await once(upstream, 'listening');
+        const unreachable = `http://127.0.0.1:${upstream.address().port}`;
+        const api = await launch({ forge: target, mill: { runtime: 'remote', server: unreachable, context: 'local',
+            tokenEnv: 'MILL_TOKEN' }, lab: target }, { MILL_TOKEN: readToken }, [], {
+            groups: { live: ['forge', 'mill'], trial: ['lab'] }
+        });
+        await assert.rejects(api.run(['status'], readToken), ({ code, stdout }) => {
+            assert.equal(code, 1);
+            assert.deepEqual(JSON.parse(stdout).contexts, [{ name: 'live', state: 'degraded',
+                components: [{ id: 'forge/reader.service', state: 'ready' }],
+                members: [{ name: 'forge', state: 'ready' }, { name: 'mill', state: 'unknown', error: 'fetch failed' }]
+            }, { name: 'trial', state: 'ready', components: [{ id: 'lab/reader.service', state: 'ready' }],
+                members: [{ name: 'lab', state: 'ready' }] }]);
+            return true;
+        });
+        const { stdout } = await exec(process.execPath, [cli, 'status', '--server', api.server, '--context', 'live'], {
+            env: { ...process.env, SCADA_TOKEN: readToken }, timeout: 5000
+        }).catch((error) => { return error; });
+        assert.match(stdout, /^live\tdegraded$/mu);
+        assert.match(stdout, /^live\tforge\/reader\.service\tready$/mu);
+        assert.match(stdout, /^live\tmill\tunknown\tfetch failed$/mu);
+        assert.equal((await api.run(['status', '--context', 'trial'], readToken)).contexts[0].state, 'ready');
+        await tool(directory, 'systemctl', "process.stdout.write('LoadState=loaded\\nActiveState=inactive\\n');");
+        await assert.rejects(api.run(['status', '--context', 'live'], readToken), ({ code, stdout: report }) => {
+            const [group] = JSON.parse(report).contexts;
+            assert.equal(code, 1);
+            assert.equal(group.state, 'degraded');
+            assert.deepEqual(group.members.map(({ state }) => { return state; }), ['degraded', 'unknown']);
+            return true;
+        });
+        await tool(directory, 'systemctl', 'process.exit(1);');
+        await assert.rejects(api.run(['status', '--context', 'live'], readToken), ({ code, stdout: report }) => {
+            const [group] = JSON.parse(report).contexts;
+            assert.equal(code, 1);
+            assert.equal(group.state, 'unknown');
+            assert.deepEqual(group.members.map(({ state }) => { return state; }), ['unknown', 'unknown']);
+            return true;
+        });
+    });
+
+    it('rejects groups with missing, empty or repeated member references', async () => {
+        const target = { runtime: 'systemd', units: { 'reader.service': 'running' } };
+        await assert.rejects(launch({ forge: target }, {}, [], { groups: { live: ['mill'] } }), /unknown.*mill.*live/u);
+        await assert.rejects(launch({ forge: target }, {}, [], { groups: { live: [] } }), /invalid inventory at groups.live/u);
+        await assert.rejects(launch({ forge: target }, {}, [], { groups: { live: ['forge', 'forge'] } }),
+            /invalid inventory at groups.live/u);
+    });
 
     it('shows the production document before runtime details and preserves declared flows', async () => {
         await writeFile(join(directory, 'objects.yaml'), `namespace:

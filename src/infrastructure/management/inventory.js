@@ -28,14 +28,31 @@ const target = z.discriminatedUnion('runtime', [
         tokenEnv: z.string().regex(/^[A-Z_][A-Z0-9_]*$/u)
     })
 ]);
+const members = z.array(contextName).min(1).refine((names) => { return new Set(names).size === names.length; });
 const inventory = z.strictObject({
     contexts: z.record(contextName, target),
+    groups: z.record(contextName, members).refine((groups) => { return Object.keys(groups).length > 0; }).optional(),
     observations: observationConfig,
     system: z.strictObject({
         file: z.string().min(1),
         sites: z.record(contextName, z.array(contextName)).default({})
     }).optional()
 });
+
+function readGroups(groups, contexts) {
+    if (!groups) {
+        return undefined;
+    }
+    const entries = Object.entries(groups);
+    for (const [group, names] of entries) {
+        for (const member of names) {
+            if (!Object.hasOwn(contexts, member)) {
+                throw new Error(`unknown management context ${member} in group ${group}`);
+            }
+        }
+    }
+    return new Map(entries);
+}
 
 function adapter(config, directory, env) {
     if (config.runtime === 'systemd') {
@@ -80,13 +97,15 @@ export default async function readInventory(path, env) {
     if (!result.success) {
         throw new Error(`invalid inventory at ${result.error.issues[0].path.join('.') || 'root'}`);
     }
+    const { contexts, groups, system, observations } = result.data;
+    const managementGroups = readGroups(groups, contexts);
     const directory = dirname(resolve(path));
-    const targets = new Map(Object.entries(result.data.contexts).map(([id, config]) => {
+    const targets = new Map(Object.entries(contexts).map(([id, config]) => {
         return [id, {
             runtime: config.runtime, forwards: config.runtime === 'remote', locks: writeLocks(config),
             adapter: adapter(config, directory, env)
         }];
     }));
-    const production = readSystem(result.data.system, directory, targets);
-    return { targets, topology: production, network: readObservations(result.data.observations, production, env) };
+    const production = readSystem(system, directory, targets);
+    return { targets, groups: managementGroups, topology: production, network: readObservations(observations, production, env) };
 }
