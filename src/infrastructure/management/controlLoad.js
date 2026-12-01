@@ -1,4 +1,4 @@
-/** Read desired collector placement and node capacity from the quorum store. */
+/** Read desired placement and observe the configured quorum endpoints. */
 import { clientFromEnv } from '../../application/control/controlClient.js';
 import controlStore from '../../application/control/controlStore.js';
 import { urlOf } from './protocol.js';
@@ -22,12 +22,82 @@ function placement({ catalog, assignments }) {
     });
 }
 
-export default function controlLoad({ site, envPrefix, keyPrefix }, env) {
-    const endpoints = (env[`${envPrefix}_ENDPOINTS`] ?? '').split(',').filter(Boolean);
+const memberId = /^[1-9][0-9]{0,19}$/u;
+
+function withoutStoreCredentials(env, prefix) {
+    return { ...env, [`${prefix}_USERNAME`]: undefined, [`${prefix}_PASSWORD`]: undefined };
+}
+
+async function readMember(call, resource) {
+    try {
+        const status = await call('/v3/maintenance/status', {});
+        const id = status.header?.member_id;
+        if (typeof id === 'string' && memberId.test(id)) {
+            return { resource, id, isLeader: status.leader === id };
+        }
+    } catch {
+        // Return an unavailable member without suppressing other endpoints.
+    }
+    return { resource };
+}
+
+function memberMetrics({ resource, id, isLeader }) {
+    return [
+        { name: 'etcd-endpoint-up', unit: '', resource, value: Number(Boolean(id)) },
+        { name: 'etcd-member-leader', unit: '', resource,
+            ...(id ? { value: Number(isLeader) } : { error: 'member status unavailable' }) }
+    ];
+}
+
+function voterMetrics(members, observations) {
+    if (!Array.isArray(members) || !members.length || members.some((member) => {
+        return typeof member?.ID !== 'string' || !memberId.test(member.ID);
+    })) {
+        return [{ name: 'etcd-voters', unit: 'members', error: 'membership unavailable' }];
+    }
+    const voters = new Set(members.filter(({ isLearner }) => { return !isLearner; }).map(({ ID }) => { return ID; }));
+    const reachable = new Set(observations.map(({ id }) => { return id; }).filter((id) => { return voters.has(id); }));
+    if (!voters.size) {
+        return [{ name: 'etcd-voters', unit: 'members', error: 'membership has no voters' }];
+    }
+    return [
+        { name: 'etcd-voters', unit: 'members', value: voters.size },
+        { name: 'etcd-voters-reachable', unit: 'members', value: reachable.size },
+        { name: 'etcd-voters-required', unit: 'members', value: Math.floor(voters.size / 2) + 1 }
+    ];
+}
+
+function quorumReader(endpoints, env, prefix) {
+    const transport = withoutStoreCredentials(env, prefix);
+    const list = clientFromEnv(transport, prefix);
+    const clients = endpoints.map((endpoint) => {
+        const call = clientFromEnv({ ...transport, [`${prefix}_ENDPOINTS`]: endpoint }, prefix);
+        return { call, resource: new URL(endpoint).host };
+    });
+    return async () => {
+        const [membership, current] = await Promise.all([
+            list('/v3/cluster/member/list', {}).catch(() => { return {}; }),
+            Promise.all(clients.map(({ call, resource }) => { return readMember(call, resource); }))
+        ]);
+        return [...current.flatMap(memberMetrics), ...voterMetrics(membership?.members, current)];
+    };
+}
+
+export default function controlLoad({ site, envPrefix, keyPrefix, quorum }, env) {
+    const endpoints = (env[`${envPrefix}_ENDPOINTS`] ?? '').split(',').map((endpoint) => { return endpoint.trim(); }).filter(Boolean);
     endpoints.forEach((endpoint) => { urlOf(endpoint); });
     const store = controlStore(clientFromEnv(env, envPrefix), keyPrefix);
-    return { site, async sample() {
+    const quorumMetrics = quorum && quorumReader(endpoints, env, envPrefix);
+    async function desired() {
         const view = await store.read().catch(() => { throw new Error('quorum controller read failed'); });
         return placement(view);
+    }
+    return { site, async sample() {
+        if (!quorumMetrics) { return desired(); }
+        const [assigned, health] = await Promise.all([
+            desired().catch((error) => { return [{ name: 'control-placement', unit: '', error: error.message }]; }),
+            quorumMetrics()
+        ]);
+        return [...assigned, ...health];
     } };
 }
