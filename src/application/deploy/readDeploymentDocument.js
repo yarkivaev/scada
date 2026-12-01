@@ -1,6 +1,8 @@
 import readDocumentFile, { selectDeploymentPhase } from './readDocumentFile.js';
 import readDocument from './readDocument.js';
 import resolveDeploymentRouting from './deploymentRouting.js';
+import { resolveHistoryPlacement } from './historyPlacement.js';
+import { normalizeWorkloadDeclarations } from './workloadDeclarations.js';
 import { readProcessingProfiles } from './namedProcessing.js';
 
 function fileSelection(file) {
@@ -38,17 +40,17 @@ export default function readDeploymentDocument(file, parse = readDocument) {
     const { path, phase } = fileSelection(file);
     const loaded = readDocumentFile(path, (text, load) => {
         const document = controlFragments(parse(text, load), load, parse);
-        return readProcessingProfiles(document, load, parse);
+        return readProcessingProfiles(normalizeWorkloadDeclarations(document), load, parse);
     });
     const { deploymentPhase: policy, ...document } = resolveDeploymentRouting(loaded);
     if (policy === undefined) {
         if (phase !== undefined) { throw new TypeError('Deployment phase policy is missing'); }
-        return document;
+        return resolveHistoryPlacement(document);
     }
     if (typeof policy?.section !== 'string' || typeof policy.selection !== 'string'
         || !Array.isArray(policy.fields) || !policy.fields.length
         || policy.fields.some((field) => { return typeof field !== 'string'; })) {
         throw new TypeError('Invalid deployment phase policy');
     }
-    return selectDeploymentPhase(phase === undefined ? document : { ...document, [policy.selection]: phase }, policy);
+    return resolveHistoryPlacement(selectDeploymentPhase(phase === undefined ? document : { ...document, [policy.selection]: phase }, policy));
 }

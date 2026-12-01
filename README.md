@@ -42,6 +42,16 @@ Module entries are local JS files relative to the declaring runtime document. Th
 
 The release workflow publishes Node.js and JVM images and records their digests alongside the release revision. The Node image includes `scada-install-app URL SHA256 DESTINATION`, which verifies and extracts an application bundle for read-only mounting. The JVM image loads an optional profile JAR with the class named by `SCADA_RUNTIME_PROFILE`. The application selects compatible image and bundle digests in the deployment.
 
+The optional `artifacts` section selects the bundle deployment targets and a JVM profile when needed. Kubernetes chart templates can declare the runtime in a resource annotation. The following binding runs `collector` through the application manifest and keeps the installed bundle read-only in the container.
+
+```yaml
+metadata:
+  annotations:
+    scada.io/runtime: '{"reader":{"service":"collector"}}'
+```
+
+The map keys identify containers. Use `service` or `job` for a named declaration, or `jvm: true` for a JVM profile. An optional `args` array supplies application arguments. Unannotated manifests can still use conventional `node bin/<name>.js` commands or explicit compatibility aliases.
+
 ## Collection deployment DSL
 
 A deployment document can declare equipment endpoints in `sources`, logical inputs in `streams`, and assignment policy in `controlPlane.readers`. Each reader refers to one stream through its key or to a list under `streams`. Its ordered `eligible` nodes and requested `copies` guide the controller. A source address can be a `$secret` reference that the executing adapter resolves. Push sources declare their API and event type through a stream.

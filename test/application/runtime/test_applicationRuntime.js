@@ -33,6 +33,9 @@ services:
 jobs:
   demo:
     driver: sample/demo
+artifacts:
+  targets:
+    - fixture
 `);
     });
     afterEach(function() { rmSync(dir, { recursive: true, force: true }); });

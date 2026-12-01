@@ -93,6 +93,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .ingesterName }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "telemetry" "binding" .) | nindent 2 }}
+  {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -109,7 +112,7 @@ spec:
       containers:
         - name: telemetry
           image: {{ $telemetry.image | quote }}
-          command: {{ .command | toJson }}
+          command: {{ include "scada.workloads.runtimeCommand" . }}
           env:
             {{- with .extraEnv }}
             {{- . | nindent 12 }}

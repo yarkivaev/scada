@@ -1,6 +1,7 @@
 import { resolveCollection } from './namedCollection.js';
 import { fits, zipped } from './expandPattern.js';
 import { profileDefinitionFor } from './releaseNodes.js';
+import streamNamespace from './streamNamespace.js';
 
 function addPublications(servers, declarations) {
     for (const [node, publications] of Object.entries(declarations)) {
@@ -97,5 +98,6 @@ export default function projectCollectionRoutes(document) {
             addExternalRoutes(servers, primary, stream, route, externalPublications);
         }
     }
-    return { ...document, servers: [...servers.values()], eventDelivery: events };
+    return { ...document, ...(document.namespace && { namespace: streamNamespace(document) }),
+        servers: [...servers.values()], eventDelivery: events };
 }

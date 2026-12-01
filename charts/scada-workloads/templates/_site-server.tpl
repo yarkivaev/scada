@@ -3,6 +3,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "site-server" "binding" .) | nindent 2 }}
+  {{- end }}
   labels:
     {{- toYaml .labels | nindent 4 }}
 spec:
@@ -21,7 +24,7 @@ spec:
       containers:
         - name: site-server
           image: {{ .site.image | quote }}
-          command: {{ .command | toJson }}
+          command: {{ include "scada.workloads.runtimeCommand" . }}
           ports:
             - {name: http, containerPort: 3000}
             - {name: state-http, containerPort: 8081}

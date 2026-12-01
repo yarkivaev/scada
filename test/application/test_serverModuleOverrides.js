@@ -36,6 +36,12 @@ describe('server module overrides', () => {
         assert.equal(values.postgres.existingClaim, 'database-data');
         assert.equal(values.rabbitmq.storage, '2Gi');
     });
+    it('uses the chart data directory when a state store omits overrides', () => {
+        const input = document();
+        delete input.profiles.cell.modules.state_store.pgdata;
+        delete input.servers[0].modules.state_store.pgdata;
+        assert.equal(releases(input, 'first').scada.postgres.data, '/var/lib/postgresql/data/pgdata');
+    });
     it('preserves chart data compatibility when no pgdata field is declared', () => {
         const input = document();
         delete input.profiles.cell.modules.state_store.pgdata;

@@ -1,10 +1,10 @@
 import { localOwner } from './collectionPlacement.js';
 
-function eventRoute({ id, type, node, machine, api }, route, owners) {
+function eventRoute({ id, type, node, machine, api, path }, route, owners) {
     const home = route.localState && localOwner(owners, machine);
     const to = home && !route.to.includes(home) ? [...route.to, home] : route.to;
     const viaApi = route.viaApi ?? api;
-    return { id, type, node, machine, to, ...(viaApi && { viaApi }) };
+    return { id, type, node, machine, ...(path !== undefined && { path }), to, ...(viaApi && { viaApi }) };
 }
 
 function pushRoutes(stream, route, machines, owners, servers) {
@@ -32,14 +32,15 @@ export function readerEvents(readers, deliverable, delivery, owners) {
 export function eventRoutes({ document, streams, outputs, delivery, owners, workloads }) {
     const machines = new Map(Object.entries(owners));
     for (const { assignments } of Object.values(workloads)) {
-        for (const { machines: selected, nodes: [primary] } of assignments) {
-            selected.forEach(({ path }) => { if (!machines.has(path)) { machines.set(path, primary); } });
+        for (const { machines: selected, nodes: [primary], scope } of assignments) {
+            const paths = scope ? [scope] : selected.map(({ path }) => { return path; });
+            paths.forEach((path) => { if (!machines.has(path)) { machines.set(path, primary); } });
         }
     }
     const servers = new Map(document.servers?.map((server) => { return [server.id, server]; }));
-    const processing = Object.entries(outputs).filter(([id]) => { return Object.hasOwn(delivery, id); }).flatMap(([id, { type, producers }]) => {
+    const processing = Object.entries(outputs).filter(([id]) => { return Object.hasOwn(delivery, id); }).flatMap(([id, { type, path, producers }]) => {
         return producers.flatMap(({ machine, nodes }) => {
-            return nodes.map((node) => { return eventRoute({ id, type, node, machine }, delivery[id], owners); });
+            return nodes.map((node) => { return eventRoute({ id, type, node, machine, path }, delivery[id], owners); });
         });
     });
     const pushed = [...streams.values()].filter(({ source, output, id }) => {

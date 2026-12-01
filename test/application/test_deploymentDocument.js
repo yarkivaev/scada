@@ -83,3 +83,36 @@ describe('deployment source catalog', () => {
         }, /declares fan_in twice/u);
     });
 });
+
+describe('node history rules', () => {
+    it('keeps legacy owners and replicas when history only changes retention', () => {
+        const input = {
+            servers: [{ id: 'producer' }, { id: 'spare' }],
+            controlPlane: {
+                localState: { placements: { producer: ['mill/unit'] } },
+                history: { replicas: { unit: { standby: 'spare' } } }
+            },
+            history: { producer: { retentionDays: 7 } }
+        };
+        const document = readDeploymentDocument(pathToFileURL(import.meta.filename), () => { return input; });
+        assert.deepEqual(document.controlPlane, input.controlPlane);
+    });
+    it('projects owner and standby groups while keeping archive and retention declarations', () => {
+        const folder = mkdtempSync(join(tmpdir(), 'history-placement-'));
+        const file = join(folder, 'plant.yaml');
+        try {
+            writeFileSync(file, [
+                'servers:', '  - id: producer', '  - id: spare', '  - id: archive',
+                'controlPlane:', '  readers: {}', 'history:', '  producer:', '    state: mill/unit',
+                '    retentionDays: 7', '  spare:', '    cache:', '      unit:', '        - unit.load',
+                '    restore:', '      unit:', '        exchange: restored', '  archive:', '    archive: delivered'
+            ].join('\n'));
+            const document = readDeploymentDocument(file);
+            assert.deepEqual(document.controlPlane.localState.placements, { producer: ['mill/unit'] });
+            assert.deepEqual(document.controlPlane.history.replicas, { unit: { exchange: 'restored', standby: 'spare' } });
+            assert.equal(document.history.producer.retentionDays, 7);
+        } finally {
+            rmSync(folder, { recursive: true, force: true });
+        }
+    });
+});

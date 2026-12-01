@@ -15,7 +15,8 @@ const runtimeDocument = z.strictObject({
     modules: z.array(z.strictObject({ id: identifier, entry: z.string().min(1) })).default([]),
     configProfiles: z.record(identifier, z.record(z.string(), z.unknown())).default({}),
     services: z.record(identifier, workload).default({}),
-    jobs: z.record(identifier, workload).default({})
+    jobs: z.record(identifier, workload).default({}),
+    artifacts: z.record(z.string(), z.unknown()).optional()
 });
 
 function moduleEntries(modules) {
