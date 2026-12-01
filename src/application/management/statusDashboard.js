@@ -95,6 +95,15 @@ function queueLines({ brokers = [] }, sites, detail) {
     })];
 }
 
+function readyMetricLines({ metrics = [] }, sites, detail) {
+    return metrics.filter(({ site }) => { return sites.has(site); }).flatMap(({ site, metrics: rows = [] }) => {
+        return rows.filter(({ name, resource, value }) => {
+            return name === 'rabbitmq-queue-ready' && resource && Number.isFinite(value) && value >= 0;
+        }).map(({ resource, value }) => { return { site, resource, value }; });
+    }).toSorted((a, b) => { return b.value - a.value; }).slice(0, detail ? 10 : 3)
+        .map(({ site, resource, value }) => { return `  ready ${value}   ${site}/${resource}`; });
+}
+
 function metricValue(value, unit) {
     if (unit === 'bytes' && value >= 1048576) { return `${(value / 1048576).toFixed(1)} MiB`; }
     const rounded = new Intl.NumberFormat('en', { maximumFractionDigits: 3 }).format(value);
@@ -130,7 +139,8 @@ function metricLines({ metrics = [] }, sites, detail) {
 function observations(sites, detail, error, load = {}) {
     if (error) { return ['', 'OBSERVATIONS', `  Unavailable: ${error}`]; }
     const names = new Set(sites.map(({ name }) => { return name; }));
-    const queues = queueLines(load, names, detail);
+    const nativeQueues = queueLines(load, names, detail);
+    const queues = nativeQueues.length ? nativeQueues : readyMetricLines(load, names, detail);
     const metrics = metricLines(load, names, detail);
     return ['', 'OBSERVATIONS', ...(queues.length ? ['  Queues', ...queues] : ['  Queues         not configured']),
         ...(metrics.length ? ['  Metrics', ...metrics] : ['  Metrics        not configured'])];
