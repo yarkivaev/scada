@@ -15,10 +15,11 @@ const kubeTunnel = z.strictObject({
     context: contextName, namespace: kubeName, pod: kubeName, port: z.int().min(1).max(65535)
 });
 const kubeService = z.strictObject({ context: contextName, namespace: kubeName, service: kubeName, port: kubeName });
-const historyStore = z.strictObject({
+const historyDatabase = z.strictObject({
     kubernetes: kubeTunnel, database: z.string().min(1).max(128),
     username: z.string().min(1).max(128), passwordEnv: credential
 });
+const historyStore = z.union([historyDatabase, z.strictObject({ kubernetes: kubeService })]);
 const history = z.strictObject({
     site: contextName, primary: historyStore, standby: historyStore,
     machines: z.array(contextName).min(1).max(30)
@@ -47,11 +48,11 @@ const prometheus = z.union([
         internalService: z.boolean().optional() }),
     z.strictObject({ ...prometheusFields, kubernetes: kubeService })
 ]);
-const control = z.strictObject({
+const control = z.union([z.strictObject({
     site: contextName, envPrefix: credential.default('CONTROL'),
     quorum: z.boolean().optional(),
     keyPrefix: z.string().min(1).max(200).optional()
-});
+}), z.strictObject({ site: contextName, kubernetes: kubeService })]);
 const link = z.strictObject({
     from: contextName, to: contextName, broker: contextName, queue: queueName, stream: queueName.optional()
 });

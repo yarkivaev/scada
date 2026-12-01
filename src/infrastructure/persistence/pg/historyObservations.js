@@ -1,3 +1,5 @@
+import pgHistorySession from './historySession.js';
+
 function bounded(rows) {
     if (rows.length>10000) { throw new Error('History context capacity exceeded; retain work for bounded refinement'); }
     return rows;
@@ -52,5 +54,16 @@ export default function historyObservationsPg(pool) {
         boundary(machine,from,until,padding) { return boundary(pool,machine,from,until,padding); },
         page(machine,left,end) { return pageRange(pool,machine,left,end); },
         read(machine,left,right,padding) { return compact(pool,machine,left,right,padding); }
+    };
+}
+export function latestHistoryObservation(pool, timeout = 2000) {
+    return (machine) => {
+        return pgHistorySession(pool, async (connection) => {
+            const result = await connection.query(
+                'SELECT time_ms FROM history_observations WHERE machine=$1 ORDER BY time_ms DESC LIMIT 1',
+                [machine]
+            );
+            return result.rows.length ? Number(result.rows[0].time_ms) : null;
+        }, Math.min(timeout, 2000));
     };
 }

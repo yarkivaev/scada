@@ -313,17 +313,29 @@ describe('ClickHouse native admission and immutable compact history', function()
         let site;
         try {
             await admin.query("CREATE ROLE supervisor_sink LOGIN PASSWORD 'test'");
+            const recoveryPolicy = centralPolicy(policy);
             const publisher = await connection.createConfirmChannel();
-            await new Promise((resolve,reject) => {publisher.sendToQueue('scada.telemetry.canonical',Buffer.from(encodeBatch([point('site-restart',0,7)],centralPolicy(policy),targetIdentity(url))),{persistent:true},(error) => {if(error){reject(error);}else{resolve();}});});
+            // This test also runs in isolation. Publish only after declaring its durable queue.
+            await publisher.assertQueue(recoveryPolicy.queue, centralQueueOptions(recoveryPolicy));
+            const payload = encodeBatch([point('site-restart',0,7)], recoveryPolicy, targetIdentity(url));
+            await new Promise((resolve,reject) => {publisher.sendToQueue(recoveryPolicy.queue,Buffer.from(payload),{persistent:true},(error) => {if(error){reject(error);}else{resolve();}});});
             await publisher.close();
-            await rabbit.exec(['rabbitmqctl','stop_app']);
+            const stopped = await rabbit.exec(['rabbitmqctl','stop_app']);
+            assert.equal(stopped.exitCode, 0, stopped.output);
             site = await siteServer({collectorMode:'external',env:{...env(),SINK_DB_PROFILE:'central',COLLECTOR_MODE:'external',POSTGRES_URL:adminUrl.replace('postgres:test@','supervisor_sink:test@'),POSTGRES_ADMIN_URL:adminUrl,PORT:'0',STATE_HTTP_PORT:'0'},plantFactory() {return {init(){},shops:{get(){return {};}}};}});
             assert.equal(site.telemetry,undefined);
             assert.equal(site.mqtt,undefined);
             assert(site.centralTelemetry);
             assert(site.plant.server.listening,'Read API must boot while RabbitMQ is unavailable');
-            await rabbit.exec(['rabbitmqctl','start_app']);
-            await eventually(() => {return rows('site-restart');},[{ts:0,value:7}]);
+            const started = await rabbit.exec(['rabbitmqctl','start_app']);
+            assert.equal(started.exitCode, 0, started.output);
+            await eventually(async () => {
+                const table = await client.query({
+                    query: "EXISTS TABLE scada.metrics_points_v4", format: 'JSONEachRow'
+                });
+                const [{ result }] = await table.json();
+                return Number(result) ? rows('site-restart') : [];
+            }, [{ts:0,value:7}], 30_000);
             assert.equal((await admin.query("SELECT to_regclass('central_metric_receipts') AS receipts")).rows[0].receipts,null);
         } finally {
             if(site){await site.centralTelemetry.stop();site.sinkHttp.stop();await new Promise((resolve) => {site.plant.server.close(resolve);});await site.sink.pool.end();}

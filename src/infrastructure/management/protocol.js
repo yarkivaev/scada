@@ -52,7 +52,7 @@ const queue = z.object({
     name: z.string(), ready: z.number().optional(), unacked: z.number().optional(), consumers: z.number().optional(),
     bytes: z.number().optional(), publishRate: z.number().optional(), ackRate: z.number().optional()
 });
-const metric = z.union([
+export const managementMetric = z.union([
     z.object({ name: z.string(), unit: z.string(), resource: z.string().optional(), value: z.number() }),
     z.object({ name: z.string(), unit: z.string(), resource: z.string().optional(), error: z.string() })
 ]);
@@ -60,7 +60,7 @@ const source = { name: contextName, site: contextName };
 const sourceError = z.object({ ...source, error: z.string() });
 const load = z.object({ load: z.object({
     brokers: z.array(z.union([z.object({ ...source, queues: z.array(queue) }), sourceError])),
-    metrics: z.array(z.union([z.object({ ...source, metrics: z.array(metric) }), sourceError]))
+    metrics: z.array(z.union([z.object({ ...source, metrics: z.array(managementMetric) }), sourceError]))
 }) });
 const topology = z.object({ topology: z.object({
     state,

@@ -1,5 +1,6 @@
 /** Compare persisted observation timestamps for the same machines on two history stores. */
 import pg from 'pg';
+import kubeObservation from './kubeObservation.js';
 import { kubectlPortForward } from './kubectlPortForward.js';
 
 async function queryWatermarks(connection, machines) {
@@ -26,7 +27,19 @@ async function queryWatermarks(connection, machines) {
     }
 }
 
-function reader({ kubernetes, database, username, passwordEnv }, env, machines, forward, query) {
+async function readService(address, machines, run) {
+    const search = new URLSearchParams({ machines: machines.join(',') });
+    const { observations } = await kubeObservation(address, `/v1/history/last-observations?${search}`, run);
+    if (!Array.isArray(observations) || observations.length !== machines.length ||
+        observations.some((row, index) => {
+            return row?.machine !== machines[index] ||
+                (row.timestampMs !== null && (!Number.isSafeInteger(row.timestampMs) || row.timestampMs < 0));
+        })) { throw new Error('invalid history observation response'); }
+    return new Map(observations.filter(({ timestampMs }) => { return timestampMs !== null; })
+        .map(({ machine, timestampMs }) => { return [machine, timestampMs]; }));
+}
+
+function databaseReader({ kubernetes, database, username, passwordEnv }, env, machines, forward, query) {
     const password = env[passwordEnv];
     if (!password) { throw new Error(`missing credential ${passwordEnv}`); }
     const { context, namespace, pod, port } = kubernetes;
@@ -34,8 +47,15 @@ function reader({ kubernetes, database, username, passwordEnv }, env, machines, 
         return forward({ context, namespace, target: `pod/${pod}`, port, timeout: 4000 }, (address) => {
             const loopback = new URL(address);
             return query({ host: loopback.hostname, port: Number(loopback.port), database, user: username, password }, machines);
-        }).catch(() => { return null; });
+        });
     };
+}
+
+function reader(store, env, machines, { forward, query, run }) {
+    const read = Object.hasOwn(store.kubernetes, 'service') ?
+        () => { return readService(store.kubernetes, machines, run); } :
+        databaseReader(store, env, machines, forward, query);
+    return () => { return read().catch(() => { return null; }); };
 }
 
 function lag(resource, primary, standby) {
@@ -47,11 +67,10 @@ function lag(resource, primary, standby) {
     return { ...metric, value: Math.max(0, primary.get(resource) - standby.get(resource)) / 1000 };
 }
 
-export default function historyLagLoad({ site, primary, standby, machines }, env, {
-    forward = kubectlPortForward, query = queryWatermarks
-} = {}) {
-    const readPrimary = reader(primary, env, machines, forward, query);
-    const readStandby = reader(standby, env, machines, forward, query);
+export default function historyLagLoad({ site, primary, standby, machines }, env, options = {}) {
+    const readers = { forward: kubectlPortForward, query: queryWatermarks, ...options };
+    const readPrimary = reader(primary, env, machines, readers);
+    const readStandby = reader(standby, env, machines, readers);
     return { site, async sample() {
         const [primaryWatermarks, standbyWatermarks] = await Promise.all([readPrimary(), readStandby()]);
         return machines.map((machine) => { return lag(machine, primaryWatermarks, standbyWatermarks); });

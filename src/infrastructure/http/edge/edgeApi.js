@@ -1,6 +1,7 @@
 import http from 'http';
 import ingestHealthRoutes from './routes/ingestHealthRoutes.js';
 import historyRoutes from './routes/history/historyRoutes.js';
+import historyObservationRoute from './routes/history/historyObservationRoute.js';
 import checkpointRoutes from './routes/checkpoint/checkpointRoutes.js';
 import metricsRoutes from './routes/metrics/metricsRoutes.js';
 import retentionRoutes from './routes/retention/retentionRoutes.js';
@@ -29,6 +30,7 @@ export function createEdgeApi(dataAccess, options) {
     return routes([
         ...(opt.health ? ingestHealthRoutes(opt.health) : []),
         ...admin,
+        ...historyObservationRoute(dataAccess.history, opt.historyObservationMachines),
         ...historyRoutes(token, dataAccess.history, dataAccess.liveSegments),
         ...checkpointRoutes(token, checkpoints),
         ...metricRoutes

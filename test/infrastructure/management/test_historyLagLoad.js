@@ -2,6 +2,33 @@ import assert from 'node:assert/strict';
 import historyLagLoad from '../../../src/infrastructure/management/historyLagLoad.js';
 
 describe('replicated history watermark observations', () => {
+    it('reads paired machine timestamps through exact Kubernetes Service proxies', async () => {
+        function service(context) {
+            return { kubernetes: { context, namespace: 'apps', service: 'watermarks', port: 'http' } };
+        }
+        const calls = [];
+        const source = historyLagLoad({ site: 'home', primary: service('home'), standby: service('backup'),
+            machines: ['mill', 'line'] }, {}, {
+            async run(binary, args) {
+                assert.equal(binary, 'kubectl');
+                calls.push(args);
+                const isPrimary = args.includes('--context=home');
+                return JSON.stringify({ observations: [
+                    { machine: 'mill', timestampMs: isPrimary ? 4100 : 1000 },
+                    { machine: 'line', timestampMs: isPrimary ? 2000 : null }
+                ] });
+            }
+        });
+        assert.deepEqual(await source.sample(), [
+            { name: 'history-watermark-lag', resource: 'mill', unit: 's', value: 3.1 },
+            { name: 'history-watermark-lag', resource: 'line', unit: 's', error: 'standby has no stored observations' }
+        ]);
+        for (const [index, context] of ['home', 'backup'].entries()) {
+            assert.deepEqual(calls[index], ['get', `--context=${context}`, '--request-timeout=5s', '--raw',
+                '/api/v1/namespaces/apps/services/http:watermarks:http/proxy/v1/history/last-observations?machines=mill%2Cline']);
+        }
+    });
+
     function endpoint(context, passwordEnv) {
         return { kubernetes: { context, namespace: 'apps', pod: 'postgres-0', port: 5432 },
             database: 'store', username: 'observer', passwordEnv };
