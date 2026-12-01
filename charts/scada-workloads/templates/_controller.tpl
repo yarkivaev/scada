@@ -4,6 +4,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "controller" "binding" .) | nindent 2 }}
+  {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}

@@ -71,8 +71,8 @@ export function bindControlInstallation(document, installation, images = {}) {
     return normalizeControlPlane({
         ...controlDefaults, ...release, ...etcd,
         controllerAuthSecret: secrets.controllerAuth, controllerTlsSecret: secrets.controllerTls,
-        controllerEnabled: true, classifyApply: Object.values(plane.workloads ?? {}).some(({ assignments }) => {
-            return Object.keys(assignments ?? {}).length > 0;
+        controllerEnabled: true, classifyApply: Object.values(plane.workloads ?? {}).some(({ assignments, processingProfile }) => {
+            return processingProfile !== undefined || Object.keys(assignments ?? {}).length > 0;
         }),
         ...plane, deployment,
         nodes: (plane.nodes ?? []).map((node) => { return serverSettings(input, node); })

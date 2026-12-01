@@ -13,6 +13,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "collector" "binding" .) | nindent 2 }}
+  {{- end }}
   labels:
     {{- .labels | nindent 4 }}
 spec:

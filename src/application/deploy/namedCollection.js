@@ -85,16 +85,25 @@ function routeEntries(delivery, known) {
     });
 }
 
+function deliveryObjectPath({ path, producers }) {
+    if (path === undefined || producers?.length > 1) { return undefined; }
+    return producers?.[0]?.machine ?? path;
+}
+
+function localDelivery(targets, stream, owners) {
+    if (!targets.some(localStateReference)) { return { dynamic: false }; }
+    const path = deliveryObjectPath(stream);
+    return { dynamic: path === undefined, home: localOwner(owners, path) };
+}
+
 function routeDestinations(id, route, stream, servers, owners) {
     const { to, viaApi } = asMap(route, `Delivery ${id}`);
     if (Object.hasOwn(route, 'from')) { throw new TypeError(`Delivery ${id} cannot declare from`); }
     if (viaApi !== undefined && (typeof viaApi !== 'string' || !viaApi)) { throw new TypeError(`Invalid delivery API for ${id}`); }
     const targets = Array.isArray(to) ? to : [to];
-    const local = targets.some(localStateReference);
-    const dynamic = local && stream.path === undefined;
-    const home = localOwner(owners, stream.path);
+    const { dynamic, home } = localDelivery(targets, stream, owners);
     const resolved = targets.filter((target) => { return !localStateReference(target); });
-    if (local && home !== undefined && !resolved.includes(home)) { resolved.push(home); }
+    if (home !== undefined && !resolved.includes(home)) { resolved.push(home); }
     if (!dynamic || resolved.length > 0) { ids(resolved, `destinations for stream ${id}`, servers); }
     return { to: resolved, viaApi, ...(dynamic && { localState: true }) };
 }

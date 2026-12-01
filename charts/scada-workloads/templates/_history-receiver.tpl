@@ -14,6 +14,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "history-api" "binding" .) | nindent 2 }}
+  {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -30,7 +33,7 @@ spec:
       containers:
         - name: history-api
           image: {{ required "receiverImage required for local history API" .values.receiverImage | quote }}
-          command: {{ .command | toJson }}
+          command: {{ include "scada.workloads.runtimeCommand" . }}
           env:
             - name: POSTGRES_URL
               valueFrom:

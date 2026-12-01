@@ -14,6 +14,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .release.Name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "supervisor" "binding" .) | nindent 2 }}
+  {{- end }}
   namespace: {{ .release.Namespace }}
   labels:
     app: {{ .values.app | default .release.Name }}

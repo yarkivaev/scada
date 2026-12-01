@@ -1,3 +1,5 @@
+import streamNamespace from './streamNamespace.js';
+
 /**
  * Joins a child id onto a parent path.
  *
@@ -81,6 +83,6 @@ function walk(nodes, prefix, templates, found) {
  */
 export default function paths(document) {
     const found = [];
-    walk(document.namespace, '', document.templates || {}, found);
+    walk(streamNamespace(document), '', document.templates || {}, found);
     return found;
 }

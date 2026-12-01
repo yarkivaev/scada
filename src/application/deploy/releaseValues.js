@@ -1,6 +1,8 @@
 import { isAddress } from './expandPattern.js';
 import { clusterOf, objectPath, serverById, serviceOf } from './releaseNodes.js';
 
+const postgresDataDirectory = '/var/lib/postgresql/data/pgdata';
+
 /**
  * Maps one module name onto a chart product.
  *
@@ -13,7 +15,7 @@ import { clusterOf, objectPath, serverById, serviceOf } from './releaseNodes.js'
  */
 function bindOne(name, spec, secret) {
     if (name === 'state_store') {
-        return ['postgres', { ...spec.chart, ...(spec.pgdata !== undefined && { data: spec.pgdata }),
+        return ['postgres', { data: postgresDataDirectory, ...spec.chart, ...(spec.pgdata !== undefined && { data: spec.pgdata }),
             enabled: spec.enabled !== false, secret: secret || 'scada-postgres' }];
     }
     if (name === 'message_bus') {
@@ -41,8 +43,8 @@ function bindOne(name, spec, secret) {
  */
 export function bindModules(profile, secret) {
     const values = {};
-    Object.keys(profile.modules || {}).forEach((name) => {
-        const [key, value] = bindOne(name, profile.modules[name], secret);
+    Object.entries(profile.modules ?? {}).forEach(([name, spec]) => {
+        const [key, value] = bindOne(name, spec, secret);
         values[key] = value;
     });
     return values;

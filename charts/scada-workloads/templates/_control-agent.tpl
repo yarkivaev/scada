@@ -3,6 +3,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "collector" "binding" .) | nindent 2 }}
+  {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -19,7 +22,7 @@ spec:
       containers:
         - name: collector
           image: {{ required "agent image required" .values.agent.image | quote }}
-          command: {{ .command | toJson }}
+          command: {{ include "scada.workloads.runtimeCommand" . }}
           env:
             {{- range $key, $value := .values.agent.env }}
             - name: {{ $key }}

@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import compileNamedControlCatalog from '../../src/application/deploy/compileNamedControlCatalog.js';
+import expand from '../../src/application/deploy/expand.js';
+import { namedLocalConsumers } from '../../src/application/deploy/compileLocalConsumers.js';
+import { resolveWorkloads } from '../../src/application/deploy/namedProcessing.js';
 import normalizeControlPlane, { bindControlInstallation } from '../../src/application/deploy/normalizeControlPlane.js';
+import paths from '../../src/application/deploy/paths.js';
 import projectCollectionRoutes from '../../src/application/deploy/projectCollectionRoutes.js';
 import readDeploymentDocument from '../../src/application/deploy/readDeploymentDocument.js';
 import { resolveCollection } from '../../src/application/deploy/namedCollection.js';
@@ -169,6 +173,108 @@ describe('named deployment collection', () => {
         } finally {
             rmSync(directory, { recursive: true, force: true });
         }
+    });
+
+    it('binds a workload profile to its inputs and publishes qualified output streams', () => {
+        const directory = mkdtempSync(join(tmpdir(), 'scada-parameterized-processing-'));
+        try {
+            const root = join(directory, 'plant.yaml');
+            writeFileSync(root, 'controlPlane:\n  fragments:\n    - workloads.yaml\n');
+            writeFileSync(join(directory, 'workloads.yaml'), [
+                'controlPlane:', '  workloads:', '    quality-meter:', '      processingProfile: gauge.yaml',
+                '      with:', '        objectPath: works/meter', '      placement:', '        eligible:', '          - cell-a', ''
+            ].join('\n'));
+            writeFileSync(join(directory, 'gauge.yaml'), [
+                'inputs:', '  signals:', '    current: "{{objectPath}}/electrical/current"',
+                'outputs:', '  quality:', '    type: result', '    path: "quality/{{objectPath}}"', ''
+            ].join('\n'));
+            const document = fixture();
+            const loaded = readDeploymentDocument(root);
+            Object.assign(document.controlPlane, loaded.controlPlane);
+            document.workloadProcessingProfiles = loaded.workloadProcessingProfiles;
+            document.machineTypes = { gauge: {} };
+            document.namespace = [{ id: 'works', nodes: [{ id: 'meter', type: 'gauge' }] }];
+            document.delivery['quality-meter.quality'] = { to: ['archive', { $ref: 'localState' }] };
+            const workload = resolveWorkloads(document)['quality-meter'];
+            assert.deepEqual(workload.nodes, ['cell-a']);
+            assert.deepEqual(workload.assignments[0].machines, [{ id: 'meter', path: 'works/meter', type: 'gauge' }]);
+            assert.equal(workload.assignments[0].processing.inputs.signals.current, 'works/meter/electrical/current');
+            const { outputs, events } = resolveCollection(document);
+            assert.deepEqual(outputs['quality-meter.quality'], {
+                type: 'result', path: 'quality/works/meter', producers: [{ workload: 'quality-meter', machine: 'works/meter', nodes: ['cell-a'] }]
+            });
+            assert.deepEqual(events[0], { id: 'quality-meter.quality', type: 'result', node: 'cell-a', machine: 'works/meter',
+                path: 'quality/works/meter', to: ['archive', 'cell-a'] });
+        } finally {
+            rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('retains a shared legacy output across machine profiles with different paths', () => {
+        const document = fixture();
+        document.namespace = [{ id: 'works', nodes: [{ id: 'meter', type: 'gauge' }, { id: 'press', type: 'press' }] }];
+        document.processingProfiles = {
+            gauge: { outputs: { quality: { type: 'result', path: 'works/meter/quality' } } },
+            press: { outputs: { quality: { type: 'result', path: 'works/press/quality' } } }
+        };
+        document.controlPlane.workloads = { quality: { run: 'processing', placement: { nodes: ['cell-a'] },
+            assignments: { meter: { placement: { preferred: 'cell-a' } }, press: { placement: { preferred: 'cell-a' } } } } };
+        const { outputs } = resolveCollection(document);
+        assert.deepEqual(outputs.quality, { type: 'result', producers: [
+            { workload: 'quality', machine: 'works/meter', nodes: ['cell-a'] },
+            { workload: 'quality', machine: 'works/press', nodes: ['cell-a'] }
+        ] });
+    });
+
+    it('derives named stream branches and mapping channels below directly typed objects', () => {
+        const document = fixture();
+        delete document.externalPublications;
+        document.namespace = [{ id: 'works', nodes: [{ id: 'meter', type: 'gauge' }] }];
+        document.machineTypes = { gauge: {} };
+        document.streams.meter.path = 'works/meter/electrical';
+        document.sources.gateway.signals = ['running'];
+        document.profiles = { standard: {} };
+        document.servers = document.servers.map((server) => { return { ...server, profile: { id: 'standard' } }; });
+        const result = expand(document);
+        assert.deepEqual(result.namespace[0].nodes[0], {
+            id: 'meter', type: 'gauge', nodes: [{ id: 'electrical', nodes: [{ id: 'current' }, { id: 'running' }] }]
+        });
+        assert.deepEqual(result.servers[0].fan_in[0].mapping, { current: 4 });
+        assert.deepEqual(paths(document), paths(result));
+    });
+
+    it('allows a processing workload to publish results for a non-machine object', () => {
+        const document = fixture();
+        document.namespace = [{ id: 'works', nodes: [{ id: 'meter', type: 'gauge' }] }];
+        document.controlPlane.workloads = { summary: { processingProfile: 'aggregate.yaml',
+            with: { objectPath: 'works' }, placement: { eligible: ['cell-b'] } } };
+        document.workloadProcessingProfiles = { summary: { outputs: { summary: { type: 'result', path: '{{objectPath}}/summary' } } } };
+        document.delivery['summary.summary'] = { to: 'archive' };
+        const { outputs, events } = resolveCollection(document);
+        assert.deepEqual(resolveWorkloads(document).summary.assignments[0].machines, []);
+        assert.deepEqual(outputs['summary.summary'].producers, [{ workload: 'summary', machine: 'works', nodes: ['cell-b'] }]);
+        assert.deepEqual(events[0], { id: 'summary.summary', type: 'result', node: 'cell-b',
+            machine: 'works', path: 'works/summary', to: ['archive'] });
+    });
+
+    it('starts local event consumers from delivery types regardless of stream identifiers', () => {
+        const document = fixture();
+        document.sources.console = { mode: 'push' };
+        document.streams['console.choices'] = { source: 'console', type: 'user_decisions' };
+        document.streams['console.operations'] = { source: 'console', type: 'operations', output: 'works.operations' };
+        document.delivery['console.choices'] = { to: [{ $ref: 'localState' }] };
+        document.delivery['works.operations'] = { to: [{ $ref: 'localState' }] };
+        const tasks = namedLocalConsumers(document, 'cell-a', { wire() { return { topics: [] }; } });
+        assert.deepEqual(tasks.map(({ spec }) => { return spec.adapter; }), ['operation-sync', 'stomp-ingest']);
+    });
+
+    it('retains legacy event consumers when the stream type differs from the delivery ID', () => {
+        const document = fixture();
+        document.sources.console = { mode: 'push' };
+        document.streams.operations = { source: 'console', type: 'operation' };
+        document.delivery.operations = { to: 'cell-a' };
+        const tasks = namedLocalConsumers(document, 'cell-a', { wire() { return { topics: [] }; } });
+        assert.deepEqual(tasks.map(({ spec }) => { return spec.adapter; }), ['operation-sync']);
     });
 
     it('binds topology to deployment settings without duplicating node profiles', () => {

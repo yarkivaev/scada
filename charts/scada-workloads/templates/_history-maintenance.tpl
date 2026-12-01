@@ -3,6 +3,9 @@ apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: {{ .name }}
+  {{- with .runtime }}
+  {{- include "scada.workloads.runtimeBinding" (dict "container" "history-retention" "binding" .) | nindent 2 }}
+  {{- end }}
 spec:
   schedule: {{ .schedule | quote }}
   concurrencyPolicy: Forbid
