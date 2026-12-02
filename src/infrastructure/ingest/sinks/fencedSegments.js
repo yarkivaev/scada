@@ -2,7 +2,8 @@ import applyTimelineReplica from '../../persistence/pg/timelineReplica.js';
 import { enableHistoryReplicaCapture, historyReplicaProtocol } from '../../persistence/pg/historyReplicaOutbox.js';
 import { decodeSegmentBody } from '../codecs/segmentCodec.js';
 import writeFencedSegment, {
-    activeSegmentLease, checkSegmentRevision, segmentLeaseMatches, segmentRevision, serialSegmentTransaction, storeWriteReceipt, writeReceipt
+    activeSegmentLease, checkSegmentRevision, segmentLeaseMatches, segmentRevision, serialSegmentTransaction,
+    storeWriteReceipt, writeQueuedSegment, writeReceipt
 } from '../../persistence/pg/segmentWriteFence.js';
 
 function properties(value) {
@@ -74,6 +75,21 @@ async function applyReplica(dispatch, record, client, settings) {
 }
 
 function persist(dispatch, record, client, settings) {
+    if (record.processorOutput) {
+        if (!settings.acceptProcessorOutputs) {
+            throw Object.assign(new Error('Processor output is disabled for this recipient'), {permanent:true});
+        }
+        const output = record.processorOutput;
+        return writeQueuedSegment(client,record,async () => {
+            if (settings.processorReplica) {
+                await enableHistoryReplicaCapture(client,record.machine,output,{
+                    ...settings.processorReplica,epoch:output.generation,protocol:historyReplicaProtocol
+                });
+            }
+            await applyLive(dispatch,record,client,settings);
+            return {applied:true,...await segmentRevision(client,record.machine)};
+        });
+    }
     if (record.fence) {
         return writeFencedSegment(client,record.machine,record.fence,record.body,async () => {
             await checkSegmentRevision(client,record.machine,record.fence.revision);
@@ -88,7 +104,7 @@ function persist(dispatch, record, client, settings) {
 }
 
 function protectedRecord(record) {
-    return record.fence || record.committedOutputId;
+    return record.processorOutput || record.fence || record.committedOutputId;
 }
 
 /** Uses the same configured dispatch for broker deliveries and synchronous HTTP writes. */

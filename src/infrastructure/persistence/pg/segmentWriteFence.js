@@ -41,6 +41,15 @@ export async function segmentLeaseMatches(client, machine, generation) {
         : Boolean(active && active.pid === owner.holder_pid && String(owner.generation) === String(generation));
 }
 
+/** A queued output remains valid after its lease closes, until a newer generation is applied. */
+async function segmentOutputGeneration(client, machine, generation) {
+    if (generation === undefined) { return segmentLeaseMatches(client,machine); }
+    const {rowCount} = await client.query(
+        'UPDATE classifier_generation SET applied_generation=$2 WHERE machine=$1 AND applied_generation<=$2 AND generation>=$2',
+        [machine,generation]);
+    return rowCount === 1;
+}
+
 function digest(body) {
     return createHash('sha256').update(JSON.stringify(stableJson(body))).digest('hex');
 }
@@ -60,12 +69,11 @@ export function storeWriteReceipt(client,machine,outputId,body,outcome) {
         [machine,outputId,digest(body),JSON.stringify(outcome)]);
 }
 
-/** Uses the caller's transaction, serialized on its machine, for the receipt and authoritative write. */
-export default async function writeFencedSegment(client, machine, input, body, apply) {
+async function writeSegment(client, {machine,input,body,owns}, apply) {
     const fence = writeFence(input);
     const prior = await writeReceipt(client,machine,fence.outputId,body);
     if (prior) { return prior; }
-    if (!await segmentLeaseMatches(client,machine,fence.generation)) {
+    if (!await owns(client,machine,fence.generation)) {
         throw conflict('STALE_OWNER', 'Classifier no longer holds the generation');
     }
     const outcome = await apply();
@@ -73,6 +81,15 @@ export default async function writeFencedSegment(client, machine, input, body, a
         await storeWriteReceipt(client,machine,fence.outputId,body,outcome);
     }
     return outcome;
+}
+
+/** Uses the caller's transaction, serialized on its machine, for the receipt and authoritative write. */
+export default function writeFencedSegment(client, machine, input, body, apply) {
+    return writeSegment(client,{machine,input,body,owns:segmentLeaseMatches},apply);
+}
+
+export function writeQueuedSegment(client, {machine,processorOutput:input,body}, apply) {
+    return writeSegment(client,{machine,input,body,owns:segmentOutputGeneration},apply);
 }
 
 export function historyWriteFence(client,machine,{base,workId,segments},apply) {

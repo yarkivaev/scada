@@ -3,6 +3,7 @@ import ingestHealth from './ingestHealth.js';
 import segmentTransactionConfig from './segmentTransactionConfig.js';
 import segmentBatchStats from './segmentBatchStats.js';
 import historyReplicaRelay from './historyReplicaRelay.js';
+import { historyReplication } from '../infrastructure/persistence/pg/historyReplicaOutbox.js';
 import historyTelemetry from '../infrastructure/ingest/telemetry/historyTelemetry.js';
 import segmentPipeline, {
     segmentRecipient, segmentsIngestDestination
@@ -48,6 +49,16 @@ function migrationMode(value = 'apply') {
     return value;
 }
 
+function processorOutputs(env) {
+    return {
+        acceptProcessorOutputs: env.SEGMENT_PROCESSOR_OUTPUTS === 'true',
+        processorReplica: env.SEGMENT_PROCESSOR_REPLICA_EXCHANGE ? historyReplication({
+            exchange: env.SEGMENT_PROCESSOR_REPLICA_EXCHANGE,
+            routingKey: env.SEGMENT_PROCESSOR_REPLICA_ROUTING_KEY ?? ''
+        }) : undefined
+    };
+}
+
 export function readDeploymentConfig(env) {
     const root = path.join(appRoot, '../..');
     const prefetch = Number(env.STOMP_PREFETCH || '128');
@@ -72,6 +83,7 @@ export function readDeploymentConfig(env) {
         pipelines: env.COLLECTOR_MODE !== 'external' && env.SINK_PIPELINES !== 'false',
         pipeline: {
             acceptReplicaSegments: env.SINK_DB_PROFILE === 'central' || env.SEGMENT_REPLICA_WRITES === 'true',
+            ...processorOutputs(env),
             phaseRepairMachines: env.SEGMENT_PHASE_REPAIR_MACHINES === undefined ? undefined : JSON.parse(env.SEGMENT_PHASE_REPAIR_MACHINES),
             phaseAnchors: phaseAnchors(env.CONTIGUOUS_PHASE_ANCHORS),
             repairHistoryOnStart: historyRepair(env.SEGMENT_REPAIR_HISTORY_ON_START),

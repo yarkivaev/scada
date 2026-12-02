@@ -128,5 +128,6 @@ final case class AppConfig(
     writerEpoch: Option[Long] = None,
     leaseUrl: Option[String] = None,
     writerRole: Option[String] = None,
-    leaseHeld: Boolean = true
+    leaseHeld: Boolean = true,
+    brokerSegmentDestination: Option[String] = None
 )

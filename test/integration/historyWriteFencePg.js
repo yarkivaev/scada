@@ -26,7 +26,7 @@ describe('fenced segment recipient on Postgres', function() {
             const migrations = [
                 'V0001__baseline.sql','V0008__segments_updated_at.sql','V0013__contiguous_phase_inbox.sql',
                 'V0015__segment_write_receipts.sql','E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
-                'E0009__history_continuation.sql','E0019__segment_write_fence.sql'
+                'E0009__history_continuation.sql','E0019__segment_write_fence.sql','E0028__processor_output_generation.sql'
             ];
             for (const file of migrations) {
                 // eslint-disable-next-line no-await-in-loop
@@ -35,6 +35,27 @@ describe('fenced segment recipient on Postgres', function() {
         }
     });
     after(async function() { await pool?.end(); await container?.stop(); });
+
+    it('commits queued outputs after a lease handover and rejects a superseded generation', async function() {
+        const machine = randomUUID();
+        const enabled = segmentRecipient(url,pool,{acceptProcessorOutputs:true}).dispatch;
+        const disabled = segmentRecipient(url,pool,{}).dispatch;
+        const phase = {machine,type:'segment',name:'running',start:1000,end:2000,duration:1};
+        const first = decodeSegmentBody({...phase,processorOutput:{outputId:'first',generation:7}});
+        const second = decodeSegmentBody({...phase,start:2000,end:3000,processorOutput:{outputId:'second',generation:8}});
+        await pool.query('INSERT INTO classifier_generation(machine,generation) VALUES($1,8)', [machine]);
+        await assert.rejects(disabled.accept(first), /disabled/u);
+        const prior = await enabled.accept(first);
+        assert.equal(prior.applied,true);
+        assert.equal((await enabled.accept(second)).applied,true);
+        assert.deepEqual(await enabled.accept(first),prior);
+        await assert.rejects(enabled.accept(decodeSegmentBody({...phase,processorOutput:{outputId:'stale',generation:7}})),
+            {writeCode:'STALE_OWNER'});
+        await assert.rejects(enabled.accept(decodeSegmentBody({...phase,processorOutput:{outputId:'future',generation:9}})),
+            {writeCode:'STALE_OWNER'});
+        await assert.rejects(enabled.accept(decodeSegmentBody({...phase,name:'off',processorOutput:{outputId:'first',generation:8}})),
+            {writeCode:'OUTPUT_CONFLICT'});
+    });
 
     it('checks a real lease and revision, and returns committed receipts after operator edits', async function() {
         const machine = randomUUID();

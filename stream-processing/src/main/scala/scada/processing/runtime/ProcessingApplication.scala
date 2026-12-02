@@ -13,7 +13,7 @@ import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoi
 import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
-import scada.processing.infra.stomp.{DurableStomp, StompConnection, StompDecisions, StompSegments, StompSender}
+import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompSegments, StompSender}
 import scala.collection.immutable.SortedMap
 import scala.concurrent.duration.*
 
@@ -34,11 +34,43 @@ final class ProcessingApplication(profile: RuntimeProfile):
   private def load(path: String): IO[AppConfig] =
     ConfigLoad(profile = profile.configuration).load(path).flatMap: config =>
       val outputEnabled = config.connectivity.rabbitmq.destinations.segments.isDefined
-      IO.raiseWhen(outputEnabled && config.connectivity.checkpointApi.isEmpty)(
+      IO.raiseWhen(outputEnabled && config.brokerSegmentDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
         IllegalArgumentException("A timeline sink checkpoint API is required when segment output is enabled")
       ).as(config)
 
   private def live(config: AppConfig): IO[Unit] =
+    config.brokerSegmentDestination.fold(legacyLive(config))(brokerLive(config, _))
+
+  private def brokerLive(config: AppConfig, destination: String): IO[Unit] =
+    (for
+      state <- Resource.eval(Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty))
+      owners <- Resource.eval(Ref.of[IO, Map[String, Long]](Map.empty))
+      scope <- Resource.eval(OutputScope.create)
+      _ <- HealthServer().serve(config.health.port)
+      publish <- stompConnection(config.connectivity.rabbitmq.copy(
+        destinations = config.connectivity.rabbitmq.destinations.copy(segments = Some(destination))))
+    yield (state, owners, scope, publish.get)).use: (state, owners, scope, sender) =>
+      val base = StateSegments[IO](state, profile.statePolicy)
+      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope)
+      val output = StompSegments(base, publisher, destination, policy = profile.wirePolicy)
+      profile.decorate(config, output).flatMap: segments =>
+        val tasks = config.machines.map: machine =>
+          lease(config.leaseUrl, machine.id.raw, true, track(owners), database =>
+            val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
+            profile.live(config, machine, aliases, segments, None, None, Some(scope), database).getOrElse:
+              val queue = s"scada.classify.${machine.id.raw}"
+              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable
+              val ports = ClassifyPorts(_ => IO.unit, (rows, _) => rows.traverse_ { row =>
+                val message = if row.hcursor.get[String]("type").contains("split-family") then row else HistoryBus.message(machine.id, row)
+                publisher.applyMessage(machine.id.raw, message)
+              }, outputScope = Some(scope))
+              Stream.eval(ClassifyStreams.open(machine, Vector.empty, ports, database = database)).flatMap: classifier =>
+                Stream.exec(classifier.flush) ++ classifier.consumeDurable(input)
+          )
+        if !config.leaseHeld || tasks.isEmpty then IO.never
+        else Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisionStream(config, segments, owners)).compile.drain
+
+  private def legacyLive(config: AppConfig): IO[Unit] =
     Logger[IO].info(s"supervisor starting: machines=${config.machines.size} stomp=${config.connectivity.rabbitmq.destinations.segments.isDefined} checkpointApi=${config.connectivity.checkpointApi.isDefined}") *>
       Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty).flatMap: segmentsRef =>
         (for
@@ -125,11 +157,13 @@ final class ProcessingApplication(profile: RuntimeProfile):
   private def timelineWriter(config: AppConfig, owners: Ref[IO, Map[String, Long]], outputs: OutputScope,
       publish: Option[StompSender]): IO[Option[TimelineWriter]] =
     config.connectivity.checkpointApi.traverse: api =>
-      val owner = (machine: String) => owners.get.flatMap: current =>
-        val grant = current.get(machine)
-        IO.raiseWhen(config.leaseUrl.isDefined && grant.isEmpty)(
-          IllegalStateException(s"No active timeline writer for $machine")).as(grant)
-      TimelineWriter.create(HistoryClient(api), owner, outputs, publish, config.localHistory, config.writerEpoch)
+      TimelineWriter.create(HistoryClient(api), generation(config, owners), outputs, publish, config.localHistory, config.writerEpoch)
+
+  private def generation(config: AppConfig, owners: Ref[IO, Map[String, Long]])(machine: String): IO[Option[Long]] =
+    owners.get.flatMap: current =>
+      val grant = current.get(machine)
+      IO.raiseWhen(config.leaseUrl.isDefined && grant.isEmpty)(
+        IllegalStateException(s"No active timeline writer for $machine")).as(grant)
 
   private def track(owners: Ref[IO, Map[String, Long]])(machine: String, generation: Option[Long]): Resource[IO, Unit] =
     generation.fold(Resource.unit[IO])(value => Resource.make(owners.update(_.updated(machine, value)))(_ =>

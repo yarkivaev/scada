@@ -57,19 +57,34 @@ function timelineDelivery(body, committedOutputId, hasFence) {
     return {...decodeTimelineChange(body),committedOutputId,body};
 }
 
+function processorDelivery(parsed, body, output) {
+    if (Object.hasOwn(parsed,'fence') || Object.hasOwn(parsed,'committedOutputId') ||
+        Object.hasOwn(body,'timelineChange') || body.type === 'segment-delete') {
+        throw new TypeError('Invalid processor output envelope');
+    }
+    return {...persistedRecord(body),processorOutput:writeFence(output),body};
+}
+
+function fencedDelivery(record, body, fence) {
+    writeFence(fence);
+    if (typeof fence.revision !== 'string' || !/^[0-9]+$/u.test(fence.revision)) {
+        throw new TypeError('Expected segment revision required');
+    }
+    return {...record,fence,body};
+}
+
 export function decodeSegmentBody(parsed) {
-    const {fence,committedOutputId,...body} = parsed;
+    const {fence,committedOutputId,processorOutput,...body} = parsed;
     delete body.epoch;
+    if (Object.hasOwn(parsed,'processorOutput')) {
+        return processorDelivery(parsed,body,processorOutput);
+    }
     if (Object.hasOwn(body,'timelineChange') || body.type === 'segment-delete') {
         return timelineDelivery(body,committedOutputId,Object.hasOwn(parsed,'fence'));
     }
     const record = persistedRecord(body);
     if (Object.hasOwn(parsed,'fence')) {
-        writeFence(fence);
-        if (typeof fence.revision !== 'string' || !/^[0-9]+$/u.test(fence.revision)) {
-            throw new TypeError('Expected segment revision required');
-        }
-        return {...record,fence,body};
+        return fencedDelivery(record,body,fence);
     }
     if (Object.hasOwn(parsed,'committedOutputId')) {
         writeFence({outputId:committedOutputId});

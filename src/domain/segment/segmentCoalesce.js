@@ -31,7 +31,7 @@ function heartbeatKey(parsed) {
  */
 function isHeartbeat(parsed) {
     return parsed.type === 'segment' && parsed.duration === 0 && parsed.properties?.phase_revision === undefined &&
-        !Object.hasOwn(parsed,'fence') && !Object.hasOwn(parsed,'committedOutputId');
+        !Object.hasOwn(parsed,'processorOutput') && !Object.hasOwn(parsed,'fence') && !Object.hasOwn(parsed,'committedOutputId');
 }
 
 /**

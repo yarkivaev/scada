@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import amqp from 'amqplib';
 import pg from 'pg';
 import { GenericContainer, Wait } from 'testcontainers';
@@ -14,11 +15,12 @@ import historyPg from '../../src/infrastructure/persistence/pg/history.js';
 import amqpSink from '../../src/infrastructure/streams/amqpSink.js';
 import { decodeSegmentBody } from '../../src/infrastructure/ingest/codecs/segmentCodec.js';
 import { serialSegmentTransaction } from '../../src/infrastructure/persistence/pg/segmentWriteFence.js';
-import { segmentRecipient } from '../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
+import segmentPipeline, { segmentRecipient } from '../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
 
 describe('historical replication outbox', function () {
     this.timeout(120000);
     let brokerUrl;
+    let stompUrl;
     let channel;
     let connection;
     let dbUrl;
@@ -33,7 +35,7 @@ describe('historical replication outbox', function () {
             'V0001__baseline.sql', 'V0008__segments_updated_at.sql', 'V0013__contiguous_phase_inbox.sql',
             'V0015__segment_write_receipts.sql', 'E0001__edge_metrics.sql', 'E0006__historical_telemetry.sql',
             'E0009__history_continuation.sql', 'E0019__segment_write_fence.sql', 'E0021__history_replica_outbox.sql',
-            'V0016__timeline_replica_positions.sql', 'E0023__timeline_replica_changes.sql'
+            'V0016__timeline_replica_positions.sql', 'E0023__timeline_replica_changes.sql', 'E0028__processor_output_generation.sql'
         ]) {
             // eslint-disable-next-line no-await-in-loop
             await connectionPool.query(await readFile(new URL(`../../db/migrations/${file}`, import.meta.url), 'utf8'));
@@ -49,9 +51,13 @@ describe('historical replication outbox', function () {
         await pool.query('CREATE DATABASE replica');
         replicaPool = new pg.Pool({ connectionString: dbUrl.replace(/postgres$/u, 'replica') });
         await Promise.all([migrate(pool), migrate(replicaPool)]);
-        rabbit = await new GenericContainer('rabbitmq:3.13-alpine').withExposedPorts(5672)
-            .withWaitStrategy(Wait.forLogMessage(/Server startup complete/u)).start();
-        brokerUrl = `amqp://guest:guest@${rabbit.getHost()}:${rabbit.getMappedPort(5672)}`;
+        rabbit = await new GenericContainer('rabbitmq:3.13-alpine')
+            .withEnvironment({ RABBITMQ_DEFAULT_USER: 'test', RABBITMQ_DEFAULT_PASS: 'test' })
+            .withExposedPorts(5672, 61613)
+            .withCommand(['sh', '-c', 'rabbitmq-plugins enable --offline rabbitmq_stomp && rabbitmq-server'])
+            .withWaitStrategy(Wait.forListeningPorts()).start();
+        brokerUrl = `amqp://test:test@${rabbit.getHost()}:${rabbit.getMappedPort(5672)}`;
+        stompUrl = `stomp://${rabbit.getHost()}:${rabbit.getMappedPort(61613)}`;
         connection = await amqp.connect(brokerUrl);
         channel = await connection.createChannel();
         await channel.assertExchange('scada.segments', 'topic', { durable: true });
@@ -89,6 +95,81 @@ describe('historical replication outbox', function () {
     }
 
     function publish(record) { return relay.write([record]); }
+
+    async function until(probe, description) {
+        const end = Date.now() + 10000;
+        while (Date.now() < end) {
+            // eslint-disable-next-line no-await-in-loop
+            if (await probe()) { return; }
+            // eslint-disable-next-line no-await-in-loop
+            await delay(25);
+        }
+        assert.fail(`Timed out waiting for ${description}`);
+    }
+
+    async function consumeProcessorOutput(queue) {
+        const batches = [];
+        const pipeline = segmentPipeline(stompUrl, dbUrl, new pg.Pool({ connectionString: dbUrl }), {
+            login: 'test', passcode: 'test', host: '/', segmentsDestination: `/queue/${queue}`,
+            repairHistoryOnStart: false, acceptProcessorOutputs: true,
+            processorReplica: { exchange: 'scada.segments', routingKey: 'processor-fixture' },
+            transactions: { enabled: true, maxMessages: 1 },
+            onBatch(batch) { batches.push(batch); }
+        });
+        try {
+            await pipeline.start();
+            await until(() => { return batches.length > 0; }, 'processor output transaction');
+            assert.equal(batches[0].committed, true);
+        } finally {
+            await pipeline.stop();
+        }
+        await until(async () => {
+            return (await channel.checkQueue(queue)).consumerCount === 0;
+        }, 'processor consumer shutdown');
+        assert.equal((await channel.checkQueue(queue)).messageCount, 0, 'processor delivery was acknowledged');
+    }
+
+    it('commits durable processor output and replicates it once across receiver replacement', async function () {
+        const queue = 'processor-fixture';
+        const machine = randomUUID();
+        const start = 1700000000000;
+        const end = start + 3000;
+        const body = { machine, type: 'segment', name: 'heat', start, end, duration: 3,
+            processorOutput: { outputId: 'processor-phase', generation: 7 } };
+        const delivery = { exchange: '', routingKey: queue, body: JSON.stringify(body),
+            options: { persistent: true, mandatory: true, contentType: 'application/json' } };
+        await channel.assertQueue(queue, { durable: true });
+        await pool.query('INSERT INTO classifier_generation(machine,generation) VALUES($1,8)', [machine]);
+        await publish(delivery);
+        assert.equal((await channel.checkQueue(queue)).messageCount, 1);
+        await consumeProcessorOutput(queue);
+
+        const expected = { name: 'heat', start_time: new Date(start), end_time: new Date(end), duration: 3 };
+        const selectPhase = 'SELECT name,start_time,end_time,duration FROM segments WHERE machine=$1';
+        assert.deepEqual((await pool.query(selectPhase, [machine])).rows, [expected]);
+        assert.equal(await channel.get('history-replica', { noAck: true }), false);
+        assert.deepEqual(await deliverHistoryReplica(pool, publish), { found: true, error: null });
+        const frame = await channel.get('history-replica', { noAck: true });
+        assert(frame);
+        assert.equal(frame.fields.routingKey, 'processor-fixture');
+        assert.equal(frame.properties.deliveryMode, 2);
+        const change = JSON.parse(frame.content);
+        assert.equal(change.epoch, 7);
+        assert(change.timelineChange?.origin);
+        const replica = segmentRecipient(dbUrl, replicaPool, { acceptReplicaSegments: true });
+        assert.equal((await replica.dispatch.accept(decodeSegmentBody(change))).applied, true);
+        assert.deepEqual((await replicaPool.query(selectPhase, [machine])).rows, [expected]);
+
+        await pool.query('UPDATE segments SET tags=$2 WHERE machine=$1', [machine, '["operator"]']);
+        const authority = segmentRecipient(dbUrl, pool, {});
+        const edited = await authority.live.revision(machine);
+        await publish(delivery);
+        await consumeProcessorOutput(queue);
+        assert.deepEqual(await authority.live.revision(machine), edited);
+        assert.deepEqual((await pool.query('SELECT tags FROM segments WHERE machine=$1', [machine])).rows,
+            [{ tags: '["operator"]' }]);
+        assert.deepEqual(await deliverHistoryReplica(pool, publish), { found: false, error: null });
+    });
 
     it('recovers after the writer dies immediately after COMMIT and deduplicates a confirmed retry', async function () {
         const args = await correction();

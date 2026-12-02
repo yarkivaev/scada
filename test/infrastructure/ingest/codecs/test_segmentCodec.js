@@ -7,6 +7,17 @@ function fakeCloser() {
 }
 
 describe('segmentCodec', function() {
+    it('keeps a processor receipt distinct from an HTTP write fence and a replica receipt', function() {
+        const processorOutput = {outputId:'phase-17',generation:3};
+        const body = {type:'segment',machine:'line-1',name:'on',start:1000,end:2000,duration:1};
+        const decode = (value) => { return decodeSegment({payload:JSON.stringify(value)}); };
+        const result = decode({...body,processorOutput});
+        assert.deepEqual(result.processorOutput,processorOutput);
+        assert.deepEqual(result.body,body);
+        assert.throws(() => { return decode({...body,processorOutput,committedOutputId:'replica'}); }, /processor output/u);
+        assert.throws(() => { return decode({...body,processorOutput:{...processorOutput,generation:0}}); }, /valid generation/u);
+    });
+
     it('admits bounded contiguous replay batches and rejects a gap inside a batch', function() {
         const first = 1700000000000;
         const pieces = Array.from({ length: 65 }, (_piece, index) => {

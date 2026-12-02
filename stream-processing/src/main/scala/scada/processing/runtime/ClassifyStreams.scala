@@ -11,7 +11,7 @@ import io.yarkivaev.temporal.{Conflict, Cursor, History, LocalStreams, Observati
 import scala.collection.immutable.TreeMap
 import java.time.Instant
 import io.yarkivaev.streamworker.postgres.PgCheckpointStore
-import io.yarkivaev.streamworker.{Checkpoint, CheckpointStore, Delivery, ProcessingError, Processor, ProcessorVersion, StepResult, StreamWorker, TaskIdentity}
+import io.yarkivaev.streamworker.{Checkpoint, CheckpointStore, Delivery, OutputScope, ProcessingError, Processor, ProcessorVersion, StepResult, StreamWorker, TaskIdentity}
 import scada.processing.core.MachineConfig
 
 /**
@@ -45,11 +45,14 @@ final class ClassifyStreams private (
     val attempt = output.value.publication.filter(_.admitted).traverse_ { publication =>
       ports.atRevision(publication.revision, ports.announce(publication.rows, publication.historical))
     }
-    attempt *> store.load(task, ownership).flatMap(checkpoint => ports.persist(checkpoint.state.pool)))
+    ports.outputScope.fold(attempt)(_.within(output.id)(attempt)) *>
+      store.load(task, ownership).flatMap(checkpoint => ports.persist(checkpoint.state.pool)))
 
   def consume(input: Stream[IO, Observation]): Stream[IO, Unit] = input.evalMap(accept)
   def consumeDurable(input: Stream[IO, (Observation, IO[Unit])]): Stream[IO, Unit] =
     input.evalMap((point, acknowledge) => accept(point) *> acknowledge)
+  def flush: IO[Unit] =
+    lock.permit.use(_ => worker.run(task, version, (), ownership)(_ => Stream.empty).void)
 
   def cursors: IO[Vector[Cursor]] = store.load(task, ownership).map(_.state.pool.cursors.streams)
   def accept(point: Observation): IO[Unit] = lock.permit.use: _ =>
@@ -109,7 +112,8 @@ final case class ClassifyPorts(
     clock: IO[Long] = IO.realTime.map(_.toMillis),
     timeline: (Long, Long) => IO[Option[TimelineSnapshot]] = (_, _) => IO.pure(None),
     atRevision: (Option[String], IO[Unit]) => IO[Unit] = (_, action) => action,
-    admit: (Vector[Json], Boolean) => Boolean = (_, _) => true
+    admit: (Vector[Json], Boolean) => Boolean = (_, _) => true,
+    outputScope: Option[OutputScope] = None
 )
 final case class StreamState(pool: HistoryPool, tapes: Map[Long, History], stored: Vector[Json])
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
