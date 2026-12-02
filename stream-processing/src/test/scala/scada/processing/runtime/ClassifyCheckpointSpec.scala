@@ -4,7 +4,7 @@ import io.yarkivaev.segmentation.{Condition, SegmentDef}
 import cats.effect.{IO, Ref}
 import fs2.Stream
 import doobie.implicits.*
-import io.yarkivaev.temporal.Observation
+import io.yarkivaev.temporal.{LocalStreams, Observation}
 import io.circe.Json
 import munit.CatsEffectSuite
 import scada.processing.core.{MachineConfig, MachineId}
@@ -65,9 +65,63 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
         assertEquals(sent(1), sent.head)
         assert(!sent.head._2)
 
+    test("a PostgreSQL checkpoint resumes the old and live timelines after a long pause"):
+      val xa = doobie.Transactor.fromDriverManager[IO]("org.postgresql.Driver", url,
+        sys.env.getOrElse("PGUSER", sys.props("user.name")), sys.env.getOrElse("PGPASSWORD", ""), None)
+      val config = machine.copy(id = MachineId(java.util.UUID.randomUUID().toString))
+      for
+        before <- ClassifyStreams.open(config, Vector.empty,
+          ClassifyPorts(_ => IO.unit, (_, _) => IO.unit, clock = IO.pure(0L)),
+          database = Some(WorkerDatabase(xa, 1)))
+        _ <- before.accept(point)
+        original <- before.cursors.map(_.head)
+        _ <- sql"""
+          UPDATE stream_worker_checkpoint
+          SET document = jsonb_set(document, '{state,pool,cursors,pending}',
+            '[{"id":2,"streamId":1,"from":1000,"until":1000}]'::jsonb)
+          WHERE task_id = ${config.id.raw}
+        """.update.run.transact(xa)
+        acknowledged <- Ref.of[IO, Int](0)
+        after <- ClassifyStreams.open(config, Vector.empty,
+          ClassifyPorts(_ => IO.unit, (_, _) => IO.unit, clock = IO.pure(3600000L)),
+          database = Some(WorkerDatabase(xa, 2)))
+        points = List(point.copy(eventId = "live", time = 3600000), point.copy(eventId = "old-next", time = 2000),
+          point.copy(eventId = "old-late", time = 1500), point.copy(eventId = "live-next", time = 3601000))
+        _ <- after.consumeDurable(Stream.emits(points.map(_ -> acknowledged.update(_ + 1)))).compile.drain
+        cursors <- after.cursors
+        count <- acknowledged.get
+        pending <- sql"""
+          SELECT jsonb_array_length(document #> '{state,pool,cursors,pending}')
+          FROM stream_worker_checkpoint WHERE task_id = ${config.id.raw}
+        """.query[Int].unique.transact(xa)
+      yield
+        assertEquals(cursors.map(_.position).sorted, Vector(2000L, 3601000L))
+        assert(cursors.exists(cursor => cursor.id == original.id && cursor.position == 2000L))
+        assertEquals(count, 4)
+        assertEquals(pending, 0)
+
   private val machine = MachineConfig(MachineId("history-machine"),
     List(SegmentDef("hot", Condition.Above("power", 10))), Nil, 15)
   private val point = Observation("point-1", "power", 1000, 42)
+
+  test("a long pause keeps the old tape available while a new live tape advances"):
+    val empty = StreamState(HistoryPool(LocalStreams.empty(30000, 10000), Map.empty), Map.empty, Vector.empty)
+    val (first, historical) = ClassifyStreams.route(empty, point, 0, 30000)
+    val (running, live) = ClassifyStreams.route(first, point.copy(eventId = "live", time = 3600000), 3600000, 30000)
+    val (continued, old) = ClassifyStreams.route(running, point.copy(eventId = "old-next", time = 2000), 3600001, 30000)
+    val (updated, late) = ClassifyStreams.route(continued, point.copy(eventId = "old-late", time = 1500), 3600002, 30000)
+    assertNotEquals(live.cursor.id, historical.cursor.id)
+    assertEquals(old.cursor.id, historical.cursor.id)
+    assertEquals(late.cursor.id, historical.cursor.id)
+    assertEquals(late.cursor.position, 2000L)
+    assertEquals(updated.tapes(live.cursor.id).rows.keys.toList, List(3600000L))
+    assertEquals(updated.tapes(old.cursor.id).rows.keys.toList, List(1000L, 1500L, 2000L))
+
+  test("classified observations do not accumulate a second work queue in the checkpoint"):
+    val empty = StreamState(HistoryPool(LocalStreams.empty(30000, 10000), Map.empty), Map.empty, Vector.empty)
+    val state = (1 to 100).foldLeft(empty): (snapshot, index) =>
+      ClassifyStreams.route(snapshot, point.copy(eventId = s"point-$index", time = index * 1000L), index.toLong, 30000)._1
+    assertEquals(state.pool.cursors.pending.size, 0)
 
   private def retry(firstFailure: Throwable, expected: List[Option[String]]): IO[Unit] =
     for

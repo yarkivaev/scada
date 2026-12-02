@@ -156,16 +156,25 @@ object ClassifyStreams:
       lock <- Semaphore[IO](1)
     yield new ClassifyStreams(machine, store, task, ports, watermark, lock, owner)
   private[runtime] def route(current: StreamState, point: Observation, now: Long, maxGap: Long): (StreamState, RoutedPoint) =
-    val gap = if current.pool.cursors.maxGap > 0 then current.pool.cursors.maxGap else maxGap
-    val idle = current.pool.cursors.idleTimeout
-    val evicted = current.pool.expire(now)
-    val routed = evicted.cursors.copy(maxGap = gap, idleTimeout = idle).route(point, now)
-    val kept = routed.state.copy(streams = routed.state.streams.takeRight(64))
-    val pool = HistoryPool(kept, evicted.states.filter((id, _) => kept.streams.exists(_.id == id)))
-    val history = current.tapes.getOrElse(routed.stream.id, History.empty)
+    val cursors = current.pool.cursors
+    val gap = if cursors.maxGap > 0 then cursors.maxGap else maxGap
+    // Only event time determines whether a restored tape can continue after downtime.
+    val covering = cursors.streams.filter(cursor =>
+      cursor.position > point.time &&
+        current.tapes.get(cursor.id).flatMap(_.rows.headOption).exists(_._1 <= point.time)
+    ).minByOption(cursor => (cursor.position, cursor.id))
+    val eligible = covering.fold(cursors.streams)(cursor => Vector(cursor.copy(position = point.time)))
+    // StreamWorker's checkpoint owns in-flight work. LocalStreams' pending list is unused here.
+    val routed = cursors.copy(maxGap = gap, streams = eligible, pending = Vector.empty).route(point, now)
+    val cursor = covering.fold(routed.stream)(_.copy(touchedAt = now))
+    val streams = (cursors.streams.filterNot(_.id == cursor.id) :+ cursor).takeRight(64)
+    val retained = streams.map(_.id).toSet
+    val kept = routed.state.copy(streams = streams, pending = Vector.empty)
+    val pool = HistoryPool(kept, current.pool.states.filter((id, _) => retained(id)))
+    val history = current.tapes.getOrElse(cursor.id, History.empty)
     val next = history.accept(point, Conflict.first)
-    val tapes = current.tapes.filter((id, _) => kept.streams.exists(_.id == id)).updated(routed.stream.id, next)
-    (StreamState(pool, tapes, current.stored), RoutedPoint(routed.stream, next.rows != history.rows))
+    val tapes = current.tapes.filter((id, _) => retained(id)).updated(cursor.id, next)
+    (StreamState(pool, tapes, current.stored), RoutedPoint(cursor, next.rows != history.rows))
   private[runtime] def overlaps(row: Json, from: Long, until: Long): Boolean =
     val start = row.hcursor.get[String]("start_time").toOption.map(Instant.parse(_).toEpochMilli).getOrElse(0L)
     val end = row.hcursor.get[String]("end_time").toOption.map(Instant.parse(_).toEpochMilli).getOrElse(0L)
