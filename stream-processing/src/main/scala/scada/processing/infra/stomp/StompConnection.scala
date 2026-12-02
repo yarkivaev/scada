@@ -1,6 +1,7 @@
 package scada.processing.infra.stomp
 
 import cats.effect.{IO, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import scala.concurrent.duration.*
 import java.io.{BufferedReader, InputStreamReader, OutputStream}
@@ -35,10 +36,14 @@ trait StompSender:
 trait StompLink extends StompSender:
   def receive: IO[Option[StompFrame]]
 
-final class StompConnection(socket: Socket, output: OutputStream, reader: BufferedReader) extends StompLink:
+final class StompConnection(
+    socket: Socket, output: OutputStream, reader: BufferedReader, confirmation: Semaphore[IO]
+) extends StompLink:
 
   def send(frame: StompFrame): IO[Unit] =
-    write(frame) *> frame.headers.get("receipt").fold(IO.unit)(id => receipt(id).timeout(10.seconds))
+    frame.headers.get("receipt").fold(write(frame)): id =>
+      // A connection has one reader. Keep SEND and its matching RECEIPT together.
+      confirmation.permit.use(_ => write(frame) *> receipt(id).timeout(10.seconds))
 
   private def receipt(id: String): IO[Unit] =
     receive.flatMap:
@@ -90,27 +95,28 @@ object StompConnection:
     Resource.make(connect(host, port, vhost, login, passcode))(_.close)
 
   def connect(host: String, port: Int, vhost: String, login: String, passcode: String): IO[StompConnection] =
-    IO.blocking:
-      val socket = Socket()
-      try
-        socket.connect(InetSocketAddress(host, port), 10000)
-        socket.setSoTimeout(10000)
-        socket.setKeepAlive(true)
-        val output = socket.getOutputStream
-        val reader = BufferedReader(InputStreamReader(socket.getInputStream, "UTF-8"))
-        output.write(StompFrame.connect(vhost, login, passcode).encode)
-        output.flush()
-        val sb = StringBuilder()
-        var ch = reader.read()
-        while ch != -1 && ch != 0 do
-          sb.append(ch.toChar)
-          ch = reader.read()
-        if !StompFrame.decode(sb.toString).exists(_.command == "CONNECTED") then
-          throw IllegalStateException("RabbitMQ did not accept the STOMP connection")
-        socket.setSoTimeout(readTimeoutMillis)
-        StompConnection(socket, output, reader)
-      catch
-        case scala.util.control.NonFatal(error) =>
-          try socket.close()
-          catch case scala.util.control.NonFatal(closeError) => error.addSuppressed(closeError)
-          throw error
+    Semaphore[IO](1).flatMap: confirmation =>
+      IO.blocking:
+        val socket = Socket()
+        try
+          socket.connect(InetSocketAddress(host, port), 10000)
+          socket.setSoTimeout(10000)
+          socket.setKeepAlive(true)
+          val output = socket.getOutputStream
+          val reader = BufferedReader(InputStreamReader(socket.getInputStream, "UTF-8"))
+          output.write(StompFrame.connect(vhost, login, passcode).encode)
+          output.flush()
+          val sb = StringBuilder()
+          var ch = reader.read()
+          while ch != -1 && ch != 0 do
+            sb.append(ch.toChar)
+            ch = reader.read()
+          if !StompFrame.decode(sb.toString).exists(_.command == "CONNECTED") then
+            throw IllegalStateException("RabbitMQ did not accept the STOMP connection")
+          socket.setSoTimeout(readTimeoutMillis)
+          StompConnection(socket, output, reader, confirmation)
+        catch
+          case scala.util.control.NonFatal(error) =>
+            try socket.close()
+            catch case scala.util.control.NonFatal(closeError) => error.addSuppressed(closeError)
+            throw error
