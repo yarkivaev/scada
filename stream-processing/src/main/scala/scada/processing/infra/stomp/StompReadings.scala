@@ -12,6 +12,8 @@ final class StompReadings(open: Resource[IO,StompLink], queue: String, aliases: 
     this(StompConnection.open(config.address.host,config.address.port,config.vhost,config.credentials.login,config.credentials.passcode)
       .map(connection => connection: StompLink),queue,aliases)
   def subscribeDurable: Stream[IO,(Reading,IO[Unit])] = StompQueue(open,queue,decode).subscribeDurable
+  def subscribeDurable(prefetch: Int): Stream[IO,(Reading,IO[Unit])] =
+    StompQueue(open,queue,decode).subscribeDurable(prefetch)
   private[stomp] def decode(frame: StompFrame): Option[Reading] =
     for
       route <- routed(frame.headers)

@@ -59,13 +59,13 @@ final class ProcessingApplication(profile: RuntimeProfile):
             val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
             profile.live(config, machine, aliases, segments, None, None, Some(scope), database).getOrElse:
               val queue = s"scada.classify.${machine.id.raw}"
-              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable
+              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(ClassifyStreams.brokerPrefetch)
               val ports = ClassifyPorts(_ => IO.unit, (rows, _) => rows.traverse_ { row =>
                 val message = if row.hcursor.get[String]("type").contains("split-family") then row else HistoryBus.message(machine.id, row)
                 publisher.applyMessage(machine.id.raw, message)
               }, outputScope = Some(scope))
               Stream.eval(ClassifyStreams.open(machine, Vector.empty, ports, database = database)).flatMap: classifier =>
-                Stream.exec(classifier.flush) ++ classifier.consumeDurable(input)
+                Stream.exec(classifier.flush) ++ classifier.consumeBroker(input)
           )
         if !config.leaseHeld || tasks.isEmpty then IO.never
         else Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisionStream(config, segments, owners)).compile.drain

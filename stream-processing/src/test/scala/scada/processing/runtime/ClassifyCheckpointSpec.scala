@@ -123,6 +123,19 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
       ClassifyStreams.route(snapshot, point.copy(eventId = s"point-$index", time = index * 1000L), index.toLong, 30000)._1
     assertEquals(state.pool.cursors.pending.size, 0)
 
+  test("a broker batch publishes each affected timeline once before acknowledging its observations"):
+    val points = List(point, point.copy(eventId = "live", time = 3600000),
+      point.copy(eventId = "old-next", time = 2000), point.copy(eventId = "live-next", time = 3601000))
+    for
+      trace <- Ref.of[IO, Vector[String]](Vector.empty)
+      classifier <- ClassifyStreams.start(machine, Vector.empty, (rows, historical) =>
+        assertEquals(rows.size, 1)
+        assertEquals(rows.head.hcursor.get[Double]("duration").toOption, Some(if historical then 1.0 else 0.0))
+        trace.update(_ :+ rows.head.hcursor.get[String]("start_time").getOrElse("missing")))
+      _ <- classifier.consumeBroker(Stream.emits(points.map(_ -> trace.update(_ :+ "ack")))).compile.drain
+      events <- trace.get
+    yield assertEquals(events, Vector("1970-01-01T00:00:01Z", "1970-01-01T01:00:00Z", "ack", "ack", "ack", "ack"))
+
   private def retry(firstFailure: Throwable, expected: List[Option[String]]): IO[Unit] =
     for
       revision <- Ref.of[IO, String]("10")

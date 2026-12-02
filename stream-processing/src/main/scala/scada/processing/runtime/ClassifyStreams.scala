@@ -10,6 +10,7 @@ import io.circe.generic.semiauto.deriveCodec
 import io.yarkivaev.temporal.{Conflict, Cursor, History, LocalStreams, Observation, Work}
 import scala.collection.immutable.TreeMap
 import java.time.Instant
+import scala.concurrent.duration.*
 import io.yarkivaev.streamworker.postgres.PgCheckpointStore
 import io.yarkivaev.streamworker.{Checkpoint, CheckpointStore, Delivery, OutputScope, ProcessingError, Processor, ProcessorVersion, StepResult, StreamWorker, TaskIdentity}
 import scada.processing.core.MachineConfig
@@ -31,15 +32,29 @@ final class ClassifyStreams private (
     lock: Semaphore[IO],
     ownership: Long
 ):
-  import ClassifyStreams.{Command, Publication, version}
+  import ClassifyStreams.{Command, Input, Publication, version}
 
-  private val processor = new Processor[Unit, StreamState, (Observation, Long, Option[TimelineSnapshot]), Command]:
-    override def step(config: Unit, state: StreamState, input: (Observation, Long, Option[TimelineSnapshot]))
+  private val processor = new Processor[Unit, StreamState, Input, Command]:
+    override def step(config: Unit, state: StreamState, input: Input)
         : Either[ProcessingError, StepResult[StreamState, Command]] =
-      val (point, now, timeline) = input
-      val (next, routed) = ClassifyStreams.route(state, point, now, machine.window.toLong * 2000)
-      val publication = Option.when(routed.changed)(prepare(next, routed.cursor, timeline))
-      Right(StepResult(next, Vector(Command(point, routed, publication))))
+      input match
+        case Input.Single(point, now, timeline) =>
+          val (next, routed) = ClassifyStreams.route(state, point, now, machine.window.toLong * 2000)
+          val publication = Option.when(routed.changed)(prepare(next, routed.cursor, timeline))
+          Right(StepResult(next, Vector(Command(point, routed, publication))))
+        case Input.BrokerBatch(points, now) => Right(classifyBatch(state, points, now))
+
+  private def classifyBatch(state: StreamState, points: Vector[Observation], now: Long): StepResult[StreamState, Command] =
+    val (next, changed) = points.foldLeft(state -> Map.empty[Long, Observation]):
+      case ((snapshot, touched), point) =>
+        val (updated, routed) = ClassifyStreams.route(snapshot, point, now, machine.window.toLong * 2000)
+        val changes = if routed.changed then touched.updated(routed.cursor.id, point) else touched
+        updated -> changes
+    val newest = next.pool.cursors.streams.map(_.position).maxOption
+    val outputs = next.pool.cursors.streams.sortBy(cursor => (cursor.position, cursor.id)).flatMap: cursor =>
+      changed.get(cursor.id).map: point =>
+        Command(point, RoutedPoint(cursor, true), Some(prepare(next, cursor, None, newest)))
+    StepResult(next, outputs)
 
   private val worker = StreamWorker(processor, store, (_, output) =>
     val attempt = output.value.publication.filter(_.admitted).traverse_ { publication =>
@@ -51,6 +66,14 @@ final class ClassifyStreams private (
   def consume(input: Stream[IO, Observation]): Stream[IO, Unit] = input.evalMap(accept)
   def consumeDurable(input: Stream[IO, (Observation, IO[Unit])]): Stream[IO, Unit] =
     input.evalMap((point, acknowledge) => accept(point) *> acknowledge)
+  def consumeBroker(input: Stream[IO, (Observation, IO[Unit])]): Stream[IO, Unit] =
+    input.groupWithin(ClassifyStreams.brokerPrefetch, 100.millis).evalMap: batch =>
+      lock.permit.use { _ =>
+        ports.clock.flatMap: now =>
+          worker.run(task, version, (), ownership): cursor =>
+            val position = cursor.fold(0L)(Math.incrementExact)
+            Stream.emit(Delivery(position, Input.BrokerBatch(batch.toVector.map(_._1), now), IO.unit))
+      } *> batch.toVector.traverse_(_._2)
   def flush: IO[Unit] =
     lock.permit.use(_ => worker.run(task, version, (), ownership)(_ => Stream.empty).void)
 
@@ -70,7 +93,7 @@ final class ClassifyStreams private (
         else
           val (state, routed) = ClassifyStreams.route(checkpoint.state, point, now, machine.window.toLong * 2000)
           capture(state, routed)
-      _ <- worker.run(task, version, (), ownership)(_ => Stream.emit(Delivery(position, (point, now, next), IO.unit)))
+      _ <- worker.run(task, version, (), ownership)(_ => Stream.emit(Delivery(position, Input.Single(point, now, next), IO.unit)))
         .handleErrorWith:
           case conflict: HistoryHttpError if conflict.code.contains("REVISION_CONFLICT") =>
             store.load(task, ownership).flatMap(replacePendingPlan(_, None, when = _.publication.nonEmpty)) *> IO.raiseError(conflict)
@@ -92,12 +115,13 @@ final class ClassifyStreams private (
         case (Some((from, _)), Some((until, _))) => ports.timeline(from, until)
         case _ => IO.pure(None)
 
-  private def prepare(snapshot: StreamState, cursor: Cursor, timeline: Option[TimelineSnapshot]): Publication =
+  private def prepare(snapshot: StreamState, cursor: Cursor, timeline: Option[TimelineSnapshot],
+      liveEdge: Option[Long] = watermark): Publication =
     val points = ClassifyHistory.collected(snapshot.tapes.getOrElse(cursor.id, History.empty))
     val until = points.map(_.time).maxOption.getOrElse(0L)
     val from = points.map(_.time).minOption.getOrElse(0L)
     val slack = machine.window.toLong * 2000
-    val historical = watermark.exists(end => cursor.position + slack < end)
+    val historical = liveEdge.exists(end => cursor.position + slack < end)
     val existing = timeline.fold(snapshot.stored)(_.rows).filter(row => ClassifyStreams.overlaps(row, from, until))
     val result = LocalHistory.classify(machine, points)
     val context = Json.obj("segments" -> Json.arr(existing*), "page" -> Json.obj("until" -> Json.fromLong(until)),
@@ -119,6 +143,10 @@ final case class StreamState(pool: HistoryPool, tapes: Map[Long, History], store
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
 object ClassifyStreams:
+  private[runtime] val brokerPrefetch = 32
+  private enum Input:
+    case Single(point: Observation, now: Long, timeline: Option[TimelineSnapshot])
+    case BrokerBatch(points: Vector[Observation], now: Long)
   private final case class Publication(revision: Option[String], rows: Vector[Json], historical: Boolean, admitted: Boolean)
   private final case class Command(point: Observation, routed: RoutedPoint, publication: Option[Publication])
   private given Codec.AsObject[Cursor] = deriveCodec

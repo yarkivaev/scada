@@ -18,6 +18,8 @@ final class ClassifyQueue(open: Resource[IO, StompLink], queue: String, aliases:
   def this(config: RabbitMqConfig, queue: String, aliases: List[AliasMapping]) =
     this(StompConnection.open(config.address.host, config.address.port, config.vhost, config.credentials.login, config.credentials.passcode).map(connection => connection: StompLink), queue, aliases)
   def subscribeDurable: Stream[IO, (Observation, IO[Unit])] = StompQueue(open, queue, decode).subscribeDurable
+  def subscribeDurable(prefetch: Int): Stream[IO, (Observation, IO[Unit])] =
+    StompQueue(open, queue, decode).subscribeDurable(prefetch)
   private[stomp] def decode(frame: StompFrame): Option[Observation] =
     for
       route <- routed(frame.headers)

@@ -7,6 +7,7 @@ import pg from 'pg';
 import { decodeSegmentBody } from '../../src/infrastructure/ingest/codecs/segmentCodec.js';
 import { createEdgeApi } from '../../src/infrastructure/http/edge/edgeApi.js';
 import historyPg from '../../src/infrastructure/persistence/pg/history.js';
+import historyAbsorb from '../../src/infrastructure/persistence/pg/historyAbsorb.js';
 import { segmentRecipient } from '../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
 
 describe('fenced segment recipient on Postgres', function() {
@@ -55,6 +56,18 @@ describe('fenced segment recipient on Postgres', function() {
             {writeCode:'STALE_OWNER'});
         await assert.rejects(enabled.accept(decodeSegmentBody({...phase,name:'off',processorOutput:{outputId:'first',generation:8}})),
             {writeCode:'OUTPUT_CONFLICT'});
+    });
+
+    it('does not create another start inside an earlier phase hidden by a shorter one', async function() {
+        const machine = randomUUID();
+        const start = 1700000000000;
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+            VALUES ($1,'phase','running',$2,$3,8),($1,'phase','running',$4,$5,1)`,
+        [machine,new Date(start),new Date(start+8000),new Date(start+2000),new Date(start+3000)]);
+        const rows = await historyAbsorb(pool,machine,[decodeSegmentBody({
+            machine,type:'segment',name:'running',start:start+5000,end:start+6000,duration:1
+        })]);
+        assert.deepEqual(rows.map(row => { return new Date(row.start_time).getTime(); }),[start]);
     });
 
     it('checks a real lease and revision, and returns committed receipts after operator edits', async function() {

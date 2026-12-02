@@ -41,12 +41,9 @@ export default async function historyAbsorb(client, machine, segments) {
          FROM (
            SELECT s.machine,s.kind,s.name,s.start_time,s.end_time,s.duration,s.options,s.tags,s.properties,s.resolved,s.consumed
            FROM unnest($2::timestamptz[], $3::timestamptz[]) AS piece(start_time, end_time)
-           JOIN LATERAL (
-             SELECT * FROM segments
-             WHERE machine=$1 AND kind='phase' AND start_time <= piece.start_time
-             ORDER BY start_time DESC
-             LIMIT 1
-           ) s ON s.end_time > piece.start_time
+           JOIN segments AS s
+             ON s.machine=$1 AND s.kind='phase'
+            AND s.start_time <= piece.start_time AND s.end_time > piece.start_time
            UNION ALL
            SELECT s.machine,s.kind,s.name,s.start_time,s.end_time,s.duration,s.options,s.tags,s.properties,s.resolved,s.consumed
            FROM segments AS s

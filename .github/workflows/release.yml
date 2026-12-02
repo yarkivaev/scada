@@ -3,25 +3,31 @@ name: Release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   check-version:
+    if: github.ref == 'refs/heads/main'
     uses: yarkivaev/npm-workflows/.github/workflows/check-version.yml@main
 
   lint:
+    if: github.ref == 'refs/heads/main'
     uses: yarkivaev/npm-workflows/.github/workflows/lint.yml@main
     with:
       node-version: '22'
 
   test:
+    if: github.ref == 'refs/heads/main'
     uses: yarkivaev/npm-workflows/.github/workflows/test.yml@main
     with:
       node-version: '22'
 
   control:
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/control.yml
 
   kiosk-assets:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +37,7 @@ jobs:
           node --input-type=module --check < src/infrastructure/management/kiosk/listen.mjs.txt
 
   runtime-bundle:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +47,7 @@ jobs:
           PYTHONPATH: src/infrastructure/deploy/ci
 
   stream-processing:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     services:
       rabbitmq:
