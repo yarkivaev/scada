@@ -52,7 +52,7 @@ describe('historical replication outbox', function () {
         replicaPool = new pg.Pool({ connectionString: dbUrl.replace(/postgres$/u, 'replica') });
         await Promise.all([migrate(pool), migrate(replicaPool)]);
         rabbit = await new GenericContainer('rabbitmq:3.13-alpine')
-            .withEnvironment({ RABBITMQ_DEFAULT_USER: 'test', RABBITMQ_DEFAULT_PASS: 'test' })
+            .withEnvironment({ RABBITMQ_DEFAULT_USER: 'test', RABBITMQ_DEFAULT_PASS: 'test', RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '+S 2:2 +A 2' })
             .withExposedPorts(5672, 61613)
             .withCommand(['sh', '-c', 'rabbitmq-plugins enable --offline rabbitmq_stomp && rabbitmq-server'])
             .withWaitStrategy(Wait.forListeningPorts()).start();
@@ -169,6 +169,20 @@ describe('historical replication outbox', function () {
         assert.deepEqual((await pool.query('SELECT tags FROM segments WHERE machine=$1', [machine])).rows,
             [{ tags: '["operator"]' }]);
         assert.deepEqual(await deliverHistoryReplica(pool, publish), { found: false, error: null });
+    });
+
+    it('does not copy an unrelated write in the same batch to the processor outbox', async function () {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(dbUrl, pool, {
+            acceptProcessorOutputs: true, processorReplica: {exchange:'scada.segments',routingKey:''}
+        });
+        const phase = {machine,type:'segment',name:'heat',start:1000,end:2000,duration:1};
+        const processor = decodeSegmentBody({...phase,processorOutput:{outputId:'processor-only'}});
+        const legacy = decodeSegmentBody({...phase,start:2000,end:3000});
+        await serialSegmentTransaction(pool,machine,client => { return dispatch.acceptMany([processor,legacy],client); });
+        const {rows} = await pool.query('SELECT count(*)::int AS count FROM history_replica_outbox WHERE machine=$1', [machine]);
+        assert.equal(rows[0].count,1);
+        await pool.query('DELETE FROM history_replica_outbox WHERE machine=$1', [machine]);
     });
 
     it('recovers after the writer dies immediately after COMMIT and deduplicates a confirmed retry', async function () {

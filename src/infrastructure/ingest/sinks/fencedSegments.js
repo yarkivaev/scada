@@ -82,11 +82,17 @@ function persist(dispatch, record, client, settings) {
         const output = record.processorOutput;
         return writeQueuedSegment(client,record,async () => {
             if (settings.processorReplica) {
+                await client.query('SET CONSTRAINTS history_capture_replica IMMEDIATE; SET CONSTRAINTS history_capture_replica DEFERRED');
                 await enableHistoryReplicaCapture(client,record.machine,output,{
                     ...settings.processorReplica,epoch:output.generation,protocol:historyReplicaProtocol
                 });
             }
             await applyLive(dispatch,record,client,settings);
+            if (settings.processorReplica) {
+                await client.query(`SET CONSTRAINTS history_capture_replica IMMEDIATE;
+                    SELECT set_config('scada.history_replica','',true);
+                    SET CONSTRAINTS history_capture_replica DEFERRED`);
+            }
             return {applied:true,...await segmentRevision(client,record.machine)};
         });
     }
