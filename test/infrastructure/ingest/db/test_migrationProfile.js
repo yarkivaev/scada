@@ -59,4 +59,9 @@ describe('migrationApplies', function() {
         assert.equal(migrationSinkRunnable('E0026__history_processor_properties_grants.sql'),false);
     });
 
+    it('creates the classifier late-input table before the administrator grants access', function() {
+        assert.equal(migrationSinkRunnable('E0029__classifier_late_input.sql'), true);
+        assert.equal(migrationSinkRunnable('E0030__classifier_late_input_grants.sql'), false);
+    });
+
 });

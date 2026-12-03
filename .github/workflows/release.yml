@@ -57,6 +57,7 @@ jobs:
           RABBITMQ_DEFAULT_PASS: history_test
         ports:
           - 61613/tcp
+          - 15672/tcp
         options: >-
           --health-cmd "rabbitmq-diagnostics -q ping"
           --health-interval 5s
@@ -86,7 +87,11 @@ jobs:
           java-version: '21'
           cache: sbt
       - uses: sbt/setup-sbt@v1
-      - run: docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U scada_test < ../db/migrations/E0018__stream_worker_checkpoint.sql
+      - name: Prepare stream processing database
+        run: |
+          for migration in V0001__baseline V0013__contiguous_phase_inbox E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input; do
+            docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U scada_test < "../db/migrations/$migration.sql"
+          done
       - run: docker exec "${{ job.services.rabbitmq.id }}" rabbitmq-plugins enable rabbitmq_stomp
       - run: ./resolve-dependencies.sh
       - run: sbt test assembly
@@ -97,6 +102,16 @@ jobs:
           SCADA_HISTORY_TEST_STOMP_LOGIN: history_test
           SCADA_HISTORY_TEST_STOMP_PASSCODE: history_test
           SCADA_STREAM_WORKER_TEST_JDBC: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/scada_test
+      - name: Run constrained stream processing backlog test
+        timeout-minutes: 9
+        run: |
+          python3 saturation_test.py --jar target/scala-3.5.2/scada-stream-processing.jar \
+            --stomp-port "${{ job.services.rabbitmq.ports['61613'] }}" \
+            --management-port "${{ job.services.rabbitmq.ports['15672'] }}"
+        env:
+          SCADA_HISTORY_TEST_STOMP_LOGIN: history_test
+          SCADA_HISTORY_TEST_STOMP_PASSCODE: history_test
+          SCADA_SATURATION_LEASE_URL: postgresql://scada_test:scada_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/scada_test
       - uses: actions/upload-artifact@v4
         with:
           name: checked-stream-processing-assembly

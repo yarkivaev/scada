@@ -2,7 +2,6 @@ package scada.processing.runtime
 
 import io.yarkivaev.segmentation.{Reading, Segmentation, TagDef, TaggedSegment, Timestamp}
 import cats.effect.{ExitCode, IO, Ref, Resource}
-import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.Stream
 import io.yarkivaev.streamworker.OutputScope
@@ -54,22 +53,34 @@ final class ProcessingApplication(profile: RuntimeProfile):
       val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope)
       val output = StompSegments(base, publisher, destination, policy = profile.wirePolicy)
       profile.decorate(config, output).flatMap: segments =>
+        val prefetch = ClassifyStreams.prefetch(config.machines.size)
         val tasks = config.machines.map: machine =>
-          lease(config.leaseUrl, machine.id.raw, true, track(owners), database =>
+          def report(error: Throwable) = Logger[IO].error(error)(s"Retrying processing for ${machine.id.raw}")
+          val task = lease(config.leaseUrl, machine.id.raw, true, track(owners), database =>
             val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
             profile.live(config, machine, aliases, segments, None, None, Some(scope), database).getOrElse:
               val queue = s"scada.classify.${machine.id.raw}"
-              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(ClassifyStreams.brokerPrefetch)
+              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
               val ports = ClassifyPorts(_ => IO.unit, (rows, _) => {
                 val messages = rows.map: row =>
                   if row.hcursor.get[String]("type").contains("split-family") then row else HistoryBus.message(machine.id, row)
                 publisher.applyMessages(machine.id.raw, messages)
-              }, outputScope = Some(scope))
-              Stream.eval(ClassifyStreams.open(machine, Vector.empty, ports, database = database)).flatMap: classifier =>
-                Stream.exec(classifier.flush) ++ classifier.consumeBroker(input)
+              }, outputScope = Some(scope), defer = observations =>
+                database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations))(
+                  ClassifyLateInput.save(_, machine.id.raw, observations)) *>
+                  Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))
+              val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database, upgradeBrokerCheckpoint = true)
+              Stream.eval(opened).flatMap: classifier =>
+                val subscription = Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)
+                if database.isEmpty then ProcessingApplication.keepRunning(subscription, report, 2.seconds)
+                else subscription
           )
+          ProcessingApplication.keepRunning(task, report, 2.seconds)
         if !config.leaseHeld || tasks.isEmpty then IO.never
-        else Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisionStream(config, segments, owners)).compile.drain
+        else
+          val decisions = ProcessingApplication.keepRunning(decisionStream(config, segments, owners), error =>
+            Logger[IO].error(error)("Retrying operator decisions subscription"), 2.seconds)
+          Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisions).compile.drain
 
   private def legacyLive(config: AppConfig): IO[Unit] =
     Logger[IO].info(s"supervisor starting: machines=${config.machines.size} stomp=${config.connectivity.rabbitmq.destinations.segments.isDefined} checkpointApi=${config.connectivity.checkpointApi.isDefined}") *>
@@ -139,21 +150,8 @@ final class ProcessingApplication(profile: RuntimeProfile):
 
   private def stompConnection(rabbit: RabbitMqConfig): Resource[IO, Option[StompSender]] =
     rabbit.destinations.segments.fold(Resource.pure[IO, Option[StompSender]](None)): _ =>
-      Resource.eval((Ref.of[IO, Option[StompSender]](None),Semaphore[IO](1)).tupled).map: (slot,lock) =>
-        val durable = DurableStomp(
-            StompConnection.connect(
-              rabbit.address.host,
-              rabbit.address.port,
-              rabbit.vhost,
-              rabbit.credentials.login,
-              rabbit.credentials.passcode
-            ),
-            3,
-            slot
-          )
-        Some(new StompSender:
-          def send(frame: scada.processing.infra.stomp.StompFrame): IO[Unit] = lock.permit.use(_ => durable.send(frame))
-        )
+      DurableStomp.open(StompConnection.open(rabbit.address.host, rabbit.address.port, rabbit.vhost,
+        rabbit.credentials.login, rabbit.credentials.passcode), attempts = 3).map(Some(_))
 
   private def timelineWriter(config: AppConfig, owners: Ref[IO, Map[String, Long]], outputs: OutputScope,
       publish: Option[StompSender]): IO[Option[TimelineWriter]] =
@@ -291,3 +289,8 @@ final class ProcessingApplication(profile: RuntimeProfile):
         target.filter(_.mode.isEmpty).fold(IO.unit): machine =>
           owners.get.flatMap(current =>
             IO.whenA(config.leaseUrl.isEmpty || current.contains(machine.id.raw))(heed(decision, segments, machine.tags)))
+
+private[runtime] object ProcessingApplication:
+  def keepRunning[A](task: Stream[IO, A], report: Throwable => IO[Unit], delay: FiniteDuration): Stream[IO, A] =
+    task.handleErrorWith(error =>
+      Stream.exec(report(error) *> IO.sleep(delay)) ++ keepRunning(task, report, delay))

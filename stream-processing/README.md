@@ -147,9 +147,55 @@ source.
 `PgCheckpointStore` preserves the checkpoint and pending outputs when a
 coordinator supplies a higher ownership token. Set
 `SCADA_STREAM_WORKER_TEST_JDBC` to a local test database and apply
-`db/migrations/E0018__stream_worker_checkpoint.sql` to run its integration
-test with `sbt 'testOnly *ClassifyCheckpointSpec'`. The generic store has its own integration test in the Stream Worker repository. A stopped worker can
+`db/migrations/E0018__stream_worker_checkpoint.sql` and
+`db/migrations/E0029__classifier_late_input.sql` to run the checkpoint and load
+integration tests with `sbt 'testOnly *ClassifyCheckpointSpec *ClassifyLoadSpec'`.
+The generic store has its own integration test in the Stream Worker repository. A stopped worker can
 resume after an explicit state migration to a new rules version.
+
+### Processing under load
+
+The broker processor limits outstanding deliveries and acknowledges a batch
+only after storing its checkpoint and confirming output. RabbitMQ keeps the
+remaining backlog. Each machine retains a classifier checkpoint and a bounded
+reorder buffer shared by its active event-time tracks. The checkpoint preserves
+the original start of an open phase. A configured PostgreSQL lease allows the
+processor to compact older checkpoints incrementally on first startup. A
+transaction-scoped PostgreSQL lock limits migration to one checkpoint per
+database across worker processes. Workers that are already processing input do
+not take this lock. The upgrade constructs the new document from the retained
+state and preserves any unconfirmed broker outputs. A failed migration rolls
+back and releases the lock for retry.
+
+A delayed track can continue from its own position while another track advances.
+An observation that precedes the retained mutable history is stored for later
+recalculation in `classifier_late_input` for leased workers, or sent to
+`scada.classify.late.<machine>` for workers without a database. The broker
+credential must be able to declare and publish to that queue. The processor waits
+for durable storage before acknowledging the delivery. Recalculation of those
+older intervals requires a separate replay. Monitor pending late inputs as well
+as the live queues. Apply the late-input migrations before updating a leased
+worker. Preserve the pre-upgrade checkpoint if rolling back to an older
+processor, because older code cannot restore a compacted phase from its anchor.
+
+The main-branch saturation test runs the assembled service on one container CPU,
+with 768 MiB of container memory and 384 MiB of JVM heap. It starts two machines,
+stops the service, queues 81,920 old and live observations, then starts it again.
+It checks health while draining, exact published phase boundaries, an empty input
+backlog, and the absence of container restarts or OOM kills. Run the same test
+against dedicated local RabbitMQ and PostgreSQL fixtures:
+
+```sh
+python3 saturation_test.py --jar target/scala-3.5.2/scada-stream-processing.jar \
+  --stomp-port 61613 --management-port 15672
+```
+
+Set `SCADA_HISTORY_TEST_STOMP_LOGIN`, `SCADA_HISTORY_TEST_STOMP_PASSCODE`,
+and `SCADA_SATURATION_LEASE_URL` to the fixture credentials. Apply
+`V0001__baseline`, `V0013__contiguous_phase_inbox`, `E0018__stream_worker_checkpoint`,
+`E0019__segment_write_fence`, and `E0029__classifier_late_input` to its database
+first. On a host without Docker host networking, add `--native` to use a
+standalone JVM and check sampled process memory.
 
 ## Recalculate history
 

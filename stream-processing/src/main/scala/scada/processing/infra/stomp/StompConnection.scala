@@ -38,19 +38,20 @@ trait StompLink extends StompSender:
   def receive: IO[Option[StompFrame]]
 
 final class StompConnection(
-    socket: Socket, output: OutputStream, reader: BufferedReader, confirmation: Semaphore[IO]
+    socket: Socket, output: OutputStream, reader: BufferedReader, confirmation: Semaphore[IO],
+    writeTimeout: FiniteDuration = 10.seconds
 ) extends StompLink:
 
   def send(frame: StompFrame): IO[Unit] = sendAll(Vector(frame))
 
   override def sendAll(frames: Vector[StompFrame]): IO[Unit] =
     val ids = frames.flatMap(_.headers.get("receipt"))
-    if ids.isEmpty then write(frames)
+    if ids.isEmpty then write(frames).timeout(writeTimeout)
     else
       val receipts = ids.toSet
       IO.raiseUnless(receipts.size == ids.size)(IllegalArgumentException("Duplicate STOMP receipt IDs")) *>
         // Use one reader for the whole batch, including confirmations returned out of order.
-        confirmation.permit.use(_ => write(frames) *> awaitReceipts(receipts).timeout(10.seconds))
+        confirmation.permit.use(_ => (write(frames) *> awaitReceipts(receipts)).timeout(writeTimeout))
 
   private def awaitReceipts(ids: Set[String]): IO[Unit] =
     if ids.isEmpty then IO.unit
@@ -61,10 +62,13 @@ final class StompConnection(
       case Some(_) => awaitReceipts(ids)
       case None => IO.raiseError(IllegalStateException("STOMP closed before receipt"))
 
-  private def write(frames: Vector[StompFrame]): IO[Unit] = IO.blocking:
-    output.synchronized:
-      frames.foreach(frame => output.write(frame.encode))
-      output.flush()
+  private def write(frames: Vector[StompFrame]): IO[Unit] = IO.async: done =>
+    val transfer = IO.blocking:
+      output.synchronized:
+        frames.foreach(frame => output.write(frame.encode))
+        output.flush()
+    transfer.attempt.flatMap(result => IO(done(result))).start.map: writer =>
+      Some(IO.blocking(socket.close()).attempt.void *> writer.join.void)
 
   def receive: IO[Option[StompFrame]] =
     def loop(acc: String): IO[Option[StompFrame]] =
@@ -90,7 +94,8 @@ final class StompConnection(
     catch case _: SocketTimeoutException => ReadOutcome.Timeout(sb.toString)
 
   def close: IO[Unit] =
-    send(StompFrame.disconnect).attempt *> IO.blocking(socket.close())
+    send(StompFrame.disconnect).attempt.timeoutTo(1.second, IO.pure(Right(()))) *>
+      IO.blocking(socket.close())
 
 private enum ReadOutcome:
   case Timeout(partial: String)

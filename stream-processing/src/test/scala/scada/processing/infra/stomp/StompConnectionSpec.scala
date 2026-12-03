@@ -1,11 +1,13 @@
 package scada.processing.infra.stomp
 
 import cats.effect.{Deferred, IO, Resource}
+import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import munit.CatsEffectSuite
 
-import java.io.InputStream
+import java.io.{BufferedReader, IOException, InputStream, OutputStream, StringReader}
 import java.net.{InetAddress, ServerSocket, Socket, SocketTimeoutException}
+import java.util.concurrent.{CountDownLatch, TimeoutException}
 import scala.concurrent.duration.*
 
 final class StompConnectionSpec extends CatsEffectSuite:
@@ -57,6 +59,22 @@ final class StompConnectionSpec extends CatsEffectSuite:
       ).use: connection =>
         connection.sendAll(Vector("first", "second").map(id => StompFrame("SEND", Map("receipt" -> id), "event")))
       (broker, producer).parTupled.timeout(5.seconds).void
+
+  test("a blocked output write times out and closes its socket"):
+    val closed = CountDownLatch(1)
+    val socket = new Socket:
+      override def close(): Unit = closed.countDown()
+    val output = new OutputStream:
+      override def write(byte: Int): Unit =
+        closed.await()
+        throw IOException("socket closed")
+    for
+      permit <- Semaphore[IO](1)
+      link = StompConnection(socket, output, BufferedReader(StringReader("")), permit, 100.millis)
+      result <- link.send(StompFrame("SEND", Map("receipt" -> "stalled"), "event")).attempt.timeout(3.seconds)
+    yield
+      assert(result.left.toOption.exists(_.isInstanceOf[TimeoutException]))
+      assertEquals(closed.getCount, 0L)
 
   private def read(input: InputStream): IO[String] = IO.blocking:
     val result = StringBuilder()
