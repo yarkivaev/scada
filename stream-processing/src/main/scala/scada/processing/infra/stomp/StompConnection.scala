@@ -28,6 +28,7 @@ import java.net.{InetSocketAddress, Socket, SocketTimeoutException}
  */
 trait StompSender:
   def send(frame: StompFrame): IO[Unit]
+  def sendAll(frames: Vector[StompFrame]): IO[Unit] = frames.traverse_(send)
 
 /**
  * Send plus receive surface used by [[StompDecisions]] so tests can
@@ -40,21 +41,29 @@ final class StompConnection(
     socket: Socket, output: OutputStream, reader: BufferedReader, confirmation: Semaphore[IO]
 ) extends StompLink:
 
-  def send(frame: StompFrame): IO[Unit] =
-    frame.headers.get("receipt").fold(write(frame)): id =>
-      // A connection has one reader. Keep SEND and its matching RECEIPT together.
-      confirmation.permit.use(_ => write(frame) *> receipt(id).timeout(10.seconds))
+  def send(frame: StompFrame): IO[Unit] = sendAll(Vector(frame))
 
-  private def receipt(id: String): IO[Unit] =
-    receive.flatMap:
-      case Some(frame) if frame.command == "RECEIPT" && frame.headers.get("receipt-id").contains(id) => IO.unit
+  override def sendAll(frames: Vector[StompFrame]): IO[Unit] =
+    val ids = frames.flatMap(_.headers.get("receipt"))
+    if ids.isEmpty then write(frames)
+    else
+      val receipts = ids.toSet
+      IO.raiseUnless(receipts.size == ids.size)(IllegalArgumentException("Duplicate STOMP receipt IDs")) *>
+        // Use one reader for the whole batch, including confirmations returned out of order.
+        confirmation.permit.use(_ => write(frames) *> awaitReceipts(receipts).timeout(10.seconds))
+
+  private def awaitReceipts(ids: Set[String]): IO[Unit] =
+    if ids.isEmpty then IO.unit
+    else receive.flatMap:
+      case Some(frame) if frame.command == "RECEIPT" =>
+        awaitReceipts(frame.headers.get("receipt-id").fold(ids)(ids - _))
       case Some(frame) if frame.command == "ERROR" => IO.raiseError(IllegalStateException(frame.body))
-      case Some(_) => receipt(id)
+      case Some(_) => awaitReceipts(ids)
       case None => IO.raiseError(IllegalStateException("STOMP closed before receipt"))
 
-  private def write(frame: StompFrame): IO[Unit] = IO.blocking:
+  private def write(frames: Vector[StompFrame]): IO[Unit] = IO.blocking:
     output.synchronized:
-      output.write(frame.encode)
+      frames.foreach(frame => output.write(frame.encode))
       output.flush()
 
   def receive: IO[Option[StompFrame]] =

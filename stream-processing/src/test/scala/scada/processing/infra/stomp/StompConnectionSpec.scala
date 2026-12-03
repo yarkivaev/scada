@@ -38,6 +38,26 @@ final class StompConnectionSpec extends CatsEffectSuite:
           (send("first"), firstReceived.get *> send("second")).parTupled.void
         (broker, producer).parTupled.timeout(8.seconds).void
 
+  test("a publication batch sends all frames and accepts confirmations in either order"):
+    Resource.fromAutoCloseable(IO.blocking(ServerSocket(0, 1, InetAddress.getLoopbackAddress))).use: server =>
+      val broker = Resource.fromAutoCloseable(IO.blocking(server.accept())).use: socket =>
+        IO.blocking(socket.setSoTimeout(1000)) *>
+          (for
+            _ <- read(socket.getInputStream)
+            _ <- write(socket, "CONNECTED\nversion:1.2\n\n")
+            first <- read(socket.getInputStream)
+            second <- read(socket.getInputStream)
+            _ <- IO(assert(first.contains("receipt:first") && second.contains("receipt:second")))
+            _ <- write(socket, "RECEIPT\nreceipt-id:second\n\n")
+            _ <- write(socket, "RECEIPT\nreceipt-id:first\n\n")
+            _ <- read(socket.getInputStream)
+          yield ())
+      val producer = StompConnection.open(
+        server.getInetAddress.getHostAddress, server.getLocalPort, "/", "test", "test"
+      ).use: connection =>
+        connection.sendAll(Vector("first", "second").map(id => StompFrame("SEND", Map("receipt" -> id), "event")))
+      (broker, producer).parTupled.timeout(5.seconds).void
+
   private def read(input: InputStream): IO[String] = IO.blocking:
     val result = StringBuilder()
     var byte = input.read()
