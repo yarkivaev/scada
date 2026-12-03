@@ -71,8 +71,10 @@ Secrets can be references such as `{ "$secret": "AMQP_URL" }`, resolved by the
 host immediately before adapter construction. Status excludes configuration and
 exception messages. Optional `COLLECTOR_HEALTH_PORT` and
 `COLLECTOR_HEALTH_HOST` (default `127.0.0.1`) expose read-only `/live`, `/ready`
-and `/status`. Readiness rejects failed or degraded tasks as well as runtime
-shutdown. Fatal cleanup or an uncertain MQTT acceptance/write timeout makes
+and `/status`. Readiness rejects failed tasks, incomplete initialization, fatal
+state, and shutdown. Recoverable task degradation remains visible in
+`/status` while the collector can continue running other assignments. Fatal
+cleanup or an uncertain MQTT acceptance/write timeout makes
 liveness fail; configure an external restart policy. Transient MQTT errors mark
 the task degraded until broker reconnect; terminal timeouts require a fresh
 executor after the old process drains its IO. A blocked event loop cannot answer
