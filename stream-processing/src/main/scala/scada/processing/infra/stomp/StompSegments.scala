@@ -11,6 +11,7 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scada.processing.core.*
 import scada.processing.core.Segments as CoreSegments
 import scada.processing.runtime.{HistoryHttpError, TimelineWriter}
+import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.duration.*
 
@@ -76,12 +77,22 @@ final class StompSegments(
        else publishRaw(SplitFamily.json(machine, from, segments)))
 
   override def correct(machine: MachineId, expected: List[TaggedSegment], replacement: List[TaggedSegment]): IO[Unit] =
-    atRevision(machine):
-      def wire(rows: List[TaggedSegment]): Json =
-        rows.map(row => SegmentMessage.segment(machine, row).jsonWith(policy)).asJson
-      val body = Json.obj("type" -> "phase-correction".asJson, "machine" -> machine.raw.asJson,
-        "expected" -> wire(expected), "pieces" -> wire(replacement))
-      publishRaw(body.noSpaces, confirmed = true) *> underlying.correct(machine, expected, replacement)
+    // Match the receiver's bounded transaction before admitting the durable publication.
+    val limit = 128
+    if expected.size > limit || replacement.size > limit || (expected.isEmpty && replacement.isEmpty) then
+      IO.raiseError(IllegalArgumentException("Timeline correction requires 1 to 128 phases per nonempty side"))
+    else
+      atRevision(machine):
+        def wire(rows: List[TaggedSegment]): Json =
+          rows.map(row => SegmentMessage.segment(machine, row).jsonWith(policy)).asJson
+        val body = Json.obj("type" -> "phase-correction".asJson, "machine" -> machine.raw.asJson,
+          "expected" -> wire(expected), "pieces" -> wire(replacement))
+        val payload = body.noSpaces
+        // Leave room below the default receiver limit for processor-output identity and generation.
+        val maxPayloadBytes = 1024 * 1024 - 1024
+        IO.raiseWhen(payload.getBytes(UTF_8).length > maxPayloadBytes)(
+          IllegalArgumentException("Timeline correction exceeds the wire byte limit")) *>
+          publishRaw(payload, confirmed = true) *> underlying.correct(machine, expected, replacement)
 
   def resolve(
       machine: MachineId,

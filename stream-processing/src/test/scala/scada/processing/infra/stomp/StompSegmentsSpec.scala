@@ -116,6 +116,32 @@ final class StompSegmentsSpec extends CatsEffectSuite:
       assertEquals(stored.map(_.segment), replacement.map(_.segment))
       assertEquals(stored.head.tags, List("operator"))
 
+  test("an oversized correction is rejected before publication"):
+    val rows = List.tabulate(129): index =>
+      tagged("active", index.toDouble, index + 1.0, 1.0)
+    for
+      base <- store
+      (sender, bodies) <- recording
+      decorator = StompSegments(base, sender, "/exchange/timeline-commands")
+      failed <- decorator.correct(MachineId("line-1"), rows, Nil).attempt
+      frames <- bodies.get
+    yield
+      assert(failed.left.exists(_.isInstanceOf[IllegalArgumentException]))
+      assertEquals(frames, Nil)
+
+  test("a correction beyond the wire byte limit is rejected before publication"):
+    val properties = Map("note" -> ("я" * (1024 * 512)))
+    val row = tagged("idle", 100.0, 101.0, 1.0, properties = properties)
+    for
+      base <- store
+      (sender, bodies) <- recording
+      decorator = StompSegments(base, sender, "/exchange/timeline-commands")
+      failed <- decorator.correct(MachineId("line-1"), Nil, List(row)).attempt
+      frames <- bodies.get
+    yield
+      assert(failed.left.exists(_.isInstanceOf[IllegalArgumentException]))
+      assertEquals(frames, Nil)
+
   test("replace publishes one split-family body"):
     for
       base             <- store
