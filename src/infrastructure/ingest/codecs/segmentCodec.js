@@ -86,6 +86,26 @@ function timelineDelivery(body, committedOutputId, hasFence) {
     return {...record,committedOutputId,body};
 }
 
+function recoveredJoin(record, body) {
+    if (Object.hasOwn(body,'recoveredTail')) {
+        if (Object.hasOwn(body,'recoveredJoin') || body.recoveredTail !== true || record.type !== 'segment' ||
+            record.kind !== 'phase' || ![body.start,body.end].every(Number.isSafeInteger) ||
+            body.end <= body.start || body.duration !== (body.end-body.start)/1000) {
+            throw new TypeError('Invalid recovered historical phase');
+        }
+        return {...record,recoveredTail:true};
+    }
+    if (!Object.hasOwn(body,'recoveredJoin')) { return record; }
+    const {leftEnd,rightStart} = body.recoveredJoin ?? {};
+    if (record.type !== 'segment' || record.kind !== 'phase' ||
+        ![body.start,body.end,leftEnd,rightStart].every(Number.isSafeInteger) ||
+        body.start > leftEnd || leftEnd >= rightStart || rightStart > body.end ||
+        !Number.isFinite(body.duration) || (body.duration !== 0 && body.duration !== (body.end-body.start)/1000)) {
+        throw new TypeError('Invalid recovered phase continuation');
+    }
+    return {...record,recoveredJoin:{leftEnd,rightStart}};
+}
+
 function processorDelivery(parsed, body, output) {
     if (Object.hasOwn(parsed,'fence') || Object.hasOwn(parsed,'committedOutputId') ||
         Object.hasOwn(body,'timelineChange') || Object.hasOwn(body,'timelineChanges') ||
@@ -93,7 +113,7 @@ function processorDelivery(parsed, body, output) {
         throw new TypeError('Invalid processor output envelope');
     }
     const record = body.type === 'phase-correction' ? correctionRecord(body) : persistedRecord(body);
-    return {...record,processorOutput:writeFence(output),body};
+    return {...recoveredJoin(record,body),processorOutput:writeFence(output),body};
 }
 
 function fencedDelivery(record, body, fence) {
@@ -114,7 +134,9 @@ export function decodeSegmentBody(parsed) {
         ['segment-delete','timeline-correction'].includes(body.type)) {
         return timelineDelivery(body,committedOutputId,Object.hasOwn(parsed,'fence'));
     }
-    if (body.type === 'phase-correction') { throw new TypeError('Timeline correction requires processor output'); }
+    if (body.type === 'phase-correction' || Object.hasOwn(body,'recoveredJoin') || Object.hasOwn(body,'recoveredTail')) {
+        throw new TypeError('Timeline correction requires processor output');
+    }
     const record = persistedRecord(body);
     if (Object.hasOwn(parsed,'fence')) {
         return fencedDelivery(record,body,fence);

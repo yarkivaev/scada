@@ -219,6 +219,55 @@ final class ClassifyLoadSpec extends CatsEffectSuite:
         assertEquals(numbers, (1 to 1200).toVector)
       ).guarantee(cleanup)
 
+    test("a checkpoint retains the live seam after the head observations are compacted"):
+      val fixture = machine
+      val boundary = 100000L
+      val liveEnd = boundary + 1500000L
+      def point(time: Long, value: Double) = Observation(s"reading-$time", "power", time, value)
+      def series(start: Long, size: Int) = Vector.tabulate(size)(i => point(start + i * 1000L, 10.0))
+      def feed(worker: ClassifyStreams, points: Vector[Observation]) =
+        worker.consumeBroker(Stream.emits(points.map(_ -> IO.unit))).compile.drain
+      val cleanup = sql"DELETE FROM stream_worker_checkpoint WHERE task_id = ${fixture.id.raw}".update.run.transact(xa).void
+      (for
+        published <- Ref.of[IO, Vector[Json]](Vector.empty)
+        ports = ClassifyPorts(_ => IO.unit, (rows, _) => published.update(_ ++ rows))
+        primary <- ClassifyStreams.open(fixture, Vector.empty, ports, database = Some(WorkerDatabase(xa, 1)))
+        _ <- feed(primary, series(0L, 3))
+        _ <- feed(primary, series(boundary, 1501))
+        reserve <- ClassifyStreams.open(fixture, Vector.empty, ports, database = Some(WorkerDatabase(xa, 2)))
+        _ <- feed(reserve, series(3000L, 97))
+        _ <- feed(reserve, Vector(point(liveEnd + 1000L, 0.0)))
+        rows <- published.get
+      yield
+        val merged = rows.filter(_.hcursor.get[String]("start_time").contains(Instant.EPOCH.toString)).last
+        assertEquals(merged.hcursor.get[String]("end_time").toOption, Some(Instant.ofEpochMilli(liveEnd).toString))
+        assertEquals(merged.hcursor.get[Double]("duration").toOption, Some(liveEnd / 1000.0))
+        assertEquals(HistoryBus.message(fixture.id, merged).hcursor.downField("recoveredJoin")
+          .get[Long]("rightStart").toOption, Some(boundary))
+      ).guarantee(cleanup)
+
+  for (gap, expectedEnd) <- List((0L, 121000L), (180000L, 99000L)) do
+    test(s"recovered observations join a continuous live phase and preserve real gaps ($gap ms)"):
+      val fixture = machine
+      def point(time: Long, value: Double) = Observation(s"reading-$time", "power", time, value)
+      val old = Vector.tabulate(100)(i => point(i * 1000L, 10.0))
+      val live = Vector.tabulate(22)(i => point(100000L + gap + i * 1000L, 10.0))
+      val stop = point(122000L + gap, 0.0)
+      for
+        published <- Ref.of[IO, Vector[Json]](Vector.empty)
+        worker <- ClassifyStreams.start(fixture, Vector.empty, (rows, _) => published.update(_ ++ rows))
+        feed = (points: Vector[Observation]) => worker.consumeBroker(Stream.emits(points.map(_ -> IO.unit))).compile.drain
+        _ <- feed(old.take(3))
+        _ <- feed(live :+ stop)
+        _ <- feed(old.slice(3, 50))
+        _ <- feed(old.drop(50))
+        rows <- published.get
+      yield
+        val at = Instant.ofEpochMilli(0L).toString
+        val running = rows.filter(_.hcursor.get[String]("start_time").contains(at)).last.hcursor
+        assertEquals(running.get[String]("end_time").toOption, Some(Instant.ofEpochMilli(expectedEnd).toString))
+        assertEquals(running.get[Double]("duration").toOption, Some(expectedEnd.toDouble / 1000.0))
+
   test("a burst containing more islands than fit in a checkpoint still publishes each island"):
     val fixture = machine
     val samples = Vector.tabulate(128)(i => Observation(s"island-$i", "power", i * 60000L, 10.0))

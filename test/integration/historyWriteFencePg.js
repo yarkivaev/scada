@@ -60,6 +60,54 @@ describe('fenced segment recipient on Postgres', function() {
             {writeCode:'OUTPUT_CONFLICT'});
     });
 
+    it('joins proven recovered phases behind the live tail without erasing operator cuts', async function() {
+        const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});
+        await Promise.all([false,true].map(async annotated => {
+            const machine = randomUUID();
+            const phase = (name,start,end,metadata = {}) => {
+                return {machine,type:'segment',name,start,end,duration:(end-start)/1000,...metadata,
+                    processorOutput:{outputId:`phase-${start}-${end}`}};
+            };
+            const live = phase('active',4000,6000);
+            const tail = phase('idle',7000,9000);
+            const recovered = phase('active',1000,3000);
+            await dispatch.accept(decodeSegmentBody(live));
+            await dispatch.accept(decodeSegmentBody(tail));
+            await dispatch.accept(decodeSegmentBody(recovered));
+            if (annotated) {
+                await pool.query('UPDATE segments SET tags=$2 WHERE machine=$1 AND start_time=to_timestamp(4)',
+                    [machine,'["operator"]']);
+            }
+            const join = decodeSegmentBody(phase('active',1000,6000,
+                {recoveredJoin:{leftEnd:3000,rightStart:4000}}));
+            const result = await dispatch.accept(join);
+            assert.equal(result.applied,true);
+            assert.deepEqual(await dispatch.accept(join),result);
+            const {rows} = await pool.query(
+                'SELECT start_time,end_time,tags FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+            assert.deepEqual(rows.map(row => { return [row.start_time.getTime(),row.end_time.getTime()]; }),
+                annotated ? [[1000,3000],[4000,6000],[7000,9000]] : [[1000,6000],[7000,9000]]);
+            if (annotated) { assert.deepEqual(JSON.parse(rows[1].tags),['operator']); }
+        }));
+    });
+
+    it('advances a recovered historical end while retaining the next phase', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});
+        const recorded = (name,start,end,recoveredTail = false) => {
+            return decodeSegmentBody({machine,type:'segment',name,start,end,duration:(end-start)/1000,
+                ...(recoveredTail ? {recoveredTail} : {}),processorOutput:{outputId:`phase-${start}-${end}`}});
+        };
+        await dispatch.accept(recorded('idle',7000,9000));
+        await dispatch.accept(recorded('active',1000,3000,true));
+        await dispatch.accept(recorded('active',1000,6000,true));
+        await dispatch.accept(recorded('active',1000,4000,true));
+        const {rows} = await pool.query(
+            'SELECT start_time,end_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(rows.map(row => { return [row.start_time.getTime(),row.end_time.getTime()]; }),
+            [[1000,6000],[7000,9000]]);
+    });
+
     it('corrects a range once, keeps operator annotations and writes replica tombstones', async function() {
         const machine = randomUUID();
         const phaseAnchors = new Map([[machine,new Date(1000).toISOString()]]);

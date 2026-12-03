@@ -22,11 +22,13 @@ object HistoryBus:
       strings(cursor.downField("options").focus.getOrElse(Json.Null)),
       props(cursor.downField("properties").focus.getOrElse(Json.Null))
     )
-    SegmentMessage.segment(machine, tagged).json.deepMerge(Json.obj(
+    val body = SegmentMessage.segment(machine, tagged).json.deepMerge(Json.obj(
       "start" -> Json.fromLong(start),
       "end" -> Json.fromLong(end),
       "kind" -> Json.fromString(cursor.get[String]("kind").getOrElse("phase"))
     ))
+    List("recoveredJoin", "recoveredTail").foldLeft(body): (message, field) =>
+      cursor.downField(field).focus.fold(message)(value => message.mapObject(_.add(field, value)))
 
   private def required(cursor: io.circe.HCursor, key: String): String =
     cursor.get[String](key).fold(error => throw IllegalArgumentException(s"History segment missing $key: ${error.getMessage}"), identity)

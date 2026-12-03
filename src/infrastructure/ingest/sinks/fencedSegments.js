@@ -1,4 +1,4 @@
-import phaseCorrection, { lockPhaseCorrection, phaseCorrectionConflict } from '../../persistence/pg/phaseCorrection.js';
+import phaseCorrection, { lockPhaseCorrection, phaseCorrectionConflict, recoveredPhaseCorrection } from '../../persistence/pg/phaseCorrection.js';
 import applyTimelineReplica from '../../persistence/pg/timelineReplica.js';
 import { compactHistoryReplicaCorrection, enableHistoryReplicaCapture, historyReplicaProtocol } from '../../persistence/pg/historyReplicaOutbox.js';
 import { continuePhaseAnchor, phaseAnchorValid } from './contiguousPhases.js';
@@ -107,8 +107,25 @@ async function captureProcessorOutput(client,record,settings,apply) {
     return result;
 }
 
+async function applyRecovered(dispatch, record, client, settings) {
+    if (!settings.phaseAnchors?.has(record.machine)) {
+        const correction = await recoveredPhaseCorrection(client,record,settings.computedProperties);
+        if (correction !== undefined) { return correction; }
+    }
+    const left = record.recoveredJoin?.leftEnd;
+    const fallback = left === undefined ? record : {...record,end_time:new Date(left).toISOString(),
+        duration:(left-Date.parse(record.start_time))/1000};
+    await applyLive(dispatch,fallback,client,settings);
+    return undefined;
+}
+
 async function applyProcessor(dispatch,record,client,settings) {
-    await captureProcessorOutput(client,record,settings,() => { return applyLive(dispatch,record,client,settings); });
+    const recovery = await captureProcessorOutput(client,record,settings,() => {
+        return record.recoveredJoin || record.recoveredTail ? applyRecovered(dispatch,record,client,settings) : applyLive(dispatch,record,client,settings);
+    });
+    if (recovery && settings.processorReplica) {
+        await compactHistoryReplicaCorrection(client,recovery,record.processorOutput.outputId);
+    }
     if (record.type === 'phase-correction') {
         if (settings.processorReplica) { await compactHistoryReplicaCorrection(client,record,record.processorOutput.outputId); }
         const anchor = settings.phaseAnchors?.get(record.machine);
@@ -172,7 +189,7 @@ export default function fencedSegments(pool, dispatch, settings) {
             accept,
             async acceptMany(records,client) {
                 if (!records.some(protectedRecord)) { return dispatch.acceptMany(records,client); }
-                if (client && records.some(record => { return record.type === 'phase-correction' || record.type === 'timeline-correction'; })) {
+                if (client && records.some(record => { return record.type === 'phase-correction' || record.type === 'timeline-correction' || record.recoveredJoin || record.recoveredTail; })) {
                     const machines = [...new Set(records.map(record => { return record.machine; }))].sort();
                     // Take the table lock before a write in the packet to avoid competing lock upgrades.
                     await machines.reduce((previous,machine) => {

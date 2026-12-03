@@ -93,16 +93,8 @@ async function replacePhases(client,machine,old,newRows) {
         resolved=EXCLUDED.resolved,updated_at=EXCLUDED.updated_at`,[JSON.stringify(newRows)]);
 }
 
-/** Reconciles only the phase range covered by the processor's previous and corrected projections. */
-export default async function phaseCorrection(client, record, {computedProperties, anchor}) {
-    const {machine,expected,pieces} = record;
-    if (anchor && expected.some(row => { return row.start_time === anchor; }) &&
-        !pieces.some(row => { return row.start_time === anchor; })) { throw phaseCorrectionConflict(); }
-    const previous = await currentPhases(client,record,anchor);
+async function replaceCorrection(client, {machine,expected,pieces}, previous, computedProperties) {
     const replacements = new Map(pieces.map(row => { return [row.start_time,row]; }));
-    if (previous.length !== expected.length || previous.some((row,index) => {
-        return row.start_time.toISOString() !== expected[index].start_time || !sameGeometry(row,expected[index]);
-    })) { throw phaseCorrectionConflict(); }
     const obsolete = [];
     previous.forEach((row,index) => {
         const start = expected[index].start_time;
@@ -115,4 +107,46 @@ export default async function phaseCorrection(client, record, {computedPropertie
     const survives = new Set(expected.map(row => { return row.start_time; }));
     await replacePhases(client,machine,obsolete,rows.filter(row => { return survives.has(row.start_time); }));
     await replacePhases(client,machine,[],rows.filter(row => { return !survives.has(row.start_time); }));
+}
+
+function continuationBaseline(record, prior, right, computedProperties) {
+    const start_time = prior.start_time.toISOString();
+    const end_time = prior.end_time.toISOString();
+    if (end_time > record.end_time) { return false; }
+    if (prior.name !== record.name || protectedSplit(prior) ||
+        (start_time !== record.start_time && start_time !== right)) { return undefined; }
+    const baseline = {...record,start_time,end_time,duration:prior.duration};
+    if (start_time === right && marked(prior,baseline,operatorProperties(prior,baseline,computedProperties))) {
+        return undefined;
+    }
+    return baseline;
+}
+
+/**
+ * Extend a phase using the classifier's observed continuity at a recovery boundary.
+ * An independent phase or operator cut in the range leaves the current timeline alone.
+ */
+export async function recoveredPhaseCorrection(client, record, computedProperties) {
+    const {machine,recoveredJoin} = record;
+    const right = recoveredJoin && new Date(recoveredJoin.rightStart).toISOString();
+    const probe = {machine,expected:right ? [{start_time:right,end_time:right}] : [],pieces:[record]};
+    const previous = await currentPhases(client,probe);
+    const rows = previous.map(prior => { return continuationBaseline(record,prior,right,computedProperties); });
+    if (rows.includes(false)) { return false; }
+    if (rows.includes(undefined)) { return undefined; }
+    const correction = {machine,expected:rows,pieces:[record]};
+    await replaceCorrection(client,correction,previous,computedProperties);
+    return correction;
+}
+
+/** Reconciles only the phase range covered by the processor's previous and corrected projections. */
+export default async function phaseCorrection(client, record, {computedProperties, anchor}) {
+    const {expected,pieces} = record;
+    if (anchor && expected.some(row => { return row.start_time === anchor; }) &&
+        !pieces.some(row => { return row.start_time === anchor; })) { throw phaseCorrectionConflict(); }
+    const previous = await currentPhases(client,record,anchor);
+    if (previous.length !== expected.length || previous.some((row,index) => {
+        return row.start_time.toISOString() !== expected[index].start_time || !sameGeometry(row,expected[index]);
+    })) { throw phaseCorrectionConflict(); }
+    return replaceCorrection(client,record,previous,computedProperties);
 }

@@ -59,13 +59,33 @@ final class ClassifyStreams private (
           val changes = if routed.changed then touched.updated(routed.cursor.id, point) else touched
           (updated, changes, late)
     val cursors = next.pool.cursors.streams
+    val projected = changed.keysIterator.map(id => id -> project(next, id)).toMap
+    val heads = projected.foldLeft(next.heads.getOrElse(Map.empty)): (known, item) =>
+      val (id, projection) = item
+      val head = ClassifyStreams.tapeStart(next, id).flatMap: start =>
+        projection.head(next.tapes(id), start, known.get(id))
+      head.fold(known - id)(value => known.updated(id, value))
+    val following = cursors.sortBy(cursor => ClassifyStreams.tapeStart(next, cursor.id).getOrElse(cursor.position))
+      .sliding(2).collect { case Vector(left, right) => left -> right }.toMap
+    val touched = following.foldLeft(changed): (points, pair) =>
+      val (left, right) = pair
+      val neighbor = heads.get(right.id).filter(h => h.time > left.position &&
+        h.time - left.position <= next.pool.cursors.maxGap)
+      changed.get(right.id).filter(_ => neighbor.nonEmpty && !points.contains(left.id))
+        .fold(points)(point => points.updated(left.id, point))
     val newest = cursors.map(_.position).maxOption
     val retained = next.lastClosed.getOrElse(Map.empty).filter((id, _) => next.tapes.contains(id))
     val (published, outputs) = cursors.sortBy(cursor => (cursor.position, cursor.id))
       .foldLeft(retained -> Vector.empty[Command]):
         case ((known, commands), cursor) =>
-          changed.get(cursor.id).fold(known -> commands): point =>
-            val publication = prepare(next, cursor, None, newest)
+          touched.get(cursor.id).fold(known -> commands): point =>
+            val projection = projected.getOrElse(cursor.id, project(next, cursor.id))
+            val continuation = for
+              right <- following.get(cursor)
+              head <- heads.get(right.id)
+              phase <- projection.join(classifier, head)
+            yield (phase, head.closed || newest.exists(_ - right.position > machine.window.toLong * 2000), head.time)
+            val publication = prepare(next, cursor, None, newest, Some(projection), continuation)
             val previous = known.getOrElse(cursor.id, Set.empty)
             val rows = publication.rows.filterNot(previous)
             val command = Command(point, RoutedPoint(cursor, true), Some(publication.copy(rows = rows)))
@@ -74,7 +94,7 @@ final class ClassifyStreams private (
             updated -> (commands :+ command)
     val active = cursors.takeRight(ClassifyStreams.activeTapes)
     val capacity = ClassifyStreams.replayRows / active.size.max(1)
-    val compacted = active.foldLeft(ClassifyStreams.retain(next.copy(lastClosed = Some(published)), active)): (snapshot, cursor) =>
+    val compacted = active.foldLeft(ClassifyStreams.retain(next.copy(lastClosed = Some(published), heads = Some(heads)), active)): (snapshot, cursor) =>
       val id = cursor.id
       val prefixes = snapshot.prefixes.getOrElse(Map.empty)
       val (tail, prefix) = ClassifyTape.compact(classifier, snapshot.tapes(id), prefixes.get(id), capacity)
@@ -152,20 +172,42 @@ final class ClassifyStreams private (
         case (Some((from, _)), Some((until, _))) => ports.timeline(from, until)
         case _ => IO.pure(None)
 
+  private def project(snapshot: StreamState, id: Long): ClassifyTape.Projection =
+    ClassifyTape.project(classifier, snapshot.tapes.getOrElse(id, History.empty), snapshot.prefixes.flatMap(_.get(id)))
+
   private def prepare(snapshot: StreamState, cursor: Cursor, timeline: Option[TimelineSnapshot],
-      liveEdge: Option[Long] = watermark): Publication =
+      liveEdge: Option[Long] = watermark, projected: Option[ClassifyTape.Projection] = None,
+      continuation: Option[(HistorySegment, Boolean, Long)] = None): Publication =
     val history = snapshot.tapes.getOrElse(cursor.id, History.empty)
     val prefix = snapshot.prefixes.flatMap(_.get(cursor.id))
-    val until = history.rows.lastOption.fold(0L)(_._1)
+    val until = continuation.map(_._1.end).getOrElse(history.rows.lastOption.fold(0L)(_._1))
     val from = prefix.flatMap(_.segment).map(_.start).orElse(history.rows.headOption.map(_._1)).getOrElse(0L)
     val slack = machine.window.toLong * 2000
     val historical = liveEdge.exists(end => cursor.position + slack < end)
     val existing = timeline.fold(snapshot.stored)(_.rows).filter(row => ClassifyStreams.overlaps(row, from, until))
-    val result = ClassifyTape.calculate(classifier, history, prefix)
+    val local = projected.getOrElse(project(snapshot, cursor.id)).phases
+    // The earlier start remains the phase identity. Overlapping coverage lets the sink absorb the temporary live start.
+    val result = continuation.fold(local)((phase, _, _) => local.dropRight(1) :+ phase)
+    val rightClosed = continuation.fold(historical)(_._2)
     val context = Json.obj("segments" -> Json.arr(existing*), "page" -> Json.obj("until" -> Json.fromLong(until)),
-      "rightClosed" -> Json.fromBoolean(historical))
-    val rows = ClassifyHistory.published(machine, existing, result, context)
-    Publication(timeline.map(_.revision), rows, historical, ports.admit(rows, historical))
+      "rightClosed" -> Json.fromBoolean(rightClosed))
+    val computed = ClassifyHistory.published(machine, existing, result, context)
+    val rows = continuation.fold(computed): (phase, _, rightStart) =>
+      val leftEnd = local.last.end
+      computed.map: row =>
+        val cursor = row.hcursor
+        if cursor.get[String]("start_time").contains(Instant.ofEpochMilli(phase.start).toString) &&
+            cursor.get[String]("end_time").contains(Instant.ofEpochMilli(phase.end).toString) then
+          row.mapObject(_.add("recoveredJoin", Json.obj("leftEnd" -> Json.fromLong(leftEnd),
+            "rightStart" -> Json.fromLong(rightStart))))
+        else row
+    val output = if historical && projected.nonEmpty then rows.map: row =>
+      val cursor = row.hcursor
+      if cursor.get[Double]("duration").exists(_ > 0) && !cursor.downField("recoveredJoin").succeeded then
+        row.mapObject(_.add("recoveredTail", Json.True))
+      else row
+    else rows
+    Publication(timeline.map(_.revision), output, historical, ports.admit(output, historical))
 
 final case class TimelineSnapshot(revision: String, rows: Vector[Json])
 
@@ -185,7 +227,8 @@ final case class StreamState(
     tapeStarts: Option[Map[Long, Long]] = None,
     retired: Option[Vector[ClassifyTape.Range]] = None,
     recentEvents: Option[Vector[String]] = None,
-    rules: Option[String] = None
+    rules: Option[String] = None,
+    heads: Option[Map[Long, ClassifyTape.Head]] = None
 )
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
@@ -205,6 +248,7 @@ object ClassifyStreams:
   private given Codec.AsObject[LocalStreams] = deriveCodec
   private given Codec.AsObject[Observation] = deriveCodec
   private given Codec.AsObject[HistorySegment] = deriveCodec
+  private given Codec.AsObject[ClassifyTape.Head] = deriveCodec
   private given Codec.AsObject[HistoryState] = deriveCodec
   private given Codec.AsObject[ClassifyTape.Range] = deriveCodec
   private given Codec.AsObject[HistoryPool] = deriveCodec
@@ -272,7 +316,7 @@ object ClassifyStreams:
     val retired = (state.retired.getOrElse(Vector.empty) ++ evicted).takeRight(activeTapes)
     state.copy(pool = HistoryPool(state.pool.cursors.copy(streams = active), state.pool.states.filter((id, _) => ids(id))),
       tapes = state.tapes.filter((id, _) => ids(id)), lastClosed = state.lastClosed.map(_.filter((id, _) => ids(id))),
-      prefixes = state.prefixes.map(_.filter((id, _) => ids(id))),
+      prefixes = state.prefixes.map(_.filter((id, _) => ids(id))), heads = state.heads.map(_.filter((id, _) => ids(id))),
       tapeStarts = state.tapeStarts.map(_.filter((id, _) => ids(id))), retired = Option.when(retired.nonEmpty)(retired))
 
   private def tapeStart(state: StreamState, id: Long): Option[Long] =
