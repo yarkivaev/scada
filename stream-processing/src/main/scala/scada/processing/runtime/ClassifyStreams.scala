@@ -143,7 +143,7 @@ final case class StreamState(pool: HistoryPool, tapes: Map[Long, History], store
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
 object ClassifyStreams:
-  private[runtime] val brokerPrefetch = 32
+  private[runtime] val brokerPrefetch = 256
   private enum Input:
     case Single(point: Observation, now: Long, timeline: Option[TimelineSnapshot])
     case BrokerBatch(points: Vector[Observation], now: Long)
