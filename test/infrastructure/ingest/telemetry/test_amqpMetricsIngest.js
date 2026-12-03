@@ -76,6 +76,45 @@ describe('amqpMetricsIngest', function() {
 
 
 describe('AMQP telemetry batching capacity', function() {
+    it('retires a timed-out consumer without acknowledging its uncertain write', async function() {
+        const channel = new EventEmitter();
+        const connection = new EventEmitter();
+        const acknowledgements = [];
+        const failures = [];
+        let consume;
+        let finishWrite;
+        let finishClose;
+        const writing = new Promise((resolve) => { finishWrite = resolve; });
+        const closed = new Promise((resolve) => { finishClose = resolve; });
+        Object.assign(channel, {
+            assertQueue: async () => { return { queue: 'telemetry' }; },
+            prefetch: async () => {},
+            consume: async (queue, callback) => { consume = callback; return { consumerTag: 'test' }; },
+            ack: (message) => { acknowledgements.push(message); },
+            nack: () => {}, cancel: async () => {}, close: async () => {}
+        });
+        connection.createChannel = async () => { return channel; };
+        connection.close = async () => { finishClose(); };
+        const ingest = amqpMetricsIngest('amqp://test', 'telemetry', { write() { return writing; } }, {
+            size: 1, prefetch: 1, writeTimeoutMs: 20, connect: async () => { return connection; },
+            onError() {}, onFatal(error) { failures.push(error.code); }
+        });
+        await ingest.start();
+        try {
+            const deliver = () => { return consume({ fields: { routingKey: 'device.test.temperature' },
+                properties: {}, content: Buffer.from(JSON.stringify({ ts: Date.now(), value: 1 })) }); };
+            await deliver();
+            assert.deepStrictEqual(failures, ['WRITE_TIMEOUT']);
+            await closed;
+            await deliver();
+            assert.deepStrictEqual(acknowledgements, []);
+            assert.deepStrictEqual(failures, ['WRITE_TIMEOUT']);
+        } finally {
+            finishWrite();
+            await ingest.stop();
+        }
+    });
+
     for (const [size, prefetch, expected] of [[50, 32, 32], [8, 32, 8], [undefined, 32, 32]]) {
         it(`flushes a full broker window without waiting for the timer (size=${size})`, async function() {
             const channel = new EventEmitter();

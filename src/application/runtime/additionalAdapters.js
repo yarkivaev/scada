@@ -57,7 +57,9 @@ function telemetry(spec, pool) {
 }
 function metrics(spec, pool, context) {
     const sink = telemetry(spec, pool);
-    return ownedSink(amqpMetricsIngest(spec.amqp, spec.queue, sink, { ...boundedOptions(spec), budget: context.budget }), sink);
+    return ownedSink(amqpMetricsIngest(spec.amqp, spec.queue, sink, { ...boundedOptions(spec), budget: context.budget,
+        onFatal(error) { context.report?.({ state: 'failed', fatal: true, reason: error.code ?? error.name }); }
+    }), sink);
 }
 function mqttPostgres(spec, pool, context) {
     let failed = false;

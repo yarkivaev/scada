@@ -65,9 +65,21 @@ export default function amqpMetricsIngest(amqpUrl, queue, sink, options = {}) {
     const size = Math.min(options.size ?? 100, prefetch);
     const collector = ingestBatch(sink, { ...options, size });
     const codec = metricsCodec(collector, console, { requireTimestamp: sink.requireTimestamp === true });
+    let retirement;
     const session = amqpSource(amqpUrl, queue, {
-        accept(delivery) {
-            return acceptTelemetryDeliver(codec, delivery.fields, delivery.content, options.onSeen);
+        async accept(delivery) {
+            try {
+                return await acceptTelemetryDeliver(codec, delivery.fields, delivery.content, options.onSeen);
+            } catch (error) {
+                if (options.onFatal && !retirement && collector.status().failed) {
+                    // Closing the channel returns unconfirmed deliveries to the broker.
+                    // Do not await here: closing drains this delivery callback.
+                    retirement = session.stop();
+                    void retirement.catch(() => { return undefined; });
+                    options.onFatal(error);
+                }
+                throw error;
+            }
         }
     }, { ...options, prefetch });
     return {
@@ -75,7 +87,7 @@ export default function amqpMetricsIngest(amqpUrl, queue, sink, options = {}) {
             return session.start();
         },
         async stop() {
-            await session.stop();
+            await (retirement ?? session.stop());
             await collector.stop();
         }
     };
