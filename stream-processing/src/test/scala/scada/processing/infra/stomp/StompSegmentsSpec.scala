@@ -90,6 +90,32 @@ final class StompSegmentsSpec extends CatsEffectSuite:
       published        <- bodies.get
     yield assertEquals(published.length, 2, "pending STOMP publish was not throttled")
 
+  test("a phase correction publishes one confirmed command, then updates the local phase cache"):
+    val machine = MachineId("line-1")
+    val old = tagged("active", 100.0, 110.0, 10.0)
+    val replacement = List(tagged("active", 100.0, 108.0, 8.0), tagged("idle", 108.0, 110.0, 2.0))
+    for
+      base <- store
+      _ <- base.upsert(machine, old.copy(tags = List("operator")))
+      sent <- Ref.of[IO, List[StompFrame]](Nil)
+      sender = new StompSender:
+        def send(frame: StompFrame): IO[Unit] =
+          base.list(machine).flatMap(rows => IO(assertEquals(rows.map(_.segment), List(old.segment)))) *>
+            sent.update(_ :+ frame)
+      decorator = StompSegments(base, sender, "/exchange/timeline-commands")
+      _ <- decorator.correct(machine, List(old), replacement)
+      frames <- sent.get
+      stored <- base.list(machine)
+    yield
+      assertEquals(frames.size, 1)
+      assert(frames.head.headers.contains("receipt"))
+      val body = parseJson(frames.head.body).toOption.get.hcursor
+      assertEquals(body.get[String]("type"), Right("phase-correction"))
+      assertEquals(body.downField("expected").downArray.get[Long]("end"), Right(110000L))
+      assertEquals(body.downField("pieces").downArray.get[Long]("end"), Right(108000L))
+      assertEquals(stored.map(_.segment), replacement.map(_.segment))
+      assertEquals(stored.head.tags, List("operator"))
+
   test("replace publishes one split-family body"):
     for
       base             <- store

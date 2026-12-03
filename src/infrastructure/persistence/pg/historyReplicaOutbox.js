@@ -24,6 +24,9 @@ function metadata(value, expected) {
 }
 
 function envelope({id, machine, segment: row, output_id: committedOutputId, epoch, origin}) {
+    if (Array.isArray(row.timelineChanges)) {
+        return JSON.stringify({type:'timeline-correction',machine,committedOutputId,timelineChanges:row.timelineChanges});
+    }
     const deleted = !Object.hasOwn(row, 'name');
     const timelineChange = origin ? {
         origin, position: id, kind: row.kind, startTime: row.start_time, row: deleted ? null : row
@@ -49,6 +52,26 @@ export async function enableHistoryReplicaCapture(client, machine, fence, replic
     }
     const setting = JSON.stringify({ machine, outputId: fence.outputId, exchange, routingKey, epoch, protocol });
     await client.query("SELECT set_config('scada.history_replica',$1,true)", [setting]);
+}
+
+/** Repack only this output's trigger entries, while retaining each segment's monotonic position. */
+export async function compactHistoryReplicaCorrection(client, {machine,expected,pieces}, outputId) {
+    const starts = [...new Set([...expected,...pieces].map(row => { return row.start_time; }))];
+    const {rows} = await client.query(`SELECT id,origin,segment FROM history_replica_outbox
+        WHERE machine=$1 AND output_id IN (
+            SELECT 'history:' || encode(sha256(convert_to(jsonb_build_array(
+                $2::text,'phase'::text,extract(epoch FROM start_time))::text,'UTF8')),'hex')
+            FROM unnest($3::timestamptz[]) AS phases(start_time)
+        ) ORDER BY id`,[machine,outputId,starts]);
+    if (!rows.length) { return; }
+    const timelineChanges = rows.map(({id,origin,segment}) => {
+        return {origin,position:id,kind:segment.kind,startTime:segment.start_time,
+            row:Object.hasOwn(segment,'name') ? segment : null};
+    });
+    await client.query('UPDATE history_replica_outbox SET segment=$2::jsonb WHERE id=$1',
+        [rows[0].id,JSON.stringify({timelineChanges})]);
+    await client.query('DELETE FROM history_replica_outbox WHERE id = ANY($1::bigint[])',
+        [rows.slice(1).map(row => { return row.id; })]);
 }
 
 async function deliver(client, row, publish, retryMs) {

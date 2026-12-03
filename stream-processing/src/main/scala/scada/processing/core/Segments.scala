@@ -35,6 +35,10 @@ trait Segments[F[_]]:
 
   def replace(machine: MachineId, from: Timestamp, to: Timestamp, segments: List[TaggedSegment]): F[Unit]
 
+  /** Applies one compare-and-replace operation to previously emitted phase geometry. */
+  def correct(machine: MachineId, expected: List[TaggedSegment], replacement: List[TaggedSegment]): F[Unit] =
+    throw UnsupportedOperationException("Timeline correction is unavailable for this segment port")
+
   def resolve(
       machine: MachineId,
       original: Segment,

@@ -75,6 +75,14 @@ final class StompSegments(
       (if segments.isEmpty then IO.unit
        else publishRaw(SplitFamily.json(machine, from, segments)))
 
+  override def correct(machine: MachineId, expected: List[TaggedSegment], replacement: List[TaggedSegment]): IO[Unit] =
+    atRevision(machine):
+      def wire(rows: List[TaggedSegment]): Json =
+        rows.map(row => SegmentMessage.segment(machine, row).jsonWith(policy)).asJson
+      val body = Json.obj("type" -> "phase-correction".asJson, "machine" -> machine.raw.asJson,
+        "expected" -> wire(expected), "pieces" -> wire(replacement))
+      publishRaw(body.noSpaces, confirmed = true) *> underlying.correct(machine, expected, replacement)
+
   def resolve(
       machine: MachineId,
       original: Segment,

@@ -31,6 +31,17 @@ describe('segmentCodec', function() {
         assert.throws(() => { return decodeSegment({ payload: JSON.stringify(payload) }); }, /close adjacent phases/u);
     });
 
+    it('accepts a bounded correction from the processor and rejects overlapping or unfenced changes', function() {
+        const head = { name:'active', start:1000, end:2000, duration:1 };
+        const tail = { name:'idle', start:2000, end:2000, duration:0 };
+        const body = { type:'phase-correction', machine:'line-1', expected:[tail], pieces:[head,tail] };
+        const decode = value => { return decodeSegment({payload:JSON.stringify(value)}); };
+        const processorOutput = {outputId:'correction-18'};
+        assert.deepEqual(decode({...body,processorOutput}).expected.map(row => { return row.name; }), ['idle']);
+        assert.throws(() => { return decode(body); }, /processor output/u);
+        assert.throws(() => { return decode({...body,pieces:[{...head,end:3000,duration:2},tail],processorOutput}); }, /overlap/u);
+    });
+
     it('transforms valid segment payload to record', async function() {
         const received = [];
         const collector = { accept: (record) => { return received.push(record); } };

@@ -84,18 +84,24 @@ async function drain(runner, machine, start) {
     }
 }
 
-async function commit(runner, row, anchor) {
-    check(row);
-    const { machine } = row;
-    await runner.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`history:${machine}`]);
+async function nextPhaseStart(runner, machine, anchor) {
     const { rows: [latest] } = await runner.query(`
         SELECT start_time, end_time, duration FROM segments
         WHERE machine=$1 AND kind='phase' AND start_time >= $2
         ORDER BY start_time DESC LIMIT 1`, [machine, anchor]);
-    let next = anchor;
-    if (latest) {
-        next = Number(latest.duration) > 0 ? latest.end_time : latest.start_time;
-    }
+    if (!latest) { return anchor; }
+    return Number(latest.duration) > 0 ? latest.end_time : latest.start_time;
+}
+
+export async function continuePhaseAnchor(runner, machine, anchor) {
+    await drain(runner, machine, await nextPhaseStart(runner, machine, anchor));
+}
+
+async function commit(runner, row, anchor) {
+    check(row);
+    const { machine } = row;
+    await runner.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`history:${machine}`]);
+    const next = await nextPhaseStart(runner, machine, anchor);
     if (Date.parse(row.start_time) >= Date.parse(next)) {
         await runner.query(stage, [machine, row.start_time, JSON.stringify(row)]);
         await drain(runner, machine, next);
@@ -161,22 +167,26 @@ export default function contiguousPhases(pool, anchors, dispatch) {
     };
 }
 
+export async function phaseAnchorValid(runner, machine, anchor) {
+    const { rows: [status] } = await runner.query(`
+        WITH suffix AS (
+            SELECT start_time,end_time,duration,
+              lag(end_time,1,$2::timestamptz) OVER (ORDER BY start_time) AS expected,
+              lead(start_time) OVER (ORDER BY start_time) AS next
+            FROM segments WHERE machine=$1 AND kind='phase' AND start_time >= $2
+        )
+        SELECT EXISTS (SELECT 1 FROM suffix WHERE start_time<>expected OR end_time<start_time
+              OR (duration=0 AND next IS NOT NULL)) OR EXISTS (
+            SELECT 1 FROM segments WHERE machine=$1 AND kind='phase' AND start_time<$2 AND end_time>$2
+        ) AS invalid`, [machine,anchor]);
+    return !status.invalid;
+}
+
 /** Refuse to adopt an existing noncontiguous suffix as a certified prefix. */
 export async function validatePhaseAnchors(pool, anchors = new Map()) {
     for (const [machine, anchor] of anchors) {
         // eslint-disable-next-line no-await-in-loop
-        const { rows: [status] } = await pool.query(`
-            WITH suffix AS (
-                SELECT start_time,end_time,duration,
-                  lag(end_time,1,$2::timestamptz) OVER (ORDER BY start_time) AS expected,
-                  lead(start_time) OVER (ORDER BY start_time) AS next
-                FROM segments WHERE machine=$1 AND kind='phase' AND start_time >= $2
-            )
-            SELECT EXISTS (SELECT 1 FROM suffix WHERE start_time<>expected OR end_time<start_time
-                  OR (duration=0 AND next IS NOT NULL)) OR EXISTS (
-                SELECT 1 FROM segments WHERE machine=$1 AND kind='phase' AND start_time<$2 AND end_time>$2
-            ) AS invalid`, [machine,anchor]);
-        if (status.invalid) {
+        if (!await phaseAnchorValid(pool, machine, anchor)) {
             throw new Error(`Cannot adopt noncontiguous phase history for ${machine}`);
         }
     }

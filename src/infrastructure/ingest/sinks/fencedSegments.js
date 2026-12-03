@@ -1,5 +1,7 @@
+import phaseCorrection, { lockPhaseCorrection, phaseCorrectionConflict } from '../../persistence/pg/phaseCorrection.js';
 import applyTimelineReplica from '../../persistence/pg/timelineReplica.js';
-import { enableHistoryReplicaCapture, historyReplicaProtocol } from '../../persistence/pg/historyReplicaOutbox.js';
+import { compactHistoryReplicaCorrection, enableHistoryReplicaCapture, historyReplicaProtocol } from '../../persistence/pg/historyReplicaOutbox.js';
+import { continuePhaseAnchor, phaseAnchorValid } from './contiguousPhases.js';
 import { decodeSegmentBody } from '../codecs/segmentCodec.js';
 import writeFencedSegment, {
     activeSegmentLease, checkSegmentRevision, segmentLeaseMatches, segmentRevision, serialSegmentTransaction,
@@ -37,7 +39,14 @@ async function preparePhases(client, rows, computedProperties) {
     return rows.map(row => { return keepOperatorFields(row, byStart.get(row.start_time), computedProperties); });
 }
 
+async function applyCorrection(client, record, {phaseAnchors,computedProperties}) {
+    const anchor = phaseAnchors?.get(record.machine);
+    await phaseCorrection(client,record,{computedProperties,anchor});
+    if (anchor && !await phaseAnchorValid(client,record.machine,anchor)) { throw phaseCorrectionConflict(); }
+}
+
 async function applyLive(dispatch, record, client, {phaseAnchors,computedProperties}) {
+    if (record.type === 'phase-correction') { return applyCorrection(client,record,{phaseAnchors,computedProperties}); }
     const transition = record.type === 'phase-transition';
     if (!transition && (record.type !== 'segment' || record.kind !== 'phase')) {
         return dispatch.accept(record,client);
@@ -53,6 +62,16 @@ async function applyLive(dispatch, record, client, {phaseAnchors,computedPropert
 
 async function applyReplicaChange(dispatch, record, client, settings) {
     if (record.timelineChange) { return applyTimelineReplica(client,record.machine,record.timelineChange); }
+    if (record.timelineChanges) {
+        await lockPhaseCorrection(client);
+        const applied = await record.timelineChanges.reduce(async (prior,change) => {
+            const changed = await prior;
+            return await applyTimelineReplica(client,record.machine,change) || changed;
+        },Promise.resolve(false));
+        const anchor = settings.phaseAnchors?.get(record.machine);
+        if (anchor && !await phaseAnchorValid(client,record.machine,anchor)) { throw phaseCorrectionConflict(); }
+        return applied;
+    }
     await applyLive(dispatch, record, client, settings);
     return true;
 }
@@ -74,27 +93,38 @@ async function applyReplica(dispatch, record, client, settings) {
     return outcome;
 }
 
+async function captureProcessorOutput(client,record,settings,apply) {
+    if (!settings.processorReplica) { return apply(); }
+    const output = record.processorOutput;
+    await client.query('SET CONSTRAINTS history_capture_replica IMMEDIATE; SET CONSTRAINTS history_capture_replica DEFERRED');
+    await enableHistoryReplicaCapture(client,record.machine,output,{
+        ...settings.processorReplica,epoch:output.generation,protocol:historyReplicaProtocol
+    });
+    const result = await apply();
+    await client.query(`SET CONSTRAINTS history_capture_replica IMMEDIATE;
+        SELECT set_config('scada.history_replica','',true);
+        SET CONSTRAINTS history_capture_replica DEFERRED`);
+    return result;
+}
+
+async function applyProcessor(dispatch,record,client,settings) {
+    await captureProcessorOutput(client,record,settings,() => { return applyLive(dispatch,record,client,settings); });
+    if (record.type === 'phase-correction') {
+        if (settings.processorReplica) { await compactHistoryReplicaCorrection(client,record,record.processorOutput.outputId); }
+        const anchor = settings.phaseAnchors?.get(record.machine);
+        if (anchor) {
+            await captureProcessorOutput(client,record,settings,() => { return continuePhaseAnchor(client,record.machine,anchor); });
+        }
+    }
+    return {applied:true,...await segmentRevision(client,record.machine)};
+}
+
 function persist(dispatch, record, client, settings) {
     if (record.processorOutput) {
         if (!settings.acceptProcessorOutputs) {
             throw Object.assign(new Error('Processor output is disabled for this recipient'), {permanent:true});
         }
-        const output = record.processorOutput;
-        return writeQueuedSegment(client,record,async () => {
-            if (settings.processorReplica) {
-                await client.query('SET CONSTRAINTS history_capture_replica IMMEDIATE; SET CONSTRAINTS history_capture_replica DEFERRED');
-                await enableHistoryReplicaCapture(client,record.machine,output,{
-                    ...settings.processorReplica,epoch:output.generation,protocol:historyReplicaProtocol
-                });
-            }
-            await applyLive(dispatch,record,client,settings);
-            if (settings.processorReplica) {
-                await client.query(`SET CONSTRAINTS history_capture_replica IMMEDIATE;
-                    SELECT set_config('scada.history_replica','',true);
-                    SET CONSTRAINTS history_capture_replica DEFERRED`);
-            }
-            return {applied:true,...await segmentRevision(client,record.machine)};
-        });
+        return writeQueuedSegment(client,record,() => { return applyProcessor(dispatch,record,client,settings); });
     }
     if (record.fence) {
         return writeFencedSegment(client,record.machine,record.fence,record.body,async () => {
@@ -107,6 +137,10 @@ function persist(dispatch, record, client, settings) {
         });
     }
     return applyReplica(dispatch,record,client,settings);
+}
+
+function lockMachine(client,machine) {
+    return client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',[`history:${machine}`]);
 }
 
 function protectedRecord(record) {
@@ -123,7 +157,7 @@ export default function fencedSegments(pool, dispatch, settings) {
                 return persist(dispatch,record,runner,policy);
             },settings.acceptTimeoutMs);
         }
-        return client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',[ `history:${record.machine}` ])
+        return lockMachine(client,record.machine)
             .then(() => {return persist(dispatch,record,client,policy)});
     }
     async function apply(input, replication) {
@@ -136,8 +170,16 @@ export default function fencedSegments(pool, dispatch, settings) {
     return {
         dispatch: {
             accept,
-            acceptMany(records,client) {
+            async acceptMany(records,client) {
                 if (!records.some(protectedRecord)) { return dispatch.acceptMany(records,client); }
+                if (client && records.some(record => { return record.type === 'phase-correction' || record.type === 'timeline-correction'; })) {
+                    const machines = [...new Set(records.map(record => { return record.machine; }))].sort();
+                    // Take the table lock before a write in the packet to avoid competing lock upgrades.
+                    await machines.reduce((previous,machine) => {
+                        return previous.then(() => { return lockMachine(client,machine); });
+                    },Promise.resolve());
+                    await lockPhaseCorrection(client);
+                }
                 return records.reduce((previous,record) => {return previous.then(() => {return accept(record,client)})},Promise.resolve());
             }
         },

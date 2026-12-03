@@ -18,6 +18,22 @@ export function decodeTimelineChange(body) {
     return { machine: body.machine, type: body.type, timelineChange: change };
 }
 
+export function decodeTimelineChanges(body) {
+    if (!Array.isArray(body.timelineChanges) || body.timelineChanges.length < 1 || body.timelineChanges.length > 256) {
+        throw new TypeError('Invalid timeline correction changes');
+    }
+    const timelineChanges = body.timelineChanges.map(change => {
+        return decodeTimelineChange({type:change?.row === null ? 'segment-delete' : 'segment',
+            machine:body.machine,timelineChange:change}).timelineChange;
+    });
+    const firstOrigin = timelineChanges[0].origin;
+    if (timelineChanges.some(change => { return change.kind !== 'phase' || change.origin !== firstOrigin; }) ||
+        new Set(timelineChanges.map(change => { return Date.parse(change.startTime); })).size !== timelineChanges.length) {
+        throw new TypeError('Duplicate or non-phase timeline correction changes');
+    }
+    return {machine:body.machine,type:body.type,timelineChanges};
+}
+
 async function upsert(client, row) {
     const columns = 'machine,kind,name,start_time,end_time,duration,options,tags,properties,resolved,consumed,updated_at';
     await client.query(`INSERT INTO segments(${columns}) SELECT ${columns} FROM jsonb_populate_record(NULL::segments,$1::jsonb)

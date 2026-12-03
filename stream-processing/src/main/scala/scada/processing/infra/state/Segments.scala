@@ -69,6 +69,15 @@ final class Segments[F[_]: Functor](
         seg.segment.start.epoch < to.epoch && seg.segment.end.epoch > from.epoch
       state.updated(machine, segments.foldLeft(cleaned)((m, s) => m.updated(s.segment.start, s)))
 
+  override def correct(machine: MachineId, expected: List[TaggedSegment], replacement: List[TaggedSegment]): F[Unit] =
+    ref.update: state =>
+      val rows = forMachine(state, machine)
+      val cleaned = rows -- expected.map(_.segment.start)
+      val corrected = replacement.foldLeft(cleaned): (result, row) =>
+        val existing = rows.get(row.segment.start).filter(_.segment.name == row.segment.name)
+        result.updated(row.segment.start, existing.fold(row)(policy.merge(_, row)))
+      state.updated(machine, corrected)
+
   def resolve(
       machine: MachineId,
       original: Segment,

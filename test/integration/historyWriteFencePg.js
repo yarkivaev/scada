@@ -6,6 +6,7 @@ import { GenericContainer } from 'testcontainers';
 import pg from 'pg';
 import { decodeSegmentBody } from '../../src/infrastructure/ingest/codecs/segmentCodec.js';
 import { createEdgeApi } from '../../src/infrastructure/http/edge/edgeApi.js';
+import { deliverHistoryReplica } from '../../src/infrastructure/persistence/pg/historyReplicaOutbox.js';
 import historyPg from '../../src/infrastructure/persistence/pg/history.js';
 import historyAbsorb from '../../src/infrastructure/persistence/pg/historyAbsorb.js';
 import { segmentRecipient } from '../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
@@ -26,8 +27,9 @@ describe('fenced segment recipient on Postgres', function() {
         if (container) {
             const migrations = [
                 'V0001__baseline.sql','V0008__segments_updated_at.sql','V0013__contiguous_phase_inbox.sql',
-                'V0015__segment_write_receipts.sql','E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
-                'E0009__history_continuation.sql','E0019__segment_write_fence.sql','E0028__processor_output_generation.sql'
+                'V0015__segment_write_receipts.sql','V0016__timeline_replica_positions.sql','E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
+                'E0009__history_continuation.sql','E0019__segment_write_fence.sql',
+                'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql'
             ];
             for (const file of migrations) {
                 // eslint-disable-next-line no-await-in-loop
@@ -56,6 +58,70 @@ describe('fenced segment recipient on Postgres', function() {
             {writeCode:'STALE_OWNER'});
         await assert.rejects(enabled.accept(decodeSegmentBody({...phase,name:'off',processorOutput:{outputId:'first',generation:8}})),
             {writeCode:'OUTPUT_CONFLICT'});
+    });
+
+    it('corrects a range once, keeps operator annotations and writes replica tombstones', async function() {
+        const machine = randomUUID();
+        const phaseAnchors = new Map([[machine,new Date(1000).toISOString()]]);
+        const {dispatch} = segmentRecipient(url,pool,{
+            acceptProcessorOutputs:true, processorReplica:{exchange:'history',routingKey:''},phaseAnchors
+        });
+        const row = (name,start,end,duration) => {
+            return {name,start,end,duration,properties:{calculated:String(end)}};
+        };
+        const expected = [row('active',1000,3000,2),row('idle',3000,5000,2),row('active',5000,5500,0)];
+        const pieces = [row('active',1000,4000,3),row('idle',4000,5000,1),expected.at(-1)];
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,properties,tags)
+            SELECT $1,'phase',item.name,to_timestamp(item.start/1000.0),to_timestamp(item."end"/1000.0),
+                item.duration,CASE WHEN item.start=1000 THEN '{"calculated":"3000","note":"retained"}'
+                ELSE item.properties::text END,CASE WHEN item.start=1000 THEN '["operator"]' END
+            FROM jsonb_to_recordset($2::jsonb) AS item(name text,start int,"end" int,duration float,properties jsonb)`,
+        [machine,JSON.stringify(expected)]);
+        const body = {machine,type:'phase-correction',expected,pieces};
+        const correction = decodeSegmentBody({...body,processorOutput:{outputId:'correction'}});
+        const confirmed = await dispatch.accept(correction);
+        assert.equal(confirmed.applied,true);
+        assert.deepEqual(await dispatch.accept(correction),confirmed);
+        const {rows:timeline} = await pool.query(
+            'SELECT start_time,end_time,tags,properties FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(timeline.map(r => { return [r.start_time.getTime(),r.end_time.getTime()]; }),
+            [[1000,4000],[4000,5000],[5000,5500]]);
+        assert.deepEqual(JSON.parse(timeline[0].properties),{calculated:'4000',note:'retained'});
+        assert.deepEqual(JSON.parse(timeline[0].tags),['operator']);
+        const relayed = [];
+        assert.deepEqual(await deliverHistoryReplica(pool,item => { relayed.push(JSON.parse(item.body)); }),
+            {found:true,error:null});
+        assert.equal(relayed[0].type,'timeline-correction');
+        const deleted = relayed[0].timelineChanges.find(item => { return item.row === null; });
+        assert.equal(Date.parse(deleted.startTime),3000);
+        assert.ok(relayed[0].timelineChanges.every(item => { return item.origin; }));
+        assert.deepEqual(await deliverHistoryReplica(pool,() => {}),{found:false,error:null});
+        const archiveSchema = 'correction_archive';
+        await pool.query(`CREATE SCHEMA ${archiveSchema};
+            CREATE TABLE ${archiveSchema}.segments (LIKE public.segments INCLUDING ALL);
+            CREATE TABLE ${archiveSchema}.timeline_replica_positions (LIKE public.timeline_replica_positions INCLUDING ALL);
+            CREATE TABLE ${archiveSchema}.segment_write_receipts (LIKE public.segment_write_receipts INCLUDING ALL)`);
+        const archive = new pg.Pool({ connectionString:url,options:`-c search_path=${archiveSchema}` });
+        try {
+            await archive.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+                SELECT $1,'phase',item.name,to_timestamp(item.start/1000.0),to_timestamp(item."end"/1000.0),item.duration
+                FROM jsonb_to_recordset($2::jsonb) AS item(name text,start int,"end" int,duration float)`,
+            [machine,JSON.stringify(expected)]);
+            const archived = segmentRecipient(url,archive,{acceptReplicaSegments:true,phaseAnchors}).dispatch;
+            const received = decodeSegmentBody(relayed[0]);
+            assert.equal((await archived.accept(received)).applied,true);
+            assert.equal((await archived.accept(received)).applied,true);
+            const {rows:copied} = await archive.query(
+                'SELECT start_time,end_time,tags,properties FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+            assert.deepEqual(copied,timeline);
+        } finally { await archive.end(); }
+        const gap = decodeSegmentBody({...body,expected:pieces,
+            pieces:[pieces[0],{...pieces[1],start:4100,duration:0.9},pieces[2]],processorOutput:{outputId:'gap'}});
+        await assert.rejects(dispatch.accept(gap),{writeCode:'PHASE_CORRECTION_CONFLICT'});
+        const stale = decodeSegmentBody({...body,processorOutput:{outputId:'stale'}});
+        await assert.rejects(dispatch.accept(stale),{writeCode:'PHASE_CORRECTION_CONFLICT'});
+        const protectedRemoval = decodeSegmentBody({...body,expected:pieces,pieces:pieces.slice(1),processorOutput:{outputId:'protected'}});
+        await assert.rejects(dispatch.accept(protectedRemoval),{writeCode:'PHASE_CORRECTION_CONFLICT'});
     });
 
     it('does not create another start inside an earlier phase hidden by a shorter one', async function() {

@@ -1,6 +1,6 @@
 import segmentNormalize from '../../../domain/segment/normalize.js';
 import { writeFence } from '../../persistence/pg/segmentWriteFence.js';
-import { decodeTimelineChange } from '../../persistence/pg/timelineReplica.js';
+import { decodeTimelineChange, decodeTimelineChanges } from '../../persistence/pg/timelineReplica.js';
 import processingErrorLog from '../processingErrorLog.js';
 
 /**
@@ -45,6 +45,34 @@ function transitionRecord(parsed) {
     return { type: 'phase-transition', machine: parsed.machine, pieces };
 }
 
+function correctionRows(items, machine) {
+    if (!Array.isArray(items) || items.length > maxTransitionPieces) {
+        throw new TypeError('Timeline correction has an invalid number of phases');
+    }
+    return items.map((row, index) => {
+        const previous = items[index - 1];
+        if (!row || !Number.isSafeInteger(row.start) || !Number.isSafeInteger(row.end) ||
+            row.end < row.start || !Number.isFinite(row.duration) || row.duration < 0 ||
+            (row.duration === 0 ? index !== items.length - 1 :
+                row.end === row.start || Math.abs(1000 * row.duration - (row.end - row.start)) > 1)) {
+            throw new TypeError('Invalid timeline correction phase geometry');
+        }
+        if (previous && (previous.end > row.start || previous.start >= row.start)) {
+            throw new TypeError('Timeline correction phases overlap or are out of order');
+        }
+        return segmentNormalize({...row,type:'segment',kind:'phase',machine});
+    });
+}
+
+function correctionRecord(body) {
+    const {machine} = body;
+    if (typeof machine !== 'string' || !machine || !(body.expected?.length || body.pieces?.length)) {
+        throw new TypeError('Invalid timeline correction envelope');
+    }
+    return {type:body.type,machine,expected:correctionRows(body.expected,machine),
+        pieces:correctionRows(body.pieces,machine)};
+}
+
 function persistedRecord(parsed) {
     if (parsed.type === 'split-family') { return familyRecord(parsed); }
     if (parsed.type === 'phase-transition') { return transitionRecord(parsed); }
@@ -54,15 +82,18 @@ function persistedRecord(parsed) {
 function timelineDelivery(body, committedOutputId, hasFence) {
     if (hasFence) { throw new TypeError('A timeline change must be a replica delivery'); }
     writeFence({outputId:committedOutputId});
-    return {...decodeTimelineChange(body),committedOutputId,body};
+    const record = body.type === 'timeline-correction' ? decodeTimelineChanges(body) : decodeTimelineChange(body);
+    return {...record,committedOutputId,body};
 }
 
 function processorDelivery(parsed, body, output) {
     if (Object.hasOwn(parsed,'fence') || Object.hasOwn(parsed,'committedOutputId') ||
-        Object.hasOwn(body,'timelineChange') || body.type === 'segment-delete') {
+        Object.hasOwn(body,'timelineChange') || Object.hasOwn(body,'timelineChanges') ||
+        ['segment-delete','timeline-correction'].includes(body.type)) {
         throw new TypeError('Invalid processor output envelope');
     }
-    return {...persistedRecord(body),processorOutput:writeFence(output),body};
+    const record = body.type === 'phase-correction' ? correctionRecord(body) : persistedRecord(body);
+    return {...record,processorOutput:writeFence(output),body};
 }
 
 function fencedDelivery(record, body, fence) {
@@ -79,9 +110,11 @@ export function decodeSegmentBody(parsed) {
     if (Object.hasOwn(parsed,'processorOutput')) {
         return processorDelivery(parsed,body,processorOutput);
     }
-    if (Object.hasOwn(body,'timelineChange') || body.type === 'segment-delete') {
+    if (Object.hasOwn(body,'timelineChange') || Object.hasOwn(body,'timelineChanges') ||
+        ['segment-delete','timeline-correction'].includes(body.type)) {
         return timelineDelivery(body,committedOutputId,Object.hasOwn(parsed,'fence'));
     }
+    if (body.type === 'phase-correction') { throw new TypeError('Timeline correction requires processor output'); }
     const record = persistedRecord(body);
     if (Object.hasOwn(parsed,'fence')) {
         return fencedDelivery(record,body,fence);

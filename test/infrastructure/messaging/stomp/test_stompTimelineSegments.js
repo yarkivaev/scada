@@ -72,6 +72,19 @@ describe('stompTimelineSegments', function() {
         });
         assert.strictEqual(stomp.ref.events[0].segment.tags, undefined, 'null supervisor tags were serialized as string null');
     });
+    it('waits for committed rows before exposing a processor correction on the timeline', function() {
+        const stomp = fakeStomp({ collector:null, events:[] });
+        const machine = 'line-1';
+        const bus = pubsub();
+        bus.stream(event => { stomp.ref.events.push(event); });
+        stompTimelineSegments(stomp.factory,{ [machine]:bus });
+        const piece = { name:'active',start:1000,end:2000,duration:1 };
+        stomp.ref.collector.accept({payload:JSON.stringify({
+            machine,type:'phase-correction',expected:[],pieces:[piece],processorOutput:{outputId:'correction'}
+        })});
+        assert.deepEqual(stomp.ref.events,[]);
+    });
+
     it('emits one created event per piece of a split family', function() {
         const stomp = fakeStomp({ collector: null, events: [] });
         const machine = `печь-${Math.floor(Math.random() * 9000 + 1000)}`;
