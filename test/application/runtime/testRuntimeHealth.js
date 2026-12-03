@@ -38,6 +38,19 @@ describe('collector health', () => {
             await health.stop();
         }
     });
+    it('stays ready when a required sensor channel stops reporting', async () => {
+        const task = { adapter: 'opcua', state: 'running', health: 'degraded' };
+        const runtime = { status() { return { initialized: true, fatal: false, stopping: false, tasks: [task] }; } };
+        const health = await runtimeHealth(runtime, { port: 0 });
+        const base = `http://127.0.0.1:${health.port}`;
+        try {
+            const ready = await fetch(`${base}/ready`);
+            assert.equal(ready.status, 200);
+            assert.deepEqual(await ready.json(), { ready: true });
+            const status = await fetch(`${base}/status`);
+            assert.deepEqual((await status.json()).tasks, [task]);
+        } finally { await health.stop(); }
+    });
     it('distinguishes process liveness from readiness', async () => {
         let stopping = false;
         let fatal = false;
