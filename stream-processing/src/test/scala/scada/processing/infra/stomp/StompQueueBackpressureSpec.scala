@@ -7,7 +7,7 @@ import munit.CatsEffectSuite
 import java.net.SocketException
 import scala.concurrent.duration.*
 
-final class StompQueueSpec extends CatsEffectSuite:
+final class StompQueueBackpressureSpec extends CatsEffectSuite:
   test("broker backpressure must not disconnect a durable batch before its ACKs"):
     for
       ended <- Ref.of[IO, Boolean](false)
@@ -29,3 +29,16 @@ final class StompQueueSpec extends CatsEffectSuite:
         .take(1).compile.drain.timeout(3.seconds)
       acked <- sent.get
     yield assertEquals(acked, Vector("0", "1"))
+
+  test("control frames do not keep a drained connection open"):
+    for
+      connections <- Ref.of[IO, Int](0)
+      idle = new StompLink:
+        def send(frame: StompFrame): IO[Unit] = IO.unit
+        def receive: IO[Option[StompFrame]] =
+          IO.sleep(5.millis).as(Some(StompFrame("HEARTBEAT", Map.empty, "")))
+      open = Resource.eval(connections.update(_ + 1).as(idle))
+      _ <- StompQueue(open, "idle-test", frame => Some(frame.body), idle = 40.millis)
+        .subscribeDurable(2).interruptAfter(300.millis).compile.drain
+      count <- connections.get
+    yield assert(count > 1)

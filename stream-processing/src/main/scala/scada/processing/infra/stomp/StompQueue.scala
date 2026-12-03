@@ -21,11 +21,14 @@ final class StompQueue[A](open: Resource[IO,StompLink], queue: String, decode: S
           IO.sleep(idle) *> pending.get.flatMap: outstanding =>
             if outstanding == 0 then IO.raiseError(TimeoutException("stomp idle"))
             else idleWhenDrained
-        val receive = IO.race(connection.receive, idleWhenDrained).map(_.merge)
+        def nextMessage: IO[Option[StompFrame]] =
+          connection.receive.flatMap:
+            case Some(frame) if frame.command != "MESSAGE" && frame.command != "ERROR" => nextMessage
+            case frame => IO.pure(frame)
+        val receive = IO.race(nextMessage, idleWhenDrained).map(_.merge)
         Stream.eval(connection.send(subscription)) >>
           Stream.repeatEval(receive).unNoneTerminate.flatMap: frame =>
             if frame.command == "ERROR" then Stream.raiseError[IO](IllegalStateException(frame.body))
-            else if frame.command != "MESSAGE" then Stream.empty
             else
               val id = frame.headers.getOrElse("ack",throw IllegalArgumentException("Missing STOMP ack id"))
               decode(frame) match
