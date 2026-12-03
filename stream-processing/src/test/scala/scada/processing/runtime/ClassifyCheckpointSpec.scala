@@ -147,6 +147,20 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
       acknowledged <- acks.get
     yield assertEquals((published, acknowledged), (1, 128))
 
+  test("catch-up publishes the changed tail without rewriting closed phases"):
+    val profile = MachineConfig(MachineId("closed-history"),
+      List(SegmentDef("on", Condition.Above("power", 10)), SegmentDef("off", Condition.Below("power", 10))), Nil, 15)
+    val first = Vector(0.0, 0.0, 42.0, 42.0).zipWithIndex.map:
+      (value, i) => Observation(s"first-$i", "power", i * 1000L, value)
+    for
+      writes <- Ref.of[IO, Vector[Vector[String]]](Vector.empty)
+      worker <- ClassifyStreams.start(profile, Vector.empty, (rows, _) =>
+        writes.update(_ :+ rows.flatMap(_.hcursor.get[String]("name").toOption)))
+      _ <- worker.consumeBroker(Stream.emits(first.map(_ -> IO.unit))).compile.drain
+      _ <- worker.consumeBroker(Stream.emit(Observation("tail", "power", 4000L, 42) -> IO.unit)).compile.drain
+      published <- writes.get
+    yield assertEquals(published, Vector(Vector("off", "on"), Vector("on")))
+
   private def retry(firstFailure: Throwable, expected: List[Option[String]]): IO[Unit] =
     for
       revision <- Ref.of[IO, String]("10")

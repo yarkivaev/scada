@@ -50,11 +50,21 @@ final class ClassifyStreams private (
         val (updated, routed) = ClassifyStreams.route(snapshot, point, now, machine.window.toLong * 2000)
         val changes = if routed.changed then touched.updated(routed.cursor.id, point) else touched
         updated -> changes
-    val newest = next.pool.cursors.streams.map(_.position).maxOption
-    val outputs = next.pool.cursors.streams.sortBy(cursor => (cursor.position, cursor.id)).flatMap: cursor =>
-      changed.get(cursor.id).map: point =>
-        Command(point, RoutedPoint(cursor, true), Some(prepare(next, cursor, None, newest)))
-    StepResult(next, outputs)
+    val cursors = next.pool.cursors.streams
+    val newest = cursors.map(_.position).maxOption
+    val retained = next.lastClosed.getOrElse(Map.empty).filter((id, _) => next.tapes.contains(id))
+    val (published, outputs) = cursors.sortBy(cursor => (cursor.position, cursor.id))
+      .foldLeft(retained -> Vector.empty[Command]):
+        case ((known, commands), cursor) =>
+          changed.get(cursor.id).fold(known -> commands): point =>
+            val publication = prepare(next, cursor, None, newest)
+            val previous = known.getOrElse(cursor.id, Set.empty)
+            val rows = publication.rows.filterNot(previous)
+            val command = Command(point, RoutedPoint(cursor, true), Some(publication.copy(rows = rows)))
+            val closed = publication.rows.iterator.filter(_.hcursor.get[Double]("duration").exists(_ > 0)).toSet
+            val updated = if publication.admitted then known.updated(cursor.id, closed) else known
+            updated -> (commands :+ command)
+    StepResult(next.copy(lastClosed = Some(published)), outputs)
 
   private val worker = StreamWorker(processor, store, (_, output) =>
     val attempt = output.value.publication.filter(_.admitted).traverse_ { publication =>
@@ -139,7 +149,10 @@ final case class ClassifyPorts(
     admit: (Vector[Json], Boolean) => Boolean = (_, _) => true,
     outputScope: Option[OutputScope] = None
 )
-final case class StreamState(pool: HistoryPool, tapes: Map[Long, History], stored: Vector[Json])
+final case class StreamState(
+    pool: HistoryPool, tapes: Map[Long, History], stored: Vector[Json],
+    lastClosed: Option[Map[Long, Set[Json]]] = None
+)
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
 object ClassifyStreams:
@@ -202,7 +215,7 @@ object ClassifyStreams:
     val history = current.tapes.getOrElse(cursor.id, History.empty)
     val next = history.accept(point, Conflict.first)
     val tapes = current.tapes.filter((id, _) => retained(id)).updated(cursor.id, next)
-    (StreamState(pool, tapes, current.stored), RoutedPoint(cursor, next.rows != history.rows))
+    (current.copy(pool = pool, tapes = tapes), RoutedPoint(cursor, next.rows != history.rows))
   private[runtime] def overlaps(row: Json, from: Long, until: Long): Boolean =
     val start = row.hcursor.get[String]("start_time").toOption.map(Instant.parse(_).toEpochMilli).getOrElse(0L)
     val end = row.hcursor.get[String]("end_time").toOption.map(Instant.parse(_).toEpochMilli).getOrElse(0L)
