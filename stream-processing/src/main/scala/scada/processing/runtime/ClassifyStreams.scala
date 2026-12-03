@@ -77,7 +77,7 @@ final class ClassifyStreams private (
   def consumeDurable(input: Stream[IO, (Observation, IO[Unit])]): Stream[IO, Unit] =
     input.evalMap((point, acknowledge) => accept(point) *> acknowledge)
   def consumeBroker(input: Stream[IO, (Observation, IO[Unit])]): Stream[IO, Unit] =
-    input.groupWithin(ClassifyStreams.brokerPrefetch, 100.millis).evalMap: batch =>
+    input.groupWithin(ClassifyStreams.brokerPrefetch, 500.millis).evalMap: batch =>
       lock.permit.use { _ =>
         ports.clock.flatMap: now =>
           worker.run(task, version, (), ownership): cursor =>
@@ -156,7 +156,7 @@ final case class StreamState(
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
 object ClassifyStreams:
-  private[runtime] val brokerPrefetch = 256
+  private[runtime] val brokerPrefetch = 1024
   private enum Input:
     case Single(point: Observation, now: Long, timeline: Option[TimelineSnapshot])
     case BrokerBatch(points: Vector[Observation], now: Long)

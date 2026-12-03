@@ -137,7 +137,7 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
     yield assertEquals(events, Vector("1970-01-01T00:00:01Z", "1970-01-01T01:00:00Z", "ack", "ack", "ack", "ack"))
 
   test("a catch-up burst checkpoints and confirms one timeline before ACKing the batch"):
-    val points = Vector.tabulate(128)(i => point.copy(eventId = s"burst-$i", time = 1000L + i))
+    val points = Vector.tabulate(640)(i => point.copy(eventId = s"burst-$i", time = 1000L + i))
     for
       publications <- Ref.of[IO, Int](0)
       acks <- Ref.of[IO, Int](0)
@@ -145,7 +145,7 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
       _ <- classifier.consumeBroker(Stream.emits(points.map(_ -> acks.update(_ + 1)))).compile.drain
       published <- publications.get
       acknowledged <- acks.get
-    yield assertEquals((published, acknowledged), (1, 128))
+    yield assertEquals((published, acknowledged), (1, 640))
 
   test("catch-up publishes the changed tail without rewriting closed phases"):
     val profile = MachineConfig(MachineId("closed-history"),
