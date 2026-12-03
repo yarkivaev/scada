@@ -24,7 +24,7 @@ final class StompQueueBackpressureSpec extends CatsEffectSuite:
       open = Resource.make(IO.pure(current))(_ => ended.set(true))
       queue = StompQueue(open, "batch-test", frame => Some(frame.body), idle = 40.millis)
       _ <- queue.subscribeDurable(2)
-        .groupWithin(2, 20.millis)
+        .groupWithin(2, 10.seconds)
         .evalMap(batch => IO.sleep(250.millis) *> Stream.chunk(batch).evalMap(_._2).compile.drain)
         .take(1).compile.drain.timeout(3.seconds)
       acked <- sent.get
