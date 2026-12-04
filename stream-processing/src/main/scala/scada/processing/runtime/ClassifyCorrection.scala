@@ -31,11 +31,17 @@ private[runtime] object ClassifyCorrection:
   def plan(machine: MachineId, previous: Iterable[Json], current: Vector[Json]): Option[Vector[Json]] =
     val before = previous.iterator.flatMap(row => geometry(row).map(_ -> row)).toVector.sortBy(_._1.start)
     val after = current.flatMap(row => geometry(row).map(_ -> row)).sortBy(_._1.start)
-    val unchanged = before.map(_._1).toSet.intersect(after.map(_._1).toSet)
-    val revisions = windows(before, unchanged).zip(windows(after, unchanged)).filter(_._1.nonEmpty)
+    val published = before.iterator.map(_._1).toSet
+    val open = after.iterator.map(_._1).filter(_.duration == 0).map(row => (row.start, row.name) -> row).toMap
+    // A growing open phase is already handled by the monotonic heartbeat sink.
+    val anchors = before.map: (shape, row) =>
+      val next = if shape.duration == 0 then open.get((shape.start, shape.name)).filter(_.end >= shape.end) else None
+      next.getOrElse(shape) -> row
+    val unchanged = anchors.iterator.map(_._1).toSet.intersect(after.iterator.map(_._1).toSet)
+    val revisions = windows(anchors, unchanged).zip(windows(after, unchanged)).filter(_._1.nonEmpty)
     Option.when(revisions.nonEmpty):
       val consumed = revisions.iterator.flatMap(_._2).toSet
       val corrected = revisions.map: (old, next) =>
         require(old.size <= 128 && next.size <= 128, "Phase correction exceeds the bounded replacement size")
         HistoryBus.correction(machine, old, next)
-      corrected ++ current.filterNot(row => consumed(row) || geometry(row).exists(unchanged))
+      corrected ++ current.filterNot(row => consumed(row) || geometry(row).exists(published))

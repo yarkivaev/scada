@@ -91,3 +91,24 @@ final class ClassifySealedHistorySpec extends CatsEffectSuite:
         assertEquals(after, 0L)
         assertEquals(command.hcursor.downField("expected").downArray.get[Long]("start").toOption, Some(4 * hour))
         assertEquals(command.hcursor.downField("pieces").downArray.get[Long]("start").toOption, Some(hour))
+
+  test("reordering within an open phase uses the ordinary monotonic heartbeat"):
+    def heartbeat(end: Long): io.circe.Json =
+      LocalHistory.commitRows(machine, Vector(io.yarkivaev.segmentation.HistorySegment("hot", hour, end)),
+        io.circe.Json.obj()).head
+    val previous = heartbeat(hour + 20000)
+    val next = heartbeat(hour + 25000)
+    assertNotEquals(previous, next)
+    assertEquals(ClassifyCorrection.plan(machine.id, Vector(previous), Vector(next)), None)
+
+  test("keeps an open heartbeat when replacing an earlier closed phase"):
+    def projection(start: Long, end: Long): Vector[io.circe.Json] =
+      import io.yarkivaev.segmentation.HistorySegment
+      LocalHistory.commitRows(machine, Vector(HistorySegment("idle", start, hour),
+        HistorySegment("hot", hour, end)), io.circe.Json.obj())
+    val before = projection(10000L, hour + 20000)
+    val after = projection(0L, hour + 25000)
+    val updates = ClassifyCorrection.plan(machine.id, before, after).get
+    assertEquals(updates.size, 2)
+    assertEquals(updates.head.hcursor.get[String]("type").toOption, Some("phase-correction"))
+    assertEquals(updates.last, after.last)
