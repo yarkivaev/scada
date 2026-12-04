@@ -112,3 +112,10 @@ final class ClassifySealedHistorySpec extends CatsEffectSuite:
     assertEquals(updates.size, 2)
     assertEquals(updates.head.hcursor.get[String]("type").toOption, Some("phase-correction"))
     assertEquals(updates.last, after.last)
+
+  test("late delivery in a growing phase does not turn its ordinary close into a history correction"):
+    import io.yarkivaev.segmentation.HistorySegment
+    val open = LocalHistory.commitRows(machine, Vector(HistorySegment("hot", hour, hour + 20000)), io.circe.Json.obj())
+    val closed = LocalHistory.commitRows(machine, Vector(HistorySegment("hot", hour, hour + 25000),
+      HistorySegment("idle", hour + 30000, hour + 35000)), io.circe.Json.obj())
+    assertEquals(ClassifyCorrection.plan(machine.id, open, closed), None)
