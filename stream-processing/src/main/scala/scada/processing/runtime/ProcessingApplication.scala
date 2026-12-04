@@ -63,17 +63,22 @@ final class ProcessingApplication(profile: RuntimeProfile):
               val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
               val ports = ClassifyPorts(_ => IO.unit, (rows, _) => {
                 val messages = rows.map: row =>
-                  if row.hcursor.get[String]("type").contains("split-family") then row else HistoryBus.message(machine.id, row)
+                  val envelope = row.hcursor.get[String]("type").toOption
+                  if envelope.exists(Set("split-family", "phase-correction")) then row else HistoryBus.message(machine.id, row)
                 publisher.applyMessages(machine.id.raw, messages)
               }, outputScope = Some(scope), defer = observations =>
                 database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
                   Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))
-              val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database, upgradeBrokerCheckpoint = true)
+              val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database,
+                upgradeBrokerCheckpoint = true, repairSealedHistory = true)
               Stream.eval(opened).flatMap: classifier =>
                 val subscription = Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)
                 if database.isEmpty then ProcessingApplication.keepRunning(subscription, report, 2.seconds)
-                else subscription
+                else
+                  val repairs = Stream.awakeEvery[IO](5.seconds).evalMap(_ =>
+                    classifier.repairSealed(publisher.applyRepair(machine.id.raw, _, _)).handleErrorWith(report))
+                  subscription.concurrently(repairs)
           )
           ProcessingApplication.keepRunning(task, report, 2.seconds)
         if !config.leaseHeld || tasks.isEmpty then IO.never
@@ -268,10 +273,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
 
   private[runtime] def heed(decision: Decision, segments: CoreSegments[IO], tagDefs: List[TagDef]): IO[Unit] =
     val write = decision.applyTo(segments, tagDefs, profile.tagging)
-    val scoped = decision match
-      case Decision.Resolve(machine, _, _, _) => segments.atRevision(machine)(write)
-      case Decision.Split(machine, _, _) => segments.atRevision(machine)(write)
-      case Decision.Skip(_) => write
+    val scoped = decision.machineId.fold(write)(machine => segments.atRevision(machine)(write))
     scoped.handleErrorWith:
       case _: IllegalArgumentException => IO.unit
       case error => IO.raiseError(error)
@@ -282,10 +284,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
     else
       val byMachine = config.machines.map(m => m.id -> m).toMap
       StompDecisions(config.connectivity.rabbitmq).subscribe.evalMap: decision =>
-        val target = decision match
-          case Decision.Resolve(id, _, _, _) => byMachine.get(id)
-          case Decision.Split(id, _, _) => byMachine.get(id)
-          case Decision.Skip(_) => None
+        val target = decision.machineId.flatMap(byMachine.get)
         target.filter(_.mode.isEmpty).fold(IO.unit): machine =>
           owners.get.flatMap(current =>
             IO.whenA(config.leaseUrl.isEmpty || current.contains(machine.id.raw))(heed(decision, segments, machine.tags)))

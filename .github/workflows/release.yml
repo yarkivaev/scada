@@ -89,7 +89,7 @@ jobs:
       - uses: sbt/setup-sbt@v1
       - name: Prepare stream processing database
         run: |
-          for migration in V0001__baseline V0013__contiguous_phase_inbox E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input; do
+          for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input E0031__classifier_observation_journal; do
             docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U scada_test < "../db/migrations/$migration.sql"
           done
       - run: docker exec "${{ job.services.rabbitmq.id }}" rabbitmq-plugins enable rabbitmq_stomp

@@ -30,11 +30,14 @@ final class BrokerTimelinePublisher(
       IllegalArgumentException("Timeline command machine does not match its writer")) *>
       payloads.grouped(64).toVector.traverse_(batch => batch.traverse(frame(machine, _)).flatMap(sender.sendAll))
 
-  private def frame(machine: String, payload: Json): IO[StompFrame] =
+  private[runtime] def applyRepair(machine: String, outputId: String, payload: Json): IO[Unit] =
+    frame(machine, payload, Some(outputId)).flatMap(sender.send)
+
+  private def frame(machine: String, payload: Json, repairId: Option[String] = None): IO[StompFrame] =
     val command = payload.mapObject(_.remove("processorOutput"))
     for
       owner <- generation(machine)
-      outputId <- scope.current.map(TimelineWriter.identity(_, command))
+      outputId <- repairId.fold(scope.current.map(TimelineWriter.identity(_, command)))(IO.pure)
       receipt <- IO.randomUUID
       metadata = List("outputId" -> outputId.asJson) ++ owner.toList.map(value => "generation" -> value.asJson)
       body = command.mapObject(_.add("processorOutput", Json.obj(metadata*)))

@@ -3,7 +3,9 @@ package scada.processing.infra.stomp
 import io.yarkivaev.segmentation.{SplitEntry, Timestamp}
 import io.circe.Json
 import io.circe.parser.parse as parseJson
-import scada.processing.core.{Decision, MachineId}
+import java.time.Instant
+import scala.util.Try
+import scada.processing.core.{Decision, MachineId, PhaseBounds}
 /**
  * Inbound-wire parser for operator [[Decision]]s arriving on the
  * STOMP `user_decisions` destination. Reads a JSON body and picks the
@@ -33,10 +35,21 @@ object DecisionMessage:
         case (Some(m), Some(s)) if cursor.downField("tags").succeeded =>
           val tags  = cursor.downField("tags").as[List[String]].toOption.getOrElse(Nil)
           val props = cursor.downField("properties").as[Map[String, String]].toOption.getOrElse(Map.empty)
-          Some(Decision.Resolve(m, s, tags, props))
+          val reference = cursor.downField("phase")
+          if !reference.succeeded then Some(Decision.Resolve(m, s, tags, props))
+          else
+            for
+              from <- reference.get[String]("start").toOption.flatMap(time)
+              until <- reference.get[String]("end").toOption.flatMap(time)
+              name <- reference.get[Option[String]]("name").toOption
+              bounds <- Try(PhaseBounds(from, until, name)).toOption
+            yield Decision.ResolveRange(m, bounds, tags, props)
         case (Some(m), Some(s)) =>
           Some(Decision.Skip(s"${m.raw}-${s.millis}"))
         case _ => None
+
+  private def time(value: String): Option[Timestamp] =
+    Try(Timestamp(Instant.parse(value).toEpochMilli / 1000.0)).toOption
 
   private def splits(rows: List[Json]): List[SplitEntry] =
     rows.flatMap: j =>

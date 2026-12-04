@@ -1,3 +1,4 @@
+import { readPhaseReference } from '../../../../domain/segment/phaseReference.js';
 import machineInPlant from '../../../../application/machineInPlant.js';
 import allowedSegmentTags from '../allowedSegmentTags.js';
 import { segmentItems } from '../json/segmentJson.js';
@@ -37,7 +38,7 @@ async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
     if (typeof timeline.rowAt !== 'function') {
         return false;
     }
-    const row = await timeline.rowAt(new Date(parsed.start));
+    const row = await timeline.rowAt(new Date(parsed.start),parsed.reference);
     if (!row) {
         return false;
     }
@@ -108,7 +109,8 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
             try {
                 const raw = await readBody(req);
                 const parsed = JSON.parse(raw);
-                if (await rejectUnknownTags(result.machine.timeline, parsed, params.machineId, res, decorate)) {
+                const reference = readPhaseReference(parsed.phase);
+                if (await rejectUnknownTags(result.machine.timeline, {...parsed,reference}, params.machineId, res, decorate)) {
                     return;
                 }
                 await handleOperatorWrite(gate, parsed, async (audit) => {
@@ -116,7 +118,7 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                         await result.machine.timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
                         return;
                     }
-                    await result.machine.timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit);
+                    await result.machine.timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit, reference);
                 });
                 jsonResponse({ status: 'updated' }).send(res);
             } catch (err) {

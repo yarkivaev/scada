@@ -72,11 +72,29 @@ final class Segments[F[_]: Functor](
   override def correct(machine: MachineId, expected: List[TaggedSegment], replacement: List[TaggedSegment]): F[Unit] =
     ref.update: state =>
       val rows = forMachine(state, machine)
-      val cleaned = rows -- expected.map(_.segment.start)
-      val corrected = replacement.foldLeft(cleaned): (result, row) =>
-        val existing = rows.get(row.segment.start).filter(_.segment.name == row.segment.name)
-        result.updated(row.segment.start, existing.fold(row)(policy.merge(_, row)))
-      state.updated(machine, corrected)
+      val touched = expected ++ replacement
+      if touched.isEmpty then state
+      else
+        val range = PhaseBounds(touched.map(_.segment.start).min, touched.map(_.segment.end).max, None)
+        val starts = touched.map(_.segment.start).toSet
+        val current = rows.valuesIterator.filter(row => starts(row.segment.start) || range.matches(row.segment)).toList
+        if current.map(geometry) != expected.sortBy(_.segment.start).map(geometry) then state
+        else
+          val targets = current.map: row =>
+            val matching = replacement.filter(next => PhaseBounds(row.segment).matches(next.segment))
+            val unique = matching.filter(next => PhaseBounds(row.segment).nested(next.segment) &&
+              current.count(prior => PhaseBounds(next.segment).matches(prior.segment)) == 1)
+            row -> Option.when(matching.size == 1 && unique.size == 1)(unique.head)
+          if targets.exists((row, target) => target.isEmpty && (row.tags.nonEmpty || row.properties.nonEmpty)) then state
+          else
+            val inherited = targets.collect { case (prior, Some(next)) =>
+              next.segment.start -> policy.merge(prior, next)
+            }.toMap
+            val moved = replacement.map(row => row.segment.start -> inherited.getOrElse(row.segment.start, row))
+            state.updated(machine, (rows -- current.map(_.segment.start)) ++ moved)
+
+  private def geometry(row: TaggedSegment): (PhaseBounds, Double) =
+    PhaseBounds(row.segment) -> row.segment.duration
 
   def resolve(
       machine: MachineId,

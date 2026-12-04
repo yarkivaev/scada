@@ -1,3 +1,5 @@
+import { phaseReferenceWire } from '../../../domain/segment/phaseReference.js';
+
 function trimBase(url) {
     return String(url).replace(/\/$/u, '');
 }
@@ -34,9 +36,10 @@ function respondBody(tags, properties, audit) {
     return operatorId({ tags: tags || [], properties: properties || {} }, audit);
 }
 
-function writeBody(start, tags, properties, audit) {
+function writeBody(start, tags, properties, audit, reference) {
     const body = {
         start: start.toISOString(),
+        ...(reference && {phase:phaseReferenceWire(reference)}),
         tags: tags || [],
         properties: properties || {}
     };
@@ -96,21 +99,19 @@ export default function httpTimeline(site, machineId) {
             );
         }
         if (!res.ok) {
-            throw ownerError(
-                `owner timeline ${method} ${path} for ${machineId} failed: ${res.status} ${await readError(res)}`,
-                'BAD_GATEWAY',
-                502
-            );
+            const message = `owner timeline ${method} ${path} for ${machineId} failed: ${res.status} ${await readError(res)}`;
+            if (res.status === 409) { throw ownerError(message,'PHASE_REFERENCE_CONFLICT',409); }
+            throw ownerError(message,'BAD_GATEWAY',502);
         }
         return res;
     }
     return Object.freeze({
-        async retag(start, tags, properties, audit) {
-            await send('PATCH', `/machines/${encodeURIComponent(machineId)}/segments`, writeBody(start, tags, properties, audit));
+        async retag(start, tags, properties, audit, reference) {
+            await send('PATCH', `/machines/${encodeURIComponent(machineId)}/segments`, writeBody(start, tags, properties, audit, reference));
         },
-        async respond(start, tags, properties, audit) {
+        async respond(start, tags, properties, audit, reference) {
             const requestId = encodeURIComponent(start.toISOString());
-            await send('POST', `/machines/${encodeURIComponent(machineId)}/requests/${requestId}/respond`, respondBody(tags, properties, audit));
+            await send('POST', `/machines/${encodeURIComponent(machineId)}/requests/${requestId}/respond`, {...respondBody(tags, properties, audit),...(reference && {phase:phaseReferenceWire(reference)})});
         },
         async respondSplit(start, splits, audit) {
             const requestId = encodeURIComponent(start.toISOString());

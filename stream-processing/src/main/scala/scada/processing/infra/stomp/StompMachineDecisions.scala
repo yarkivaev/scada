@@ -10,7 +10,5 @@ final class StompMachineDecisions(config: RabbitMqConfig, queue: String, machine
   def subscribe: Stream[IO,Decision] =
     val open = StompConnection.open(config.address.host,config.address.port,config.vhost,config.credentials.login,config.credentials.passcode)
       .map(connection => connection: StompLink)
-    StompQueue(open,queue,(frame: StompFrame) => DecisionMessage.parse(frame.body)).subscribe.filter:
-      case Decision.Resolve(id,_,_,_) => id == machine
-      case Decision.Split(id,_,_) => id == machine
-      case _ => false
+    StompQueue(open,queue,(frame: StompFrame) => DecisionMessage.parse(frame.body)).subscribe
+      .filter(_.machineId.contains(machine))

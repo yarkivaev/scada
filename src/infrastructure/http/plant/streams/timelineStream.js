@@ -23,6 +23,7 @@ function segmentPayload(segment) {
 }
 
 async function emitSegment(sse, event, decorate, machineId) {
+    if (event.type === 'changed') { sse.emit('timeline_changed', {reason:'correction'}); return; }
     if (event.type === 'created' && event.segment) {
         const [row] = await decorate(machineId, [event.segment]);
         sse.emit('segment_created', segmentPayload(row));

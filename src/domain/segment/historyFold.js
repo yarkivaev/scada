@@ -1,3 +1,5 @@
+import { crossesInterior as overlaps } from './intervalRelation.js';
+
 function instant(value) {
     return new Date(value).getTime();
 }
@@ -29,10 +31,6 @@ function splitKey(row) {
 
 function emptyUnsplit(row) {
     return tagsOf(row) === '[]' && !splitKey(row);
-}
-
-function overlaps(left, right) {
-    return instant(left.start_time) < instant(right.end_time) && instant(right.start_time) < instant(left.end_time);
 }
 
 function liveJoin(left, right) {

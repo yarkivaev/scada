@@ -77,7 +77,7 @@ async function writeSegment(client, {machine,input,body,owns}, apply) {
         throw conflict('STALE_OWNER', 'Classifier no longer holds the generation');
     }
     const outcome = await apply();
-    if (outcome.applied) {
+    if (outcome.applied || outcome.rejected) {
         await storeWriteReceipt(client,machine,fence.outputId,body,outcome);
     }
     return outcome;
@@ -88,8 +88,23 @@ export default function writeFencedSegment(client, machine, input, body, apply) 
     return writeSegment(client,{machine,input,body,owns:segmentLeaseMatches},apply);
 }
 
-export function writeQueuedSegment(client, {machine,processorOutput:input,body}, apply) {
-    return writeSegment(client,{machine,input,body,owns:segmentOutputGeneration},apply);
+async function applySealedReplay(client, apply) {
+    await client.query('SAVEPOINT sealed_replay');
+    let outcome;
+    try {
+        outcome = await apply();
+    } catch (error) {
+        if (error.writeCode !== 'PHASE_CORRECTION_CONFLICT') { throw error; }
+        await client.query('ROLLBACK TO SAVEPOINT sealed_replay');
+        outcome = {applied:false,rejected:error.writeCode};
+    }
+    await client.query('RELEASE SAVEPOINT sealed_replay');
+    return outcome;
+}
+
+export function writeQueuedSegment(client, {machine,processorOutput:input,body,sealedReplay}, apply) {
+    const commit = sealedReplay ? () => { return applySealedReplay(client,apply); } : apply;
+    return writeSegment(client,{machine,input,body,owns:segmentOutputGeneration},commit);
 }
 
 export function historyWriteFence(client,machine,{base,workId,segments},apply) {

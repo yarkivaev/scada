@@ -65,13 +65,14 @@ function buildScene(requireOperator, extras) {
         stream: () => {
             return { cancel() {} };
         },
-        async rowAt(start) {
+        async rowAt(start, reference) {
+            captured.reference = reference;
             return captured.row
                 ? { ...captured.row, start_time: start }
                 : null;
         },
-        async retag(start, tags, properties, audit) {
-            captured.push({ start, tags, properties, audit });
+        async retag(start, tags, properties, audit, reference) {
+            captured.push({ start, tags, properties, audit, ...(reference ? {reference} : {}) });
         },
         async respond(requestId, body, audit) {
             captured.push({ requestId, body, audit });
@@ -114,6 +115,21 @@ function paintEmergency(_id, rows) {
 }
 
 describe('timelineRoute operator audit', function() {
+    it('passes the displayed phase interval through lookup and operator retag', async function() {
+        const scene = buildScene(false);
+        const start = '2026-08-01T10:00:00Z';
+        const end = '2026-08-01T10:20:00Z';
+        const payload = { start, phase:{start,end,name:'off'}, tags:['repair'] };
+        const res = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify(payload),{
+            method:'PATCH',url:`/api/v1/machines/${scene.machineId}/segments`
+        }),res);
+        assert.equal(res.statusCode,200);
+        const wanted = {start_time:new Date(start),end_time:new Date(end),name:'off'};
+        assert.deepEqual(scene.captured.reference,wanted);
+        assert.deepEqual(scene.captured[0].reference,wanted);
+    });
+
     it('returns 403 when requireOperator is true and operatorId is missing on PATCH', async function() {
         const scene = buildScene(true);
         const res = mockRes();

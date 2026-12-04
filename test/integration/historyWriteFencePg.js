@@ -60,6 +60,145 @@ describe('fenced segment recipient on Postgres', function() {
             {writeCode:'OUTPUT_CONFLICT'});
     });
 
+    it('moves an annotated phase by hours while leaving a phase that merely touches the range alone', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});
+        const row = (start,end,name = 'stopped') => { return {start,end,name,duration:(end-start)/1000}; };
+        const old = row(10800000,14400000);
+        const expanded = row(3600000,14400000);
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,tags,properties)
+            VALUES($1,'phase','running',to_timestamp(0),to_timestamp(3600),3600,null,null),
+                ($1,'phase','stopped',to_timestamp(10800),to_timestamp(14400),3600,$2,$3)`,
+        [machine,'["operator"]','{"reason":"maintenance"}']);
+        const command = decodeSegmentBody({machine,type:'phase-correction',expected:[old],pieces:[expanded],
+            processorOutput:{outputId:'extend-start'}});
+        const applied = await dispatch.accept(command);
+        assert.deepEqual(await dispatch.accept(command),applied);
+        const {rows} = await pool.query(
+            'SELECT start_time,end_time,tags,properties FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(rows.map(record => { return [record.start_time.getTime(),record.end_time.getTime()]; }),
+            [[0,3600000],[3600000,14400000]]);
+        assert.deepEqual(JSON.parse(rows[1].tags),['operator']);
+        assert.deepEqual(JSON.parse(rows[1].properties),{reason:'maintenance'});
+    });
+
+    it('notifies timeline subscribers after a committed range correction only once', async function() {
+        const machine = randomUUID();
+        const reader = await pool.connect();
+        const writer = segmentRecipient(url,pool,{acceptProcessorOutputs:true}).dispatch;
+        const notices = [];
+        const capture = event => { notices.push(event.payload); };
+        const old = {name:'stopped',start:3000,end:9000,duration:6};
+        try {
+            reader.on('notification',capture);
+            await reader.query('LISTEN scada_phase_correction');
+            await writer.accept(decodeSegmentBody({machine,type:'segment',...old,processorOutput:{outputId:'seed'}}));
+            const moved = {...old,start:1000,duration:8};
+            const correction = decodeSegmentBody({machine,type:'phase-correction',expected:[old],pieces:[moved],
+                processorOutput:{outputId:'range-change'}});
+            await writer.accept(correction);
+            await writer.accept(correction);
+            await reader.query('SELECT 1');
+            assert.deepEqual(notices,[machine]);
+        } finally {
+            reader.off('notification',capture);
+            await reader.query('UNLISTEN scada_phase_correction');
+            reader.release();
+        }
+    });
+
+    it('replicates a shifted start together with its tombstone and ignores older replays', async function() {
+        const machine = randomUUID();
+        const writer = segmentRecipient(url,pool,{
+            acceptProcessorOutputs:true,processorReplica:{exchange:'history',routingKey:''}
+        }).dispatch;
+        const old = {name:'stopped',start:3000,end:9000,duration:6};
+        const moved = {...old,start:1000,duration:8};
+        const initial = {machine,type:'segment',...old,processorOutput:{outputId:'before-move'}};
+        await writer.accept(decodeSegmentBody(initial));
+        const before = [];
+        const after = [];
+        await deliverHistoryReplica(pool,item => { before.push(JSON.parse(item.body)); });
+        await writer.accept(decodeSegmentBody({machine,type:'phase-correction',expected:[old],pieces:[moved],
+            processorOutput:{outputId:'after-move'}}));
+        await deliverHistoryReplica(pool,item => { after.push(JSON.parse(item.body)); });
+        assert.equal(after[0].type,'timeline-correction');
+        assert.equal(after[0].timelineChanges.filter(change => { return change.row === null; }).length,1);
+        const schema = `move_${randomUUID().replaceAll('-','')}`;
+        await pool.query(`CREATE SCHEMA ${schema};
+            CREATE TABLE ${schema}.segments (LIKE public.segments INCLUDING ALL);
+            CREATE TABLE ${schema}.timeline_replica_positions (LIKE public.timeline_replica_positions INCLUDING ALL);
+            CREATE TABLE ${schema}.segment_write_receipts (LIKE public.segment_write_receipts INCLUDING ALL)`);
+        const archive = new pg.Pool({connectionString:url,options:`-c search_path=${schema}`});
+        try {
+            const replica = segmentRecipient(url,archive,{acceptReplicaSegments:true}).dispatch;
+            await replica.accept(decodeSegmentBody(after[0]));
+            await replica.accept(decodeSegmentBody(before[0]));
+            await replica.accept(decodeSegmentBody(after[0]));
+            const {rows} = await archive.query('SELECT start_time,end_time FROM segments WHERE machine=$1',[machine]);
+            assert.deepEqual(rows.map(row => { return [row.start_time.getTime(),row.end_time.getTime()]; }),[[1000,9000]]);
+        } finally {
+            await archive.end();
+            await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+        }
+    });
+
+    it('rejects an ambiguous operator annotation on a split or merge without changing the range', async function() {
+        const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});
+        const row = (start,end,name = 'stopped') => { return {start,end,name,duration:(end-start)/1000}; };
+        const original = [row(1000,9000)];
+        const divided = [row(1000,4000),row(4000,5000,'running'),row(5000,9000)];
+        await Promise.all([[original,divided],[divided,original]].map(async ([expected,pieces]) => {
+            const machine = randomUUID();
+            await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,tags)
+                SELECT $1,'phase',item.name,to_timestamp(item.start/1000.0),to_timestamp(item."end"/1000.0),
+                    item.duration,CASE WHEN item.start=1000 THEN '["operator"]' END
+                FROM jsonb_to_recordset($2::jsonb) AS item(name text,start int,"end" int,duration float)`,
+            [machine,JSON.stringify(expected)]);
+            const command = decodeSegmentBody({machine,type:'phase-correction',expected,pieces,
+                processorOutput:{outputId:'ambiguous'}});
+            await assert.rejects(dispatch.accept(command),{writeCode:'PHASE_CORRECTION_CONFLICT'});
+            const {rows} = await pool.query('SELECT start_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+            assert.deepEqual(rows.map(record => { return record.start_time.getTime(); }),
+                expected.map(record => { return record.start; }));
+        }));
+    });
+
+    it('records sealed replay conflicts without changing annotated geometry', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});
+        const original = {start:1000,end:9000,duration:8,name:'stopped'};
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,tags)
+            VALUES($1,'phase','stopped',to_timestamp(1),to_timestamp(9),8,'["operator"]')`,[machine]);
+        const body = {machine,type:'phase-correction',sealedReplay:true,expected:[original],
+            pieces:[{...original,name:'running'}],processorOutput:{outputId:'sealed-conflict'}};
+        const command = decodeSegmentBody(body);
+        const outcome = {applied:false,rejected:'PHASE_CORRECTION_CONFLICT'};
+        assert.deepEqual(await dispatch.accept(command),outcome);
+        assert.deepEqual(await dispatch.accept(command),outcome);
+        const {rows} = await pool.query('SELECT name,tags FROM segments WHERE machine=$1',[machine]);
+        assert.deepEqual(rows,[{name:'stopped',tags:'["operator"]'}]);
+    });
+
+    it('routes a lagging retag by both phase bounds and refuses to guess after a split', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{});
+        const send = (start,end) => {
+            return dispatch.accept(decodeSegmentBody({
+                machine,type:'retag',name:'stopped',start,end,duration:(end-start)/1000,tags:['operator']
+            }));
+        };
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+            VALUES($1,'phase','stopped',to_timestamp(1),to_timestamp(9),8)`,[machine]);
+        await send(3e3,9e3);
+        const moved = await pool.query('SELECT tags FROM segments WHERE machine=$1',[machine]);
+        assert.deepEqual(JSON.parse(moved.rows[0].tags),['operator']);
+        await pool.query('UPDATE segments SET end_time=to_timestamp(4),duration=3 WHERE machine=$1',[machine]);
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+            VALUES($1,'phase','stopped',to_timestamp(6),to_timestamp(9),3)`,[machine]);
+        await assert.rejects(send(3000,9000),{writeCode:'PHASE_REFERENCE_CONFLICT'});
+    });
+
     it('joins proven recovered phases behind the live tail without erasing operator cuts', async function() {
         const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});
         await Promise.all([false,true].map(async annotated => {

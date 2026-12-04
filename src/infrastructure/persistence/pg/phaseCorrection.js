@@ -1,3 +1,5 @@
+import { intersects, intervalRelation, nested } from '../../../domain/segment/intervalRelation.js';
+
 export function phaseCorrectionConflict() {
     return Object.assign(new Error('Timeline correction conflicts with stored phases or operator annotations'), {
         statusCode:409, writeCode:'PHASE_CORRECTION_CONFLICT', permanent:true
@@ -38,7 +40,7 @@ function sameGeometry(prior, expected) {
 function preserve(prior, expected, next, computedProperties) {
     const annotations = operatorProperties(prior, expected, computedProperties);
     const keepsIdentity = next?.name === prior.name;
-    if (protectedSplit(prior) && (!keepsIdentity || !sameGeometry(prior,next))) { throw phaseCorrectionConflict(); }
+    if (protectedSplit(prior) && (!keepsIdentity || intervalRelation(prior,next) !== 'equal' || !sameGeometry(prior,next))) { throw phaseCorrectionConflict(); }
     if (!keepsIdentity) {
         if (marked(prior,expected,annotations)) { throw phaseCorrectionConflict(); }
         return next;
@@ -93,20 +95,34 @@ async function replacePhases(client,machine,old,newRows) {
         resolved=EXCLUDED.resolved,updated_at=EXCLUDED.updated_at`,[JSON.stringify(newRows)]);
 }
 
-async function replaceCorrection(client, {machine,expected,pieces}, previous, computedProperties) {
+function matchesPhase(left, right) {
+    return left.name === right.name && intersects(left,right);
+}
+
+function annotationTargets(previous, pieces) {
+    return previous.map(prior => {
+        const targets = pieces.filter(piece => { return matchesPhase(prior,piece); });
+        const [target] = targets;
+        if (targets.length !== 1 || !nested(prior,target) ||
+            previous.some(other => { return other !== prior && matchesPhase(other,target); })) {
+            return undefined;
+        }
+        return target;
+    });
+}
+
+async function replaceCorrection(client, {machine,expected,pieces}, previous, computedProperties, targets) {
     const replacements = new Map(pieces.map(row => { return [row.start_time,row]; }));
-    const obsolete = [];
     previous.forEach((row,index) => {
-        const start = expected[index].start_time;
-        const next = preserve(row,expected[index],replacements.get(start),computedProperties);
-        if (next) { replacements.set(start,next); }
-        else { obsolete.push(start); }
+        const next = preserve(row,expected[index],targets[index],computedProperties);
+        if (next) { replacements.set(next.start_time,next); }
     });
     const rows = [...replacements.values()];
-    // Write shorter surviving rows before introducing starts within their former extent on replicas.
-    const survives = new Set(expected.map(row => { return row.start_time; }));
-    await replacePhases(client,machine,obsolete,rows.filter(row => { return survives.has(row.start_time); }));
-    await replacePhases(client,machine,[],rows.filter(row => { return !survives.has(row.start_time); }));
+    const priorStarts = expected.map(row => { return row.start_time; });
+    const obsolete = priorStarts.filter(start => { return !replacements.has(start); });
+    // Replica outbox observes obsolete identities before rows reuse their ranges.
+    await replacePhases(client,machine,obsolete,rows.filter(row => { return priorStarts.includes(row.start_time); }));
+    await replacePhases(client,machine,[],rows.filter(row => { return !priorStarts.includes(row.start_time); }));
 }
 
 function continuationBaseline(record, prior, right, computedProperties) {
@@ -135,7 +151,8 @@ export async function recoveredPhaseCorrection(client, record, computedPropertie
     if (rows.includes(false)) { return false; }
     if (rows.includes(undefined)) { return undefined; }
     const correction = {machine,expected:rows,pieces:[record]};
-    await replaceCorrection(client,correction,previous,computedProperties);
+    const targets = rows.map(row => { return row.start_time === record.start_time ? record : undefined; });
+    await replaceCorrection(client,correction,previous,computedProperties,targets);
     return correction;
 }
 
@@ -146,7 +163,11 @@ export default async function phaseCorrection(client, record, {computedPropertie
         !pieces.some(row => { return row.start_time === anchor; })) { throw phaseCorrectionConflict(); }
     const previous = await currentPhases(client,record,anchor);
     if (previous.length !== expected.length || previous.some((row,index) => {
-        return row.start_time.toISOString() !== expected[index].start_time || !sameGeometry(row,expected[index]);
+        const prior = expected[index];
+        const exact = intervalRelation(row,prior) === 'equal';
+        const legacyPoint = prior.duration === 0 && row.start_time.getTime() === row.end_time.getTime() &&
+            row.start_time.toISOString() === prior.start_time;
+        return !(exact || legacyPoint) || !sameGeometry(row,prior);
     })) { throw phaseCorrectionConflict(); }
-    return replaceCorrection(client,record,previous,computedProperties);
+    return replaceCorrection(client,record,previous,computedProperties,annotationTargets(expected,pieces));
 }

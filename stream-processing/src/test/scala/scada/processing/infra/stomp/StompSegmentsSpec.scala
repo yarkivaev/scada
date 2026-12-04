@@ -32,6 +32,38 @@ final class StompSegmentsSpec extends CatsEffectSuite:
       .of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty)
       .map(Segments[IO](_))
 
+  test("an operator decision matches a moved phase by both bounds and refuses ambiguous splits"):
+    val mid = MachineId("interval-press")
+    val wire = """{"machine":"interval-press","start":3000,"phase":{"start":"1970-01-01T00:50:00Z","end":"1970-01-01T01:40:00Z","name":"off"},"tags":["inspection"]}"""
+    val decision = DecisionMessage.parse(wire).get
+    for
+      base <- store
+      _ <- base.upsert(mid, tagged("off", 1000, 6000, 5000))
+      _ <- decision.applyTo(base)
+      rows <- base.list(mid)
+      _ <- base.upsert(mid, tagged("off", 1000, 3500, 2500))
+      _ <- base.upsert(mid, tagged("off", 4500, 6000, 1500))
+      ambiguous <- decision.applyTo(base).attempt
+    yield
+      assertEquals(rows.map(_.tags), List(List("inspection")))
+      assert(ambiguous.isLeft)
+
+  test("atomic in-memory phase replacement carries marks across a moved start and rejects stale geometry"):
+    val mid = MachineId("memory-press")
+    val old = tagged("off", 10800, 14400, 3600, tags = List("inspection"))
+    val moved = tagged("off", 3600, 14400, 10800)
+    for
+      base <- store
+      _ <- base.upsert(mid, old)
+      _ <- base.correct(mid, List(old.copy(tags = Nil)), List(moved))
+      after <- base.list(mid)
+      _ <- base.correct(mid, List(old), Nil)
+      unchanged <- base.list(mid)
+    yield
+      assertEquals(after.map(_.segment), List(moved.segment))
+      assertEquals(after.map(_.tags), List(List("inspection")))
+      assertEquals(unchanged, after)
+
   test("upsert publishes merged tags after empty-tag heartbeat"):
     for
       base            <- store

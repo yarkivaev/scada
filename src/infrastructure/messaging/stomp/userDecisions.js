@@ -1,3 +1,4 @@
+import { phaseReferenceWire } from '../../../domain/segment/phaseReference.js';
 import { stompSend } from '../../streams/index.js';
 import userDecisionBody from './userDecisionBody.js';
 
@@ -48,6 +49,7 @@ export default function userDecisions(config) {
          */
         async publish(machine, start, tags, properties, audit) {
             const body = userDecisionBody(machine, start, tags, properties, audit);
+            if (audit.phase) { body.phase = phaseReferenceWire(audit.phase); }
             await stompSend(config.stompUrl, destination, body, stompOptions);
         },
         async publishSplit(machine, start, splits, audit) {

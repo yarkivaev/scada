@@ -112,7 +112,11 @@ function processorDelivery(parsed, body, output) {
         ['segment-delete','timeline-correction'].includes(body.type)) {
         throw new TypeError('Invalid processor output envelope');
     }
+    if (Object.hasOwn(body,'sealedReplay') && (body.type !== 'phase-correction' || body.sealedReplay !== true)) {
+        throw new TypeError('Invalid sealed replay command');
+    }
     const record = body.type === 'phase-correction' ? correctionRecord(body) : persistedRecord(body);
+    if (body.sealedReplay) { record.sealedReplay = true; }
     return {...recoveredJoin(record,body),processorOutput:writeFence(output),body};
 }
 

@@ -161,6 +161,42 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
       published <- writes.get
     yield assertEquals(published, Vector(Vector("off", "on"), Vector("on")))
 
+  test("late input publishes an atomic replacement when the beginning or end of a closed phase moves"):
+    val profile = MachineConfig(MachineId("late-range"),
+      List(SegmentDef("on", Condition.Above("power", 10)), SegmentDef("off", Condition.Below("power", 10))), Nil, 15)
+    def reading(at: Long, value: Double) = Observation(s"point-$at", "power", at, value)
+    val initial = Vector(reading(0L, 0.0), reading(1000L, 0.0), reading(3000L, 42.0),
+      reading(4000L, 42.0), reading(7000L, 0.0), reading(8000L, 0.0))
+    def bounds(row: Json) =
+      (row.hcursor.get[Long]("start").toOption.get, row.hcursor.get[Long]("end").toOption.get)
+    for
+      output <- Ref.of[IO, Vector[Json]](Vector.empty)
+      worker <- ClassifyStreams.start(profile, Vector.empty, (rows, _) => output.update(_ ++ rows))
+      _ <- worker.consumeBroker(Stream.emits(initial.map(_ -> IO.unit))).compile.drain
+      _ <- output.set(Vector.empty)
+      _ <- worker.consumeBroker(Stream.emits(Vector(reading(2000L, 42.0), reading(5000L, 42.0)).map(_ -> IO.unit))).compile.drain
+      rows <- output.get
+    yield
+      val correction = rows.find(_.hcursor.get[String]("type").contains("phase-correction"))
+      assert(correction.nonEmpty, rows.toString)
+      val body = correction.get.hcursor
+      assertEquals(body.get[Vector[Json]]("expected").toOption.get.map(bounds), Vector(3000L -> 4000L))
+      assertEquals(body.get[Vector[Json]]("pieces").toOption.get.map(bounds), Vector(2000L -> 5000L))
+      assert(!rows.exists(_.hcursor.get[String]("start_time").contains("1970-01-01T00:00:02Z")))
+
+  test("an additional channel at an already published timestamp revises the phase atomically"):
+    val profile = MachineConfig(MachineId("coincident-input"),
+      List(SegmentDef("off", Condition.Above("interlock", 0)), SegmentDef("on", Condition.Above("power", 5))), Nil, 15)
+    val power = Vector.tabulate(3)(i => Observation(s"power-$i", "power", i * 1000L, 42.0))
+    for
+      output <- Ref.of[IO, Vector[Json]](Vector.empty)
+      worker <- ClassifyStreams.start(profile, Vector.empty, (rows, _) => output.update(_ ++ rows))
+      _ <- worker.consumeBroker(Stream.emits(power.map(_ -> IO.unit))).compile.drain
+      _ <- output.set(Vector.empty)
+      _ <- worker.consumeBroker(Stream.emit(Observation("trip", "interlock", 2000L, 1.0) -> IO.unit)).compile.drain
+      rows <- output.get
+    yield assert(rows.exists(_.hcursor.get[String]("type").contains("phase-correction")), rows.toString)
+
   private def retry(firstFailure: Throwable, expected: List[Option[String]]): IO[Unit] =
     for
       revision <- Ref.of[IO, String]("10")

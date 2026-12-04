@@ -19,8 +19,15 @@ import cats.syntax.all.*
  */
 enum Decision:
   case Resolve(machine: MachineId, start: Timestamp, tags: List[String], properties: Map[String, String])
+  case ResolveRange(machine: MachineId, bounds: PhaseBounds, tags: List[String], properties: Map[String, String])
   case Split(machine: MachineId, start: Timestamp, entries: List[SplitEntry])
   case Skip(id: String)
+
+  def machineId: Option[MachineId] = this match
+    case Resolve(machine, _, _, _) => Some(machine)
+    case ResolveRange(machine, _, _, _) => Some(machine)
+    case Split(machine, _, _) => Some(machine)
+    case Skip(_) => None
 
   def applyTo[F[_]: MonadThrow](segments: Segments[F]): F[Unit] =
     applyTo(segments, Nil)
@@ -30,6 +37,10 @@ enum Decision:
       segments.find(machine, start).flatMap:
         case None      => Monad[F].unit
         case Some(seg) => retag(segments, tagDefs, machine, tags, properties, seg, tagging)
+
+    case ResolveRange(machine, bounds, tags, properties) =>
+      segments.list(machine).flatMap(rows => bounds.unique(rows).liftTo[F]).flatMap(seg =>
+        retag(segments, tagDefs, machine, tags, properties, seg, tagging))
 
     case Split(machine, start, entries) =>
       (segments.find(machine, start), segments.list(machine)).tupled.flatMap:

@@ -30,7 +30,8 @@ final class ClassifyStreams private (
     ports: ClassifyPorts,
     watermark: Option[Long],
     lock: Semaphore[IO],
-    ownership: Long
+    ownership: Long,
+    journal: Option[ClassifySealedJournal]
 ):
   import ClassifyStreams.{Command, Input, Publication, version}
 
@@ -50,14 +51,16 @@ final class ClassifyStreams private (
     val recent = state.recentEvents.getOrElse(Vector.empty)
     val seen = recent.toSet
     val fresh = points.distinctBy(_.eventId).filterNot(point => seen(point.eventId))
-    val (next, changed, late) = fresh.foldLeft((state, Map.empty[Long, Observation], Vector.empty[Observation])):
-      case ((snapshot, touched, late), point) =>
-        if ClassifyStreams.sealedAt(snapshot, point.time) then (snapshot, touched, late :+ point)
+    val (next, changed, revised, late) = fresh.foldLeft((state, Map.empty[Long, Observation], Set.empty[Long], Vector.empty[Observation])):
+      case ((snapshot, touched, revised, late), point) =>
+        if ClassifyStreams.sealedAt(snapshot, point.time) then (snapshot, touched, revised, late :+ point)
         else
           val (updated, routed) = ClassifyStreams.route(snapshot, point, now, machine.window.toLong * 2000,
             retain = Int.MaxValue)
           val changes = if routed.changed then touched.updated(routed.cursor.id, point) else touched
-          (updated, changes, late)
+          val reorders = routed.changed && snapshot.pool.cursors.streams.exists(cursor =>
+            cursor.id == routed.cursor.id && point.time <= cursor.position)
+          (updated, changes, if reorders then revised + routed.cursor.id else revised, late)
     val cursors = next.pool.cursors.streams
     val projected = changed.keysIterator.map(id => id -> project(next, id)).toMap
     val heads = projected.foldLeft(next.heads.getOrElse(Map.empty)): (known, item) =>
@@ -75,10 +78,11 @@ final class ClassifyStreams private (
         .fold(points)(point => points.updated(left.id, point))
     val newest = cursors.map(_.position).maxOption
     val retained = next.lastClosed.getOrElse(Map.empty).filter((id, _) => next.tapes.contains(id))
-    val (published, outputs) = cursors.sortBy(cursor => (cursor.position, cursor.id))
-      .foldLeft(retained -> Vector.empty[Command]):
-        case ((known, commands), cursor) =>
-          touched.get(cursor.id).fold(known -> commands): point =>
+    val pending = next.lastPending.getOrElse(Map.empty)
+    val (published, pendingPhases, outputs) = cursors.sortBy(cursor => (cursor.position, cursor.id))
+      .foldLeft((retained, pending, Vector.empty[Command])):
+        case ((known, open, commands), cursor) =>
+          touched.get(cursor.id).fold((known, open, commands)): point =>
             val projection = projected.getOrElse(cursor.id, project(next, cursor.id))
             val continuation = for
               right <- following.get(cursor)
@@ -87,14 +91,19 @@ final class ClassifyStreams private (
             yield (phase, head.closed || newest.exists(_ - right.position > machine.window.toLong * 2000), head.time)
             val publication = prepare(next, cursor, None, newest, Some(projection), continuation)
             val previous = known.getOrElse(cursor.id, Set.empty)
-            val rows = publication.rows.filterNot(previous)
+            val correction = Option.when(revised(cursor.id) && continuation.isEmpty)(previous ++ open.get(cursor.id))
+              .flatMap(ClassifyCorrection.plan(machine.id, _, publication.rows))
+            val rows = correction.getOrElse(publication.rows.filterNot(previous))
             val command = Command(point, RoutedPoint(cursor, true), Some(publication.copy(rows = rows)))
             val closed = publication.rows.iterator.filter(_.hcursor.get[Double]("duration").exists(_ > 0)).toSet
             val updated = if publication.admitted then known.updated(cursor.id, closed) else known
-            updated -> (commands :+ command)
+            val pendingRow = publication.rows.find(_.hcursor.get[Double]("duration").contains(0.0))
+            val nextOpen = if !publication.admitted then open else
+              pendingRow.fold(open - cursor.id)(row => open.updated(cursor.id, row))
+            (updated, nextOpen, commands :+ command)
     val active = cursors.takeRight(ClassifyStreams.activeTapes)
     val capacity = ClassifyStreams.replayRows / active.size.max(1)
-    val compacted = active.foldLeft(ClassifyStreams.retain(next.copy(lastClosed = Some(published), heads = Some(heads)), active)): (snapshot, cursor) =>
+    val compacted = active.foldLeft(ClassifyStreams.retain(next.copy(lastClosed = Some(published), lastPending = Some(pendingPhases), heads = Some(heads)), active)): (snapshot, cursor) =>
       val id = cursor.id
       val prefixes = snapshot.prefixes.getOrElse(Map.empty)
       val (tail, prefix) = ClassifyTape.compact(classifier, snapshot.tapes(id), prefixes.get(id), capacity)
@@ -112,7 +121,7 @@ final class ClassifyStreams private (
   private def publish(output: io.yarkivaev.streamworker.Output[Command]): IO[Unit] =
     val attempt = output.value.publication.filter(_.admitted).traverse_ { publication =>
       ports.atRevision(publication.revision, ports.announce(publication.rows, publication.historical))
-    } *> output.value.deferred.traverse_(ports.defer)
+    } *> output.value.deferred.traverse_(points => journal.fold(ports.defer(points))(_.defer(points)))
     ports.outputScope.fold(attempt)(_.within(output.id)(attempt))
 
   private val brokerWorker = StreamWorker(processor, store, (_, output) => publish(output))
@@ -126,13 +135,22 @@ final class ClassifyStreams private (
       : Stream[IO, Unit] =
     input.groupWithin(batchSize, 500.millis).evalMap: batch =>
       lock.permit.use { _ =>
-        ports.clock.flatMap: now =>
-          brokerWorker.run(task, version, (), ownership): cursor =>
+        val points = batch.toVector.map(_._1)
+        for
+          ready <- journal.fold(IO.pure(points)): log =>
+            store.load(task, ownership).flatMap(checkpoint =>
+              log.stage(points, time => ClassifyStreams.needsRepair(checkpoint.state, time)))
+          now <- ports.clock
+          _ <- brokerWorker.run(task, version, (), ownership): cursor =>
             val position = cursor.fold(0L)(Math.incrementExact)
-            Stream.emit(Delivery(position, Input.BrokerBatch(batch.toVector.map(_._1), now), IO.unit))
+            Stream.emit(Delivery(position, Input.BrokerBatch(ready, now), IO.unit))
+        yield ()
       } *> batch.toVector.traverse_(_._2)
   def flush: IO[Unit] =
     lock.permit.use(_ => brokerWorker.run(task, version, (), ownership)(_ => Stream.empty).void)
+
+  private[runtime] def repairSealed(publish: (String, Json) => IO[Unit]): IO[Unit] =
+    journal.traverse_(log => lock.permit.use(_ => log.repair(publish)))
 
   def cursors: IO[Vector[Cursor]] = store.load(task, ownership).map(_.state.pool.cursors.streams)
   def accept(point: Observation): IO[Unit] = lock.permit.use: _ =>
@@ -228,7 +246,8 @@ final case class StreamState(
     retired: Option[Vector[ClassifyTape.Range]] = None,
     recentEvents: Option[Vector[String]] = None,
     rules: Option[String] = None,
-    heads: Option[Map[Long, ClassifyTape.Head]] = None
+    heads: Option[Map[Long, ClassifyTape.Head]] = None,
+    lastPending: Option[Map[Long, Json]] = None
 )
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
@@ -265,7 +284,7 @@ object ClassifyStreams:
     open(machine, seed, ClassifyPorts(_ => IO.unit, announce))
   def open(machine: MachineConfig, seed: Vector[Json], ports: ClassifyPorts,
       watermark: Option[Long] = None, database: Option[WorkerDatabase] = None,
-      upgradeBrokerCheckpoint: Boolean = false): IO[ClassifyStreams] =
+      upgradeBrokerCheckpoint: Boolean = false, repairSealedHistory: Boolean = false): IO[ClassifyStreams] =
     val pool = HistoryPool(LocalStreams.empty(machine.window.toLong * 2000, 10000), Map.empty)
     val owner = database.fold(1L)(_.generation)
     val run = database.fold(IO.randomUUID.map(_.toString))(_ => IO.pure("live"))
@@ -284,7 +303,8 @@ object ClassifyStreams:
           (durable.claim(owner, snapshot) *> upgrade).as(durable)
         case None => CheckpointStore.session(snapshot, owner)
       lock <- Semaphore[IO](1)
-    yield new ClassifyStreams(machine, store, task, ports, watermark, lock, owner)
+    yield new ClassifyStreams(machine, store, task, ports, watermark, lock, owner,
+      database.filter(_ => repairSealedHistory).map(ClassifySealedJournal(_, machine, rules)))
   private[runtime] def route(current: StreamState, point: Observation, now: Long, maxGap: Long,
       retain: Int = activeTapes): (StreamState, RoutedPoint) =
     val cursors = current.pool.cursors
@@ -314,7 +334,7 @@ object ClassifyStreams:
     val evicted = state.pool.cursors.streams.filterNot(cursor => ids(cursor.id)).map: cursor =>
       ClassifyTape.Range(tapeStart(state, cursor.id).getOrElse(cursor.position), cursor.position)
     val retired = (state.retired.getOrElse(Vector.empty) ++ evicted).takeRight(activeTapes)
-    state.copy(pool = HistoryPool(state.pool.cursors.copy(streams = active), state.pool.states.filter((id, _) => ids(id))),
+    state.copy(lastPending = state.lastPending.map(_.filter((id, _) => ids(id))), pool = HistoryPool(state.pool.cursors.copy(streams = active), state.pool.states.filter((id, _) => ids(id))),
       tapes = state.tapes.filter((id, _) => ids(id)), lastClosed = state.lastClosed.map(_.filter((id, _) => ids(id))),
       prefixes = state.prefixes.map(_.filter((id, _) => ids(id))), heads = state.heads.map(_.filter((id, _) => ids(id))),
       tapeStarts = state.tapeStarts.map(_.filter((id, _) => ids(id))), retired = Option.when(retired.nonEmpty)(retired))
@@ -326,6 +346,11 @@ object ClassifyStreams:
     state.pool.cursors.streams.filter(cursor =>
       cursor.position > time && tapeStart(state, cursor.id).exists(_ <= time)
     ).minByOption(cursor => (cursor.position, cursor.id))
+
+  private def needsRepair(state: StreamState, time: Long): Boolean =
+    val first = state.pool.cursors.streams.flatMap(cursor => tapeStart(state, cursor.id).map(_ -> cursor.id)).minOption
+    sealedAt(state, time) || first.exists((start, id) =>
+      time < start && state.prefixes.exists(_.contains(id)))
 
   private def sealedAt(state: StreamState, time: Long): Boolean =
     covering(state, time).fold(

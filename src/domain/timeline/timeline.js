@@ -14,8 +14,8 @@ export default function timeline(read, bus) {
         list(range) {
             return read.list(range);
         },
-        rowAt(start) {
-            return read.rowAt(start);
+        rowAt(start, reference) {
+            return read.rowAt(start,reference);
         },
         pending() {
             return read.pending();

@@ -1,3 +1,6 @@
+import { readPhaseReference, uniquePhase } from '../domain/segment/phaseReference.js';
+import { phaseAtRange } from '../infrastructure/persistence/pg/phaseTarget.js';
+import { serialSegmentTransaction } from '../infrastructure/persistence/pg/segmentWriteFence.js';
 import pubsub from '../domain/shared/pubsub.js';
 import timeline from '../domain/timeline/timeline.js';
 import pgTimeline from '../infrastructure/persistence/pg/timeline.js';
@@ -37,8 +40,8 @@ function memoryTimelinePort(store, bus) {
         latest: port.latest,
         stream: port.stream,
         bus,
-        retag(start, tags, properties, audit) {
-            const found = store.items.find((item) => {
+        retag(start, tags, properties, audit, reference) {
+            const found = reference ? uniquePhase(store.items,reference) : store.items.find((item) => {
                 return item.start_time.getTime() === start.getTime();
             });
             if (found) {
@@ -123,10 +126,13 @@ async function applySplit(scope) {
 }
 
 async function confirm(pool, patch, segments) {
-    const row = await persistTags(pool, patch);
-    if (segments) {
-        await segments.publish(retagBody(patch.machine, row, patch.tags, patch.properties || {}));
-    }
+    const row = patch.reference
+        ? await serialSegmentTransaction(pool,patch.machine,async client => {
+            const target = await phaseAtRange(client,patch.machine,patch.reference);
+            return persistTags(client,{...patch,start:target.start_time});
+        })
+        : await persistTags(pool,patch);
+    await segments?.publish(retagBody(patch.machine,row,patch.tags,patch.properties || {}));
     return row;
 }
 
@@ -145,16 +151,20 @@ async function answer(scope, requestId, body, audit) {
         scope.bus.emit({ type: 'resolved', request: { id: requestId, start }, audit });
         return { id: requestId, ...body };
     }
+    let reference = readPhaseReference(body.phase);
     if (ownsLocal(scope.owners, scope.name)) {
-        await confirm(scope.pool, {
+        const row = await confirm(scope.pool, {
             machine: scope.name,
             start,
+            reference,
             tags: body.tags,
             properties: body.properties || {},
             resolved: true
         }, scope.segments);
+        if (reference) { reference = row; }
     }
-    await scope.write.respond(start, body.tags, body.properties || {}, audit);
+    await scope.write.respond(reference?.start_time ?? start,body.tags,body.properties || {},audit,
+        ...(reference ? [reference] : []));
     scope.bus.emit({ type: 'resolved', request: { id: requestId, start }, audit });
     return { id: requestId, ...body };
 }
@@ -185,19 +195,22 @@ export default function shopWithTimeline(name, options) {
             latest: port.latest,
             stream: port.stream,
             bus,
-            async retag(start, tags, properties, audit) {
+            async retag(start, tags, properties, audit, reference) {
+                let target = reference;
                 const write = demandWrite(name, decisions, owners);
                 if (ownsLocal(owners, name)) {
-                    await confirm(pool, {
+                    const row = await confirm(pool, {
                         machine: name,
                         start,
+                        reference,
                         tags,
                         properties,
                         resolved: false
                     }, segments);
+                    if (reference) { target = row; }
                 }
-                await write.retag(start, tags, properties, audit);
-                bus.emit({ type: 'resolved', segment: resolvedStub(start, tags, properties), audit });
+                await write.retag(target?.start_time ?? start,tags,properties,audit,...(target ? [target] : []));
+                bus.emit({ type: 'resolved', segment: resolvedStub(target?.start_time ?? start,tags,properties), audit });
             },
             respond(requestId, body, audit) {
                 const write = demandWrite(name, decisions, owners);

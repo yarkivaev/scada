@@ -59,6 +59,15 @@ describe('migrationApplies', function() {
         assert.equal(migrationSinkRunnable('E0026__history_processor_properties_grants.sql'),false);
     });
 
+    it('creates the classifier journal before the administrator grants access', function() {
+        const schema = 'E0031__classifier_observation_journal.sql';
+        const grants = 'E0032__classifier_observation_journal_grants.sql';
+        assert.equal(migrationApplies(schema, 'edge'), true);
+        assert.equal(migrationApplies(schema, 'central'), false);
+        assert.equal(migrationSinkRunnable(schema), true);
+        assert.equal(migrationSinkRunnable(grants), false);
+    });
+
     it('creates the classifier late-input table before the administrator grants access', function() {
         assert.equal(migrationSinkRunnable('E0029__classifier_late_input.sql'), true);
         assert.equal(migrationSinkRunnable('E0030__classifier_late_input_grants.sql'), false);

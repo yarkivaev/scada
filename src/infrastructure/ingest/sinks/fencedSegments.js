@@ -1,3 +1,4 @@
+import { notifyPhaseChange } from '../../persistence/pg/phaseChanges.js';
 import phaseCorrection, { lockPhaseCorrection, phaseCorrectionConflict, recoveredPhaseCorrection } from '../../persistence/pg/phaseCorrection.js';
 import applyTimelineReplica from '../../persistence/pg/timelineReplica.js';
 import { compactHistoryReplicaCorrection, enableHistoryReplicaCapture, historyReplicaProtocol } from '../../persistence/pg/historyReplicaOutbox.js';
@@ -60,18 +61,25 @@ async function applyLive(dispatch, record, client, {phaseAnchors,computedPropert
     },Promise.resolve());
 }
 
+async function applyReplicaSet(client, record, settings) {
+    await lockPhaseCorrection(client);
+    const applied = await record.timelineChanges.reduce(async (prior,change) => {
+        const changed = await prior;
+        return await applyTimelineReplica(client,record.machine,change) || changed;
+    },Promise.resolve(false));
+    const anchor = settings.phaseAnchors?.get(record.machine);
+    if (anchor && !await phaseAnchorValid(client,record.machine,anchor)) { throw phaseCorrectionConflict(); }
+    if (applied) { await notifyPhaseChange(client,record.machine); }
+    return applied;
+}
+
 async function applyReplicaChange(dispatch, record, client, settings) {
-    if (record.timelineChange) { return applyTimelineReplica(client,record.machine,record.timelineChange); }
-    if (record.timelineChanges) {
-        await lockPhaseCorrection(client);
-        const applied = await record.timelineChanges.reduce(async (prior,change) => {
-            const changed = await prior;
-            return await applyTimelineReplica(client,record.machine,change) || changed;
-        },Promise.resolve(false));
-        const anchor = settings.phaseAnchors?.get(record.machine);
-        if (anchor && !await phaseAnchorValid(client,record.machine,anchor)) { throw phaseCorrectionConflict(); }
+    if (record.timelineChange) {
+        const applied = await applyTimelineReplica(client,record.machine,record.timelineChange);
+        if (applied && record.timelineChange.row === null) { await notifyPhaseChange(client,record.machine); }
         return applied;
     }
+    if (record.timelineChanges) { return applyReplicaSet(client,record,settings); }
     await applyLive(dispatch, record, client, settings);
     return true;
 }
@@ -133,6 +141,7 @@ async function applyProcessor(dispatch,record,client,settings) {
             await captureProcessorOutput(client,record,settings,() => { return continuePhaseAnchor(client,record.machine,anchor); });
         }
     }
+    if (recovery || record.type === 'phase-correction') { await notifyPhaseChange(client,record.machine); }
     return {applied:true,...await segmentRevision(client,record.machine)};
 }
 

@@ -11,11 +11,11 @@
  */
 export default function stompTimeline(decisions, machineId) {
     return {
-        async retag(start, tags, properties, audit) {
-            await decisions.publish(machineId, start, tags, properties, audit);
+        async retag(start, tags, properties, audit, reference) {
+            await decisions.publish(machineId,start,tags,properties,reference ? {...audit,phase:reference} : audit);
         },
-        async respond(start, tags, properties, audit) {
-            await decisions.publish(machineId, start, tags, properties, audit);
+        async respond(start, tags, properties, audit, reference) {
+            await decisions.publish(machineId,start,tags,properties,reference ? {...audit,phase:reference} : audit);
         },
         async respondSplit(start, splits, audit) {
             await decisions.publishSplit(machineId, start, splits, audit);

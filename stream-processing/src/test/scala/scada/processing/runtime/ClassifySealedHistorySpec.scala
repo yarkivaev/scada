@@ -1,0 +1,93 @@
+package scada.processing.runtime
+
+import io.yarkivaev.segmentation.{Condition, SegmentDef}
+import io.yarkivaev.temporal.Observation
+import munit.CatsEffectSuite
+import scada.processing.core.{MachineConfig, MachineId}
+
+final class ClassifySealedHistorySpec extends CatsEffectSuite:
+  private val machine = MachineConfig(MachineId("test-vessel"),
+    List(SegmentDef("hot", Condition.Above("power", 10)), SegmentDef("idle", Condition.Below("power", 10))), Nil, 15)
+  private val hour = 3600000L
+  private def readings(from: Long, until: Long, value: Double): Vector[Observation] =
+    (from to until by 10000L).map(time => Observation(s"power-$time", "power", time, value)).toVector
+
+  test("replaces a sealed phase when delayed broker samples move its start three hours earlier"):
+    val original = readings(4 * hour, 5 * hour - 10000, 42) ++ readings(5 * hour, 5 * hour + 60000, 0)
+    val delayed = readings(hour, 4 * hour - 10000, 42)
+    val repairs = ClassifySealedHistory.replacements(machine, original, delayed)
+    assertEquals(repairs.size, 1)
+    val correction = repairs.head.hcursor
+    assertEquals(correction.get[String]("type").toOption, Some("phase-correction"))
+    assertEquals(correction.downField("expected").downArray.get[Long]("start").toOption,
+      Some(4 * hour))
+    assertEquals(correction.downField("pieces").downArray.get[Long]("start").toOption,
+      Some(hour))
+    assertEquals(correction.downField("pieces").downArray.get[Long]("end").toOption,
+      correction.downField("expected").downArray.get[Long]("end").toOption)
+
+  test("a duplicate collector sample cannot replace the accepted value"):
+    val original = readings(4 * hour, 4 * hour + 60000, 42)
+    val duplicate = Observation("second-collector", "power", 4 * hour + 10000, 0)
+    assertEquals(ClassifySealedHistory.replacements(machine, original, Vector(duplicate)), Vector.empty)
+
+  test("replays across the affected seam and keeps the next real break"):
+    val original = readings(4 * hour, 5 * hour - 10000, 42) ++ readings(6 * hour, 7 * hour, 42)
+    val delayed = readings(hour, 4 * hour - 10000, 42)
+    val repairs = ClassifySealedHistory.replacements(machine, original, delayed)
+    assertEquals(repairs.size, 1)
+    val phases = repairs.head.hcursor.downField("pieces").focus.flatMap(_.asArray).get
+    assertEquals(phases.size, 1)
+    assertEquals(phases.head.hcursor.get[Long]("start").toOption, Some(hour))
+    assert(phases.head.hcursor.get[Long]("end").exists(_ < 6 * hour))
+
+  for url <- sys.env.get("SCADA_STREAM_WORKER_TEST_JDBC") do
+    test("resumes a sealed repair after takeover and retains pending observations until the sink applies it"):
+      import cats.effect.IO
+      import doobie.implicits.*
+      import fs2.Stream
+
+      val xa = doobie.Transactor.fromDriverManager[IO]("org.postgresql.Driver", url,
+        sys.env.getOrElse("PGUSER", sys.props("user.name")), sys.env.getOrElse("PGPASSWORD", ""), None)
+      val config = machine.copy(id = MachineId(s"test-repair-${java.util.UUID.randomUUID()}"))
+      val task = config.id.raw
+      val recorded = readings(4 * hour, 5 * hour - 10000, 42) ++ readings(5 * hour, 8 * hour, 0)
+      val delayed = readings(hour, 4 * hour - 10000, 42)
+      val ports = ClassifyPorts(_ => IO.unit, (_, _) => IO.unit)
+      val pending = sql"SELECT count(*) FROM classifier_observation_journal WHERE task_id=$task AND pending"
+        .query[Long].unique.transact(xa)
+      for
+        first <- ClassifyStreams.open(config, Vector.empty, ports, database = Some(WorkerDatabase(xa, 1)),
+          upgradeBrokerCheckpoint = true, repairSealedHistory = true)
+        _ <- first.consumeBroker(Stream.emits(recorded.map(_ -> IO.unit))).compile.drain
+        acknowledged <- cats.effect.Ref.of[IO, Int](0)
+        _ <- first.consumeBroker(Stream.emits(delayed.map(_ -> acknowledged.update(_ + 1)))).compile.drain
+        before <- pending
+        acks <- acknowledged.get
+        _ <- sql"""
+          UPDATE classifier_observation_journal SET next_attempt = now() - interval '5 seconds'
+          WHERE task_id=$task AND pending
+        """.update.run.transact(xa)
+        published <- cats.effect.Ref.of[IO, Vector[(String, io.circe.Json)]](Vector.empty)
+        publish = (id: String, command: io.circe.Json) => published.update(_ :+ (id -> command))
+        _ <- first.repairSealed(publish)
+        inFlight <- pending
+        _ <- sql"UPDATE classifier_repair_outbox SET next_attempt = now() WHERE task_id=$task".update.run.transact(xa)
+        second <- ClassifyStreams.open(config, Vector.empty, ports, database = Some(WorkerDatabase(xa, 2)),
+          upgradeBrokerCheckpoint = true, repairSealedHistory = true)
+        _ <- second.repairSealed(publish)
+        commands <- published.get
+        _ <- IO(assertEquals(commands.size, 2))
+        _ <- IO(assertEquals(commands(0), commands(1)))
+        (outputId, command) = commands.head
+        _ <- sql"""INSERT INTO segment_write_receipts(machine,output_id,fingerprint,outcome)
+          VALUES ($task,$outputId,'fixture','{"applied":true}')""".update.run.transact(xa)
+        _ <- second.repairSealed(publish)
+        after <- pending
+      yield
+        assertEquals(acks, delayed.size)
+        assertEquals(before, delayed.size.toLong)
+        assertEquals(inFlight, before)
+        assertEquals(after, 0L)
+        assertEquals(command.hcursor.downField("expected").downArray.get[Long]("start").toOption, Some(4 * hour))
+        assertEquals(command.hcursor.downField("pieces").downArray.get[Long]("start").toOption, Some(hour))

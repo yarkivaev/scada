@@ -1,3 +1,6 @@
+import { readPhaseReference } from '../../../domain/segment/phaseReference.js';
+import { phaseAtRange } from '../../persistence/pg/phaseTarget.js';
+import { serialSegmentTransaction } from '../../persistence/pg/segmentWriteFence.js';
 import { checkSplit, familyCover, loadFamily, replaceSplit, splitRows } from '../../../domain/segment/splitFamily.js';
 
 function piece(raw) {
@@ -17,6 +20,12 @@ async function applySplit(pool, machine, start, splits) {
     const ordered = checkSplit(familyCover(family), splits.map(piece));
     const [first] = ordered;
     await replaceSplit(pool, { machine, origin: first.start.getTime(), pieces: splitRows(machine, ordered) });
+}
+
+function writeTags(client, machine, startTime, body) {
+    return client.query(
+        "UPDATE segments SET tags=$1, properties=$2 WHERE machine=$3 AND start_time=$4 AND kind='phase'",
+        [JSON.stringify(body.tags), JSON.stringify(body.properties || {}), machine, startTime]);
 }
 
 /**
@@ -42,8 +51,13 @@ export async function applyDecision(pool, machine, startTime, payload) {
     if (!Array.isArray(body.tags)) {
         return;
     }
-    await pool.query(
-        'UPDATE segments SET tags = $1, properties = $2 WHERE machine = $3 AND start_time = $4 AND kind = \'phase\'',
-        [JSON.stringify(body.tags), JSON.stringify(body.properties || {}), machine, startTime]
-    );
+    const reference = readPhaseReference(body.phase);
+    if (reference) {
+        await serialSegmentTransaction(pool,machine,async client => {
+            const target = await phaseAtRange(client,machine,reference);
+            await writeTags(client,machine,target.start_time,body);
+        });
+        return;
+    }
+    await writeTags(pool,machine,startTime,body);
 }

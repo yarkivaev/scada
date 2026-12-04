@@ -10,6 +10,7 @@ import segmentRetags from '../infrastructure/messaging/stomp/segmentRetags.js';
 import { parseRequestTimeoutMs, virtualClock } from '@yarkivaev/simple-server';
 import inspectUpgrade from '../infrastructure/http/plant/inspect/inspectUpgrade.js';
 import gateTimelineBuses from './gateTimelineBuses.js';
+import { watchPhaseChanges } from '../infrastructure/persistence/pg/phaseChanges.js';
 
 function stompCollectorFactory(stompUrl, destination, credentials) {
     return (collector) => {
@@ -40,18 +41,26 @@ function timelineBusesInPlant(p) {
 export const timelineSegmentDestination = '/exchange/scada.segments/#';
 
 function wireTimelineSegments(stomp, plant) {
-    if (!stomp || !stomp.url) {
-        return undefined;
-    }
     const buses = timelineBusesInPlant(plant);
-    if (Object.keys(buses).length === 0) {
-        return undefined;
-    }
-    const credentials = { login: stomp.login, passcode: stomp.passcode, host: stomp.host };
-    return stompTimelineSegments(
-        stompCollectorFactory(stomp.url, timelineSegmentDestination, credentials),
-        gateTimelineBuses(buses, postgresPool({}))
+    if (Object.keys(buses).length === 0) { return undefined; }
+    const pool = postgresPool({});
+    const changes = pool && watchPhaseChanges(pool,buses);
+    const broker = stomp?.url && stompTimelineSegments(
+        stompCollectorFactory(stomp.url,timelineSegmentDestination,{login:stomp.login,passcode:stomp.passcode,host:stomp.host}),
+        gateTimelineBuses(buses,pool)
     );
+    if (!changes && !broker) { return undefined; }
+    let closing;
+    return {
+        stop() {
+            closing ??= Promise.resolve().then(async () => {
+                broker?.stop();
+                changes?.stop();
+                await pool?.end();
+            });
+            return closing;
+        }
+    };
 }
 
 async function initStomp(stomp, translations, requirePool) {
@@ -118,6 +127,9 @@ export default async function plantServer(config) {
     });
     const server = http.createServer((req, res) => {
         return api.handle(req, res);
+    });
+    server.once('close', () => {
+        void segments?.stop().catch(error => { process.stderr.write(`[scada] timeline shutdown failed: ${error.message}\n`); });
     });
     server.on('upgrade', (req, socket, head) => {
         inspectUpgrade(p, req, socket, head);
