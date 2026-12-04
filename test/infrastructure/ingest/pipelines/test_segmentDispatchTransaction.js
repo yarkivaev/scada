@@ -15,7 +15,12 @@ describe('segment commands in an owned transaction', () => {
             const forbidden = () => { throw new Error('operation escaped the owned transaction'); };
             const pool = { query: forbidden, connect: forbidden };
             const statements = [];
-            const client = { async query(sql) { statements.push(sql);return { rows: [], rowCount: 0 }; } };
+            const moved = { ...row, start_time: '2023-12-31T21:00:00.000Z' };
+            const client = { async query(sql, params) {
+                statements.push({sql,params});
+                const rows = /SELECT kind,name,start_time/u.test(sql) ? [moved] : [];
+                return {rows,rowCount:rows.length};
+            } };
             const segment = postgresSink('postgres://fixture', 'segments', segmentColumns,
                 { pool, conflict: segmentConflict, update: segmentUpdateColumns });
             const split = postgresSink('postgres://fixture', 'segments', segmentColumns,
@@ -25,8 +30,12 @@ describe('segment commands in an owned transaction', () => {
             if (type === 'pending') { record = { ...row, duration: 0 }; }
             if (type === 'split-family') { record = { type, machine: row.machine, origin: 1704067200000, pieces: [{ ...row, type: 'split' }] }; }
             await dispatch.accept(record, client);
-            assert.ok(statements.some(sql => {return /UPDATE segments|INSERT INTO segments/u.test(sql)}));
-            assert.equal(statements.some(sql => {return /^(?:BEGIN|COMMIT|ROLLBACK)$/u.test(sql)}), false);
+            assert.ok(statements.some(({sql}) => { return /UPDATE segments|INSERT INTO segments/u.test(sql); }));
+            assert.equal(statements.some(({sql}) => { return /^(?:BEGIN|COMMIT|ROLLBACK)$/u.test(sql); }), false);
+            if (type === 'retag') {
+                const update = statements.find(({sql}) => { return sql.startsWith('UPDATE segments'); });
+                assert.equal(update.params[5], moved.start_time);
+            }
         });
     }
 });
