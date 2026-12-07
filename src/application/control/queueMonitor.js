@@ -15,7 +15,7 @@ async function sampleOf(source, at) {
 export default function queueMonitor({ node, vhost, contracts, rules, samples, witness, continuity, configuration,
     clock = Date.now, healthOptions = {} }) {
     const history = [];
-    let report = { scopes: [], queues: [], continuity: {} };
+    let report = { scopes: [], queues: [], continuity: {}, witnessAvailable: false, revision: null };
     function remember(snapshots) {
         history.push(...snapshots);
         const first = history.findIndex(({ at }) => { return at >= clock() - 20 * 60 * 1000; });
@@ -34,14 +34,16 @@ export default function queueMonitor({ node, vhost, contracts, rules, samples, w
             ]);
             const byRule = Object.fromEntries(proofs);
             const health = assessQueueHealth({ contracts, observation: snapshots, previous: history, now: clock(), ...healthOptions });
+            const witnessAvailable = observed !== null;
+            const currentRevision = witnessAvailable ? revision(observed, configuration) : null;
             if (record) { remember(snapshots); }
             const local = snapshots.find((item) => { return item.node === node && item.vhost === vhost; });
             report = { scopes: snapshots.map(({ node: site, vhost: host, at: time, complete }) => {
                 return { node: site, vhost: host, at: time, complete };
-            }), queues: health, continuity: byRule };
+            }), queues: health, continuity: byRule, witnessAvailable, revision: currentRevision };
             return {
-                at, quorum: observed !== null, complete: snapshots.length > 0 && snapshots.every(({ complete }) => { return complete; }),
-                revision: observed && revision(observed, configuration), witness: observed,
+                at, quorum: witnessAvailable, complete: snapshots.length > 0 && snapshots.every(({ complete }) => { return complete; }),
+                revision: currentRevision, witness: observed,
                 health: health.filter(({ contract }) => { return contract.node === node && contract.vhost === vhost; })
                     .map(({ contract, ...state }) => { return { ...state, queue: contract.queue }; }),
                 bindings: local?.bindings ?? [], continuityByRule: byRule

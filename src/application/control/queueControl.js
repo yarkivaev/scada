@@ -68,6 +68,7 @@ export default function queueControl(config, { env = process.env, call, connect 
         witness() { return store.witness(revisionKeys); }, continuity: monitoring(prometheus, env, clock) });
     const operations = queueOperations({ store, node, rules, observe: monitor.observe, now: clock,
         allowWrites: allowWrites === true, detach: local.detach, attach: local.attach });
-    return { tick: operations.tick, metrics() { return queueMetrics(monitor.health()); }, execute: queueCommands({ ...operations, health: monitor.health, audit: store.audit },
+    function health() { return { ...monitor.health(), writesEnabled: allowWrites === true }; }
+    return { tick: operations.tick, metrics() { return queueMetrics(monitor.health()); }, execute: queueCommands({ ...operations, health, audit: store.audit },
         { allowWrites: allowWrites === true }) };
 }

@@ -65,6 +65,20 @@ async function exercise(call, broker, channel) {
     await restarted.tick();
     assert.equal((await restarted.status(plan.id)).status, 'applied');
     assert.equal((await channel.checkQueue('retained')).messageCount, 1);
+    const rollback = await restarted.rollback(plan.id, 'fixture-operator');
+    assert.equal(rollback.action, 'attach');
+    await restarted.approve(rollback.id, 'fixture-operator');
+    clock.now += 10;
+    await restarted.tick();
+    assert.equal((await restarted.status(rollback.id)).status, 'verifying');
+    await deliver(channel, 'restored');
+    clock.now += 10;
+    clock.lastDelivery = clock.now;
+    await restarted.tick();
+    assert.equal((await restarted.status(rollback.id)).status, 'applied');
+    assert.equal((await channel.checkQueue('retained')).messageCount, 2);
+    await restarted.mode('observe', 'fixture-administrator');
+    assert.equal((await restarted.status()).mode, 'observe');
     const audit = await store.audit();
     assert.equal(audit.entries.find(({ event }) => { return event === 'approved'; }).actor, 'fixture-operator');
 }
@@ -84,5 +98,5 @@ export default async function queueControlContainer(call) {
             await exercise(call, broker, channel);
         } finally { await connection.close(); }
     } finally { await rabbit.stop(); }
-    process.stdout.write('Queue control preserves existing backlog, verifies delivery and persists operator approval across restart\n');
+    process.stdout.write('Queue control preserves backlog, verifies delivery, persists approval across restart, and rolls back an exact binding\n');
 }
