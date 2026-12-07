@@ -7,3 +7,5 @@ export { default as controller, reconcile } from './controller.js';
 export function publishCatalog(store, catalog, expectedRevision) { return store.publish(catalog, expectedRevision); }
 export { default as createOnlyJSON } from './createOnlyJSON.js';
 export { default as jsonAssignments } from './jsonAssignments.js';
+export { default as assessQueueHealth } from './queueHealth.js';
+export { queueClient } from '../../infrastructure/management/queueTransport.js';

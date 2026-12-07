@@ -6,7 +6,7 @@ const script = fileURLToPath(new URL('./controllerReconcile.js', import.meta.url
 /** Reconcile from the deployment controller, sending credentials through standard input. */
 export function reconcileBrokerThroughController(plan, options, { mesh, brokerPruning }, execute = execFileSync) {
     const input = {
-        desired: plan.values.rabbitmq.definitions, options, pruneShovels: plan.brokerPruneShovels ?? [],
+        desired: plan.values.rabbitmq.definitions, options: { ...options, delegatedBindings: plan.brokerDelegatedBindings }, pruneShovels: plan.brokerPruneShovels ?? [],
         context: plan.context, namespace: plan.namespace, prefix: plan.values.prefix,
         rules: { mesh: { upstreamPrefix: mesh.upstreamPrefix, policy: mesh.policy }, brokerPruning }
     };
