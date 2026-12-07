@@ -46,6 +46,18 @@ jobs:
         env:
           PYTHONPATH: src/infrastructure/deploy/ci
 
+  history-retention:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx mocha --exit test/integration/mixedHistoryRetentionContainer.js
+
   stream-processing:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -119,7 +131,7 @@ jobs:
           if-no-files-found: error
 
   tag:
-    needs: [check-version, lint, test, control, kiosk-assets, runtime-bundle, stream-processing]
+    needs: [check-version, lint, test, control, kiosk-assets, runtime-bundle, history-retention, stream-processing]
     if: needs.check-version.outputs.should_release == 'true'
     uses: yarkivaev/npm-workflows/.github/workflows/tag.yml@main
     with:

@@ -1,12 +1,12 @@
 import historyPg, { historyProtocol } from '../pg/history.js';
 import historyObservations from './historyObservations.js';
 import historyRetention from './historyRetention.js';
-import { assertSources } from './historySourceIdentity.js';
+import { assertSources, retentionScopes } from './historySourceIdentity.js';
 import { micros } from './rowBinary.js';
 
 export const clickhouseHistoryComment = `scada.local-history:${historyProtocol}`;
 
-async function checkStorage(client, connection) {
+async function checkStorage(client, connection, postgresMachines) {
     const result = await client.query({
         query: "SELECT create_table_query,comment FROM system.tables WHERE database='scada' AND name='metrics'",
         format: 'JSONEachRow'
@@ -20,7 +20,9 @@ async function checkStorage(client, connection) {
     await connection.query('SELECT 1 FROM history_corrections LIMIT 0');
     await connection.query('SELECT 1 FROM history_staged_checkpoints LIMIT 0');
     await connection.query('SELECT 1 FROM history_retention LIMIT 0');
+    if (postgresMachines) { return retentionScopes(connection, postgresMachines); }
     await assertSources(connection);
+    return null;
 }
 
 async function historyWatermark(pool, observations) {
@@ -34,8 +36,18 @@ async function historyWatermark(pool, observations) {
     return { observationMs: Math.min(...times), segmentEndMs: Number(segments.rows[0].ms) };
 }
 
-/** ClickHouse raw observations with transactional PostgreSQL correction and retention. */
-export default function clickhouseLocalHistory(client, pool, { retentionDays = 30, now = Date.now, processorProperties = [], workPolicy } = {}) {
+/** ClickHouse raw observations with transactional PostgreSQL correction.
+ * postgresMachines opts maintenance into pruning named legacy PostgreSQL history alongside ClickHouse.
+ * It does not change the history reads, writes, or registration protocol.
+ */
+export default function clickhouseLocalHistory(client, pool, { retentionDays = 30, now = Date.now, processorProperties = [],
+    workPolicy, postgresMachines } = {}) {
+    if (postgresMachines !== undefined && (!Array.isArray(postgresMachines) || !postgresMachines.length
+        || postgresMachines.some((machine) => { return typeof machine !== 'string' || !machine.trim(); })
+        || new Set(postgresMachines).size !== postgresMachines.length)) {
+        throw new TypeError('Mixed retention requires a distinct list of PostgreSQL machines');
+    }
+    const mixed = postgresMachines && [...postgresMachines];
     function observations(connection) { return historyObservations(client, connection, { now }); }
     function ready(connection = pool) { return checkStorage(client, connection); }
     const history = historyPg(pool, {
@@ -46,7 +58,8 @@ export default function clickhouseLocalHistory(client, pool, { retentionDays = 3
         ...history, ready,
         latestObservation(machine) { return observations(pool).latestObservation(machine); },
         watermark() { return historyWatermark(pool, observations); },
-        purge() { return historyRetention(client, pool, { retentionDays, now, ready }); },
+        purge() { return historyRetention(client, pool, { retentionDays, now,
+            ready: mixed ? (connection) => { return checkStorage(client, connection, mixed); } : ready }); },
         async configure(...args) { await ready(); return history.configure(...args); }
     };
 }

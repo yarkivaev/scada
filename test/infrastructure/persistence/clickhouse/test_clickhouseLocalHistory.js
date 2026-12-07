@@ -3,10 +3,10 @@ import * as scada from '@yarkivaev/scada';
 
 const coordinated = { create_table_query: 'CREATE TABLE scada.metrics', comment: 'scada.local-history:stateful-correction-v1' };
 
-function clickhouse(table, command = async () => {}) {
+function clickhouse(table, command = async () => {}, anchors = []) {
     return {
         async query({ query }) {
-            const rows = query.includes('system.tables') ? [table] : [];
+            const rows = query.includes('system.tables') ? [table] : anchors;
             return { async json() { return rows; } };
         },
         command
@@ -49,5 +49,39 @@ describe('ClickHouse local history', function () {
         const history = scada.clickhouseLocalHistory(storage, pool);
         assert.deepEqual(await history.purge(), { retainedFrom: 123456790, checkpointsRemoved: 2 });
         assert.deepEqual(mutations, [123456789, 'committed', 'pruned', 'committed']);
+    });
+
+    it('runs opt-in mixed retention without passing PostgreSQL coordinates to ClickHouse', async function () {
+        const statements = [];
+        const commands = [];
+        function result(rows = [], rowCount = rows.length) { return { rows, rowCount }; }
+        const pool = {
+            async connect() {
+                return {
+                    async query(sql, values) {
+                        statements.push({ sql, values });
+                        if (sql.includes('SELECT t.machine,t.topic,s.source_id,s.time_scale')) {
+                            return result([
+                                { machine: 'kiln-a', topic: 'kiln/input', source_id: null, time_scale: null },
+                                { machine: 'line-b', topic: 'line/input', source_id: 'local-clickhouse-raw-v1', time_scale: 1000 }
+                            ]);
+                        }
+                        if (sql.startsWith('SELECT least')) { return result([{ fence: '123456789' }]); }
+                        if (sql.startsWith('INSERT INTO history_retention')) { return result([{ retained_from: '123456789' }]); }
+                        if (sql.startsWith('DELETE FROM history_observations')) { return result([], 1); }
+                        if (sql.startsWith('WITH ranked')) { return result([], 2); }
+                        return result();
+                    },
+                    release() {}
+                };
+            }
+        };
+        const storage = clickhouse(coordinated, async (command) => { commands.push(command); }, [{ topic: 'line/input', time: '12345' }]);
+        const history = scada.clickhouseLocalHistory(storage, pool, { postgresMachines: ['kiln-a'] });
+        assert.deepEqual(await history.purge(), { retainedFrom: 123456789, checkpointsRemoved: 2, postgresObservationsRemoved: 1 });
+        assert.deepEqual(commands[0].query_params.topics, ['line/input']);
+        assert.match(commands[0].query, /topic IN/u);
+        assert.deepEqual(statements.find(({ sql }) => { return sql.startsWith('SELECT least'); }).values[1], ['line-b']);
+        assert.deepEqual(statements.find(({ sql }) => { return sql.startsWith('DELETE FROM history_observations'); }).values[1], ['kiln-a']);
     });
 });
