@@ -17,6 +17,15 @@ function pagination(data) {
     return data;
 }
 
+function queueLimit(row) {
+    const effective = row.effective_policy_definition ?? {};
+    const bytes = [row.arguments?.['x-max-length-bytes'], effective['max-length-bytes']]
+        .filter((value) => { return Number.isSafeInteger(value) && value > 0; });
+    const overflow = [row.arguments?.['x-overflow'], effective.overflow].filter(Boolean);
+    return { ...(bytes.length && { maxBytes: Math.min(...bytes) }),
+        ...(overflow.length && overflow.every((mode) => { return mode === overflow[0]; }) && { overflow: overflow[0] }) };
+}
+
 function reading(row, links, consumers, nodes, ownerTags) {
     const stats = row.message_stats;
     const owners = Object.entries(ownerTags).filter(([, identity]) => {
@@ -28,7 +37,8 @@ function reading(row, links, consumers, nodes, ownerTags) {
     return {
         name: row.name, ready: row.messages_ready, unacked: row.messages_unacknowledged, consumers: row.consumers,
         bytes: row.message_bytes, inbound: links.filter(({ queue }) => { return queue === row.name; }).length,
-        published: stats?.publish, acknowledged: stats?.ack, generation: row.node, uptimeMs: nodes.get(row.node), owners
+        published: stats?.publish, acknowledged: stats?.ack, generation: row.node, uptimeMs: nodes.get(row.node), owners,
+        ...queueLimit(row)
     };
 }
 

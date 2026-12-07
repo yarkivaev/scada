@@ -40,6 +40,9 @@ function trend(current, history, minimum, windowMs) {
 }
 
 function reserve(contract, row) {
+    if (contract.maxBytes !== undefined && (row.maxBytes !== contract.maxBytes || row.overflow !== 'reject-publish')) {
+        return { state: 'unknown', reason: 'reserve-policy-unverified' };
+    }
     const limits = [[contract.maxBytes, row.bytes], [contract.maxAgeMs, row.oldestAgeMs]];
     if (limits.some(([limit, value]) => { return limit !== undefined && value >= limit; })) {
         return { state: 'degraded', reason: 'reserve-limit' };

@@ -40,6 +40,14 @@ describe('queue health', () => {
         assert.equal(result.reason, 'backlog-growing');
     });
 
+    it('requires an actual storage bound before calling a reserve healthy', async () => {
+        const reserve = { ...contract, type: 'reserve', maxBytes: 4096, recovery: 'replay the protected replica' };
+        const unbounded = { ...readings, bytes: 2048, consumers: 0 };
+        assert.equal((await check(unbounded, [], { contracts: [reserve] })).reason, 'reserve-policy-unverified');
+        assert.equal((await check({ ...unbounded, maxBytes: 4096, overflow: 'reject-publish' }, [], { contracts: [reserve] })).state, 'reserve');
+        assert.equal((await check({ ...unbounded, maxBytes: 4096, overflow: 'drop-head' }, [], { contracts: [reserve] })).state, 'unknown');
+    });
+
     it('requires a shovel to lead to a verified downstream consumer', async () => {
         const { default: assess } = await import('../../../src/application/control/queueHealth.js');
         const target = { ...contract, node: 'hub' };
