@@ -35,6 +35,7 @@ const privilegedOnly = new Set([
     'E0022__history_replica_outbox_grants.sql',
     'E0024__timeline_replica_origin_grants.sql',
     'E0026__history_processor_properties_grants.sql',
+    'E0028__processor_output_generation.sql',
     'E0030__classifier_late_input_grants.sql',
     'E0032__classifier_observation_journal_grants.sql'
 ]);
