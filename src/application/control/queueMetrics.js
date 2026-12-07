@@ -20,11 +20,11 @@ function scopeMetrics(scope, queues) {
     ];
 }
 
-export default function queueMetrics({ scopes, queues }) {
+export default function queueMetrics({ scopes, queues, witnessAvailable }) {
     const local = scopes.flatMap((scope) => { return scopeMetrics(scope, queues); });
     const health = queues.filter(({ contract }) => { return Array.isArray(contract.bindings); }).map(({ contract, state, reason }) => {
         const { node, vhost, queue } = contract;
         return line('scada_queue_health', { node, vhost, queue, state, reason: reason ?? 'none' }, 1);
     });
-    return [...local, ...health, ''].join('\n');
+    return [`scada_queue_assignment_witness_available ${Number(witnessAvailable === true)}`, ...local, ...health, ''].join('\n');
 }
