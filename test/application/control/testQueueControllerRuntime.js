@@ -27,4 +27,17 @@ describe('queue controller runtime wiring', () => {
         await assert.rejects(runtime.execute({ action: 'mode', mode: 'autonomous' }, { actor: 'ops', role: 'admin' }), /forbidden/u);
         assert.ok(requests.every(([, request]) => {return request.success?.every(({ request_range: range }) => {return range}) ?? true}));
     });
+    it('rejects mutation rules that lack declared owners or exact protected binding contracts', async () => {
+        const { default: queueControl } = await import('../../../src/application/control/queueControl.js');
+        const old = { source: 'feed', queue: 'old', key: 'machine.#' };
+        const replacement = { ...old, queue: 'new' };
+        const row = { node: 'edge', vhost: '/' };
+        const config = { ...row, statePrefix: '/queue-control/edge', revisionKeys: ['/plant/catalog'],
+            brokers: [{ ...row, url: 'http://rabbit.example' }], prometheus: { url: 'https://prometheus.example' },
+            rules: [{ id: 'retire', binding: old, replacement }],
+            contracts: [{ ...row, queue: 'old', type: 'unclassified', bindings: [old] },
+                { ...row, queue: 'new', type: 'consumer', owner: 'writer', bindings: [replacement] }] };
+        const dependencies = { call() {}, connect() { return {}; } };
+        assert.throws(() => { queueControl(config, dependencies); }, /binding contracts/u);
+    });
 });

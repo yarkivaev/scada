@@ -1,5 +1,6 @@
 import { clientFromEnv } from './controlClient.js';
 import queueStore from './queueStore.js';
+import { matches } from './queueActionPlan.js';
 import queueMonitor from './queueMonitor.js';
 import queueOperations from './queueOperations.js';
 import queueCommands from './queueCommands.js';
@@ -21,6 +22,22 @@ function validate({ brokers, revisionKeys, contracts, rules, prometheus }) {
     }
 }
 
+function declared(contracts, config, binding, types) {
+    return binding && contracts.some((contract) => {
+        return sameScope(contract, config) && contract.queue === binding.queue && types.includes(contract.type) && contract.owner
+            && contract.bindings?.some((link) => { return matches({ ...link, queue: contract.queue }, binding); });
+    });
+}
+
+function validateRules(config, rules) {
+    const { contracts } = config;
+    if (!rules.every(({ binding, replacement }) => {
+        return declared(contracts, config, binding, ['consumer']) && declared(contracts, config, replacement, ['consumer', 'shovel']);
+    })) {
+        throw new Error('Queue action rules need declared owners and exact binding contracts');
+    }
+}
+
 function passwordFor(broker, env) {
     const password = broker.passwordEnv && env[broker.passwordEnv];
     if (broker.passwordEnv && !password) { throw new Error('Queue broker credential unavailable'); }
@@ -38,6 +55,7 @@ function monitoring(config, env, clock) {
 export default function queueControl(config, { env = process.env, call, connect = rabbitmqQueueAccess, clock = Date.now } = {}) {
     const { node, vhost, statePrefix, brokers, revisionKeys, contracts, rules = [], prometheus, healthOptions, allowWrites = false } = config;
     validate({ brokers, revisionKeys, contracts, rules, prometheus });
+    validateRules(config, rules);
     const store = queueStore(call ?? clientFromEnv(env, 'QUEUE_ETCD'), statePrefix);
     const samples = brokers.map((broker) => {
         const write = allowWrites === true && sameScope(broker, config);
