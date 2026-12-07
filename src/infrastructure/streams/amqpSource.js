@@ -8,6 +8,10 @@ function capacity(options) {
     ['prefetch', 'maxMessageBytes', 'maxPendingBytes'].forEach((name) => {
         if (!Number.isSafeInteger(settings[name]) || settings[name] < 1) { throw new TypeError(`${name} must be a positive safe integer`); }
     });
+    const { consumerTag } = settings;
+    if (consumerTag !== undefined && (typeof consumerTag !== 'string' || !consumerTag.trim() || Buffer.byteLength(consumerTag) > 255)) {
+        throw new TypeError('AMQP consumer tag must be a nonempty short string');
+    }
     return settings;
 }
 
@@ -103,7 +107,10 @@ export default function amqpSource(url, queue, collector, options = {}) {
             return !live.closed && state.session.active() && state.session.generation() === generation;
         } };
         const name = await topology(channel, queue, settings);
-        const result = await channel.consume(name, trackedConsume(channel, collector, config, pending), { noAck: false, ...(settings.exclusive ? { exclusive: true } : {}) });
+        const result = await channel.consume(name, trackedConsume(channel, collector, config, pending), {
+            noAck: false, ...(settings.exclusive ? { exclusive: true } : {}),
+            ...(settings.consumerTag && { consumerTag: settings.consumerTag })
+        });
         return result.consumerTag;
     }, { ...settings, drain() { return Promise.all([...pending]); } });
     state.session = session;

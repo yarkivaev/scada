@@ -118,6 +118,9 @@ spec:
             {{- . | nindent 12 }}
             {{- end }}
             - {name: AMQP_METRICS_QUEUE, value: {{ $telemetry.queue | quote }}}
+            {{- with $telemetry.consumerTag }}
+            - {name: AMQP_CONSUMER_TAG, value: {{ . | quote }}}
+            {{- end }}
             - {name: CLICKHOUSE_URL, value: {{ printf "http://%s:8123" .databaseName | quote }}}
             - name: CLICKHOUSE_USER
               valueFrom:

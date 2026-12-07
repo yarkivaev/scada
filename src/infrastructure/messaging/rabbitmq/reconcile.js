@@ -51,8 +51,15 @@ function bindingPath(path, item) {
     return `${path}/e/${encodeURIComponent(item.source)}/${kind}/${encodeURIComponent(item.destination)}`;
 }
 
-async function bindings(api, path, desired, ownsBinding) {
-    const current = await api('GET', path);
+export function withoutDelegatedBindings(rows, delegated = []) {
+    return rows.filter((binding) => {
+        return !delegated.some((row) => { return same(identity(row), identity(binding)); });
+    });
+}
+
+async function bindings(api, path, expected, { ownsBinding, delegatedBindings }) {
+    const current = withoutDelegatedBindings(await api('GET', path), delegatedBindings);
+    const desired = withoutDelegatedBindings(expected, delegatedBindings);
     function includes(rows, item) {
         return rows.some((row) => { return same(identity(row), identity(item)); });
     }
@@ -108,7 +115,7 @@ async function reconcileShovels(api, path, desired, owns) {
 
 /** Apply only topology belonging to the selected virtual host. Users and permissions are bootstrap data. */
 export default async function reconcileRabbitmq(desired, options) {
-    const { vhost, ownsBinding, ownsShovel } = options;
+    const { vhost, ownsShovel } = options;
     if (!vhost) { throw new Error('a virtual host is required'); }
     const api = apiAt(options);
     const host = encodeURIComponent(vhost);
@@ -119,7 +126,7 @@ export default async function reconcileRabbitmq(desired, options) {
     }
     const exchanges = await declare(api, `exchanges/${host}`, desired.exchanges);
     const queues = await declare(api, `queues/${host}`, desired.queues);
-    const links = await bindings(api, `bindings/${host}`, desired.bindings, ownsBinding);
+    const links = await bindings(api, `bindings/${host}`, desired.bindings, options);
     const parameters = await reconcileShovels(api, `parameters/shovel/${host}`, desired.parameters, ownsShovel);
     return exchanges + queues + links + parameters;
 }

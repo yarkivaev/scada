@@ -14,3 +14,4 @@ export { fromPool as replicaWatermarkFromPool, watermark as replicaWatermark, wa
 export { default as segmentAdmit, grantedEpoch } from './segmentAdmit.js';
 export { default as configuredBrokerReconciliation } from './configuredBrokerReconciliation.js';
 export { default as replicaHistoryStore } from './replicaHistoryStore.js';
+export { default as compileQueueContracts } from './queueContracts.js';

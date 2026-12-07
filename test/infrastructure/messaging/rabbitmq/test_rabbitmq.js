@@ -96,6 +96,16 @@ describe('RabbitMQ durable definitions and management reconciliation', function(
         assert.deepEqual(state.policies.map(({ name }) => { return name; }), ['external-policy', 'link']);
         assert.equal(await reconcileRabbitmqTopology(topology, managed), 0);
     });
+    it('leaves controller-managed bindings alone whether present or absent', async function() {
+        const delegated = [
+            { source: 'events', destination: 'inbox', routing_key: 'local', arguments: {} },
+            { source: 'events', destination: 'delivery', routing_key: 'obsolete', arguments: {} }
+        ];
+        await reconcileRabbitmq(desired, { ...options, delegatedBindings: delegated });
+        assert.ok(state.bindings.some(({ properties_key: key }) => { return key === 'stale/#'; }));
+        assert.ok(!state.bindings.some(({ destination }) => { return destination === 'inbox'; }));
+        assert.ok(state.bindings.some(({ routing_key: key, destination_type: type }) => { return key === 'shared.*' && type === 'queue'; }));
+    });
     it('performs no deletions without a declared ownership policy', async function() {
         const connection = { ...options, ownsBinding: undefined, ownsShovel: undefined };
         await reconcileRabbitmq(desired, connection);

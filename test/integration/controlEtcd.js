@@ -25,3 +25,6 @@ assert.deepEqual(await registry.list(), [{ id: 'sample', record }]);
 process.stdout.write('etcd create-only JSON reservation preserves the winning value\n');
 
 await import('./controlEtcdAuth.js');
+
+const { default: queueControlContainer } = await import('./queueControlContainer.js');
+await queueControlContainer(call);
