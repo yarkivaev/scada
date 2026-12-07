@@ -50,8 +50,9 @@ describe('Mixed history retention', function () {
         await pool.query("INSERT INTO history_sources(machine,source_id,time_scale) VALUES('caster-b','local-clickhouse-raw-v1',1000)");
         await pool.query(`INSERT INTO history_observations(machine,channel,time_ms,event_id,value) VALUES
             ('furnace-a','power',$1,'old',1),('furnace-a','power',$2,'anchor',2),('furnace-a','power',$3,'recent',3),
-            ('furnace-held','power',$1,'held-old',1),('furnace-held','power',$2,'held-anchor',2)`, [first, anchor, fresh]);
-        await pool.query("INSERT INTO history_work(id,machine,from_ms,until_ms) VALUES(gen_random_uuid(),'furnace-held',$1,$2)", [first, anchor]);
+            ('furnace-held','power',$1,'held-old',1),('furnace-held','power',$2,'held-anchor',2),
+            ('furnace-held','power',$4,'held-predecessor',3)`, [first, anchor, fresh, first + 2 * day / 24]);
+        await pool.query("INSERT INTO history_work(id,machine,from_ms,until_ms) VALUES(gen_random_uuid(),'furnace-held',$1,$1)", [first + 1.5 * day]);
         await client.insert({ table: 'scada.metrics', format: 'JSONEachRow', values: [
             { topic: 'caster/diameter', ts: timestamp(first), value: 1 },
             { topic: 'caster/diameter', ts: timestamp(anchor), value: 2 },
@@ -67,7 +68,7 @@ describe('Mixed history retention', function () {
         assert.equal(result.retainedFrom, (now - day) * 1000);
         assert.equal(result.postgresObservationsRemoved, 1);
         const observations = await pool.query('SELECT event_id FROM history_observations ORDER BY event_id');
-        assert.deepEqual(observations.rows.map((row) => { return row.event_id; }), ['anchor', 'held-anchor', 'held-old', 'recent']);
+        assert.deepEqual(observations.rows.map((row) => { return row.event_id; }), ['anchor', 'held-anchor', 'held-old', 'held-predecessor', 'recent']);
         const raw = await client.query({ query: 'SELECT topic,value FROM scada.metrics ORDER BY topic,value', format: 'JSONEachRow' });
         assert.deepEqual(await raw.json(), [
             { topic: 'caster/diameter', value: 2 }, { topic: 'caster/diameter', value: 3 }, { topic: 'unknown/topic', value: 4 }
