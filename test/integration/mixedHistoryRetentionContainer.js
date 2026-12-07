@@ -12,9 +12,9 @@ describe('Mixed history retention', function () {
     let pool;
     let client;
     const day = 86400000;
-    const now = Date.UTC(2026, 0, 10);
-    const first = now - 4 * day;
-    const anchor = now - 3 * day;
+    const now = Date.now();
+    const first = now - 5 * day;
+    const anchor = now - 4 * day;
     const fresh = now - 1000;
     const timestamp = (value) => { return new Date(value).toISOString().replace('T', ' ').slice(0, -1); };
 
@@ -29,7 +29,7 @@ describe('Mixed history retention', function () {
         client = createClient({ url: `http://${clickhouse.getHost()}:${clickhouse.getMappedPort(8123)}` });
         for (const migration of ['V0001__baseline', 'E0001__edge_metrics', 'E0006__historical_telemetry',
             'E0009__history_continuation', 'E0010__history_admissions', 'E0011__history_classifier_checkpoints',
-            'E0013__history_staged_corrections', 'E0015__history_retention_frontier']) {
+            'E0013__history_staged_corrections', 'E0015__history_retention_frontier', 'E0027__metric_claim_trigger']) {
             // Migrations depend on preceding DDL.
             // eslint-disable-next-line no-await-in-loop
             await pool.query(await readFile(new URL(`../../db/migrations/${migration}.sql`, import.meta.url), 'utf8'));
@@ -45,8 +45,8 @@ describe('Mixed history retention', function () {
     });
 
     it('keeps independent clocks and protects unmanaged ClickHouse data and PostgreSQL work', async function () {
-        await pool.query(`INSERT INTO history_topics(machine,topic,channel) VALUES
-            ('furnace-a','furnace/power','power'),('furnace-held','held/power','power'),('caster-b','caster/diameter','diameter')`);
+        await pool.query(`INSERT INTO history_topics(machine,topic,channel,retention_days) VALUES
+            ('furnace-a','furnace/power','power',1),('furnace-held','held/power','power',1),('caster-b','caster/diameter','diameter',1)`);
         await pool.query("INSERT INTO history_sources(machine,source_id,time_scale) VALUES('caster-b','local-clickhouse-raw-v1',1000)");
         await pool.query(`INSERT INTO history_observations(machine,channel,time_ms,event_id,value) VALUES
             ('furnace-a','power',$1,'old',1),('furnace-a','power',$2,'anchor',2),('furnace-a','power',$3,'recent',3),
@@ -72,5 +72,27 @@ describe('Mixed history retention', function () {
         assert.deepEqual(await raw.json(), [
             { topic: 'caster/diameter', value: 2 }, { topic: 'caster/diameter', value: 3 }, { topic: 'unknown/topic', value: 4 }
         ]);
+    });
+
+    it('defers PostgreSQL pruning while the claim-preserving trigger has uncommitted work', async function () {
+        await pool.query('DROP TRIGGER metrics_history ON metrics');
+        await pool.query('CREATE TRIGGER metrics_history AFTER INSERT ON metrics FOR EACH ROW EXECUTE FUNCTION history_from_metric_claim()');
+        await pool.query(`INSERT INTO history_observations(machine,channel,time_ms,event_id,value)
+            VALUES('furnace-a','power',$1,'concurrent-old',1)`, [first]);
+        const writer = await pool.connect();
+        const store = clickhouseLocalHistory(client, pool, {
+            now: () => { return now; }, retentionDays: 1, postgresMachines: ['furnace-a', 'furnace-held']
+        });
+        try {
+            await writer.query('BEGIN');
+            await writer.query("INSERT INTO metrics(topic,ts,value) VALUES('furnace/power',now(),10)");
+            assert.equal((await writer.query("SELECT id FROM history_work WHERE machine='furnace-a'")).rowCount, 1);
+            assert.equal((await store.purge()).postgresRetentionDeferred, 'concurrent history work');
+            assert.equal((await pool.query("SELECT 1 FROM history_observations WHERE event_id='concurrent-old'")).rowCount, 1);
+        } finally {
+            await writer.query('ROLLBACK');
+            writer.release();
+        }
+        assert.equal((await store.purge()).postgresObservationsRemoved, 1);
     });
 });

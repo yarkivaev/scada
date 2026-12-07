@@ -1,17 +1,19 @@
 import historyPg, { historyProtocol } from '../pg/history.js';
 import historyObservations from './historyObservations.js';
-import historyRetention from './historyRetention.js';
+import historyRetention, { rawOperation } from './historyRetention.js';
 import { assertSources, retentionScopes } from './historySourceIdentity.js';
 import { micros } from './rowBinary.js';
 
 export const clickhouseHistoryComment = `scada.local-history:${historyProtocol}`;
 
 async function checkStorage(client, connection, postgresMachines) {
-    const result = await client.query({
-        query: "SELECT create_table_query,comment FROM system.tables WHERE database='scada' AND name='metrics'",
-        format: 'JSONEachRow'
-    });
-    const rows = await result.json();
+    const rows = await rawOperation(async (options) => {
+        const result = await client.query({
+            query: "SELECT create_table_query,comment FROM system.tables WHERE database='scada' AND name='metrics'",
+            format: 'JSONEachRow', ...options
+        });
+        return result.json();
+    }, postgresMachines);
     if (rows.length !== 1 || rows[0].comment !== clickhouseHistoryComment || /\bTTL\b/u.test(rows[0].create_table_query)) {
         throw new Error('Local history requires coordinated retention without autonomous ClickHouse TTL');
     }

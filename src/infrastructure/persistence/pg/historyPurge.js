@@ -10,12 +10,26 @@ const expired = `o.time_ms < $1
                 AND newer.channel=o.channel AND newer.time_ms>o.time_ms AND newer.time_ms<$1)`;
 
 /** Prune the selected PostgreSQL machines under the caller's history locks. */
-export async function purgePostgresObservations(pool, cutoff, machines) {
-    const result = await pool.query(`DELETE FROM history_observations WHERE ctid IN (
-        SELECT o.ctid FROM history_observations o WHERE o.machine=ANY($2) AND ${expired}
-        ORDER BY o.machine,o.time_ms LIMIT 5000
-    )`, [cutoff, machines]);
-    return result.rowCount;
+export async function purgePostgresObservations(pool, cutoff, machines, now) {
+    const { rows } = await pool.query('SELECT max(retention_days) AS days FROM history_topics WHERE machine=ANY($1)', [machines]);
+    const retainedDays = rows[0]?.days ?? 0;
+    // Claims admitted after this maintenance can use two one-day context windows.
+    const horizon = Math.min(cutoff, now - retainedDays * 86400000) - 2 * 86400000;
+    await pool.query('SAVEPOINT scoped_postgres_retention');
+    try {
+        // Claim-preserving metric triggers insert work without a machine advisory lock.
+        await pool.query('LOCK TABLE history_work IN SHARE MODE NOWAIT');
+        await pool.query("SET LOCAL lock_timeout = '500ms'");
+        const result = await pool.query(`DELETE FROM history_observations WHERE ctid IN (
+            SELECT o.ctid FROM history_observations o WHERE o.machine=ANY($2) AND ${expired}
+            ORDER BY o.machine,o.time_ms LIMIT 5000
+        )`, [horizon, machines]);
+        return result.rowCount;
+    } catch (error) {
+        if (error.code !== '55P03') { throw error; }
+        await pool.query('ROLLBACK TO SAVEPOINT scoped_postgres_retention');
+        return null;
+    }
 }
 
 export default function historyPurge(pool, cutoff, retentionDays, batch) {
