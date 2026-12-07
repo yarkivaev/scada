@@ -40,6 +40,7 @@ describe('AMQP source and sink integration', function() {
     it('awaits acceptance and restores exactly one consumer and confirmed publishing after broker restart', async function() {
         this.timeout(60000);
         const received = [];
+        const tags = [];
         let release;
         const gate = new Promise((resolve) => { release = resolve; });
         const exchange = 'streams.integration';
@@ -48,8 +49,9 @@ describe('AMQP source and sink integration', function() {
         source = amqpSource(url, queue, { async accept(delivery) {
             const body = delivery.content.toString();
             received.push(body);
+            tags.push(delivery.fields.consumerTag);
             if (body === 'first') { await gate; }
-        } }, { exchanges, bindings: [{ exchange, pattern: 'record' }], prefetch: 1, onError: () => {} });
+        } }, { exchanges, bindings: [{ exchange, pattern: 'record' }], prefetch: 1, consumerTag: 'fixture-telemetry', onError: () => {} });
         sink = amqpSink(url, { exchanges, retryMs: 100, onError: () => {} });
         await source.start();
         await sink.start();
@@ -75,6 +77,7 @@ describe('AMQP source and sink integration', function() {
             await until(() => { return received.length >= 3; });
             await pause(200);
             assert.deepEqual(received, ['first', 'second', 'recovered']);
+            assert.deepEqual(tags, Array(3).fill('fixture-telemetry'));
             assert.equal((await channel.checkQueue(queue)).consumerCount, 1);
         } finally { await probe.close(); }
     });

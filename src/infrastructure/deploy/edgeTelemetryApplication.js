@@ -24,7 +24,8 @@ export default async function edgeTelemetryApplication({ env, config, args }) {
         }),
         createInput: processTelemetryIngest,
         inputOptions: {
-            size: Number(env.BATCH_SIZE || 256), prefetch: Number(env.AMQP_PREFETCH || 512), maxWaitMs: Number(env.BATCH_WAIT_MS || 1000)
+            size: Number(env.BATCH_SIZE || 256), prefetch: Number(env.AMQP_PREFETCH || 512), maxWaitMs: Number(env.BATCH_WAIT_MS || 1000),
+            ...(env.AMQP_CONSUMER_TAG && { consumerTag: env.AMQP_CONSUMER_TAG })
         },
         port: Number(env.TELEMETRY_HEALTH_PORT || 9093)
     });
