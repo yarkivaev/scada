@@ -4,6 +4,7 @@
 test-fast:
 	npm run lint
 	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
+		test/infrastructure/deploy/test_edgeTelemetryApplication.js \
 		'test/infrastructure/ingest/codecs/test*.js' \
 		test/infrastructure/ingest/sinks/test_alertSink.js \
 		test/infrastructure/ingest/sinks/test_userDecisionSink.js \

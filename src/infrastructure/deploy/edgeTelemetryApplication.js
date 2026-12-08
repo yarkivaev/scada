@@ -8,11 +8,11 @@ function required(env, name) {
 }
 
 /** Start a dedicated reader with an optional history port supplied by an extension. */
-export default async function edgeTelemetryApplication({ env, config, args }) {
+export default async function edgeTelemetryApplication({ env, config, args }, run = edgeTelemetryRuntime) {
     const { history, protocol } = config;
     capabilityExit('telemetry', protocol, args);
     const settings = historySettings(env, protocol);
-    await edgeTelemetryRuntime({
+    await run({
         clickhouse: {
             url: required(env, 'CLICKHOUSE_URL'), username: required(env, 'CLICKHOUSE_USER'), password: required(env, 'CLICKHOUSE_PASSWORD')
         },
@@ -25,6 +25,7 @@ export default async function edgeTelemetryApplication({ env, config, args }) {
         createInput: processTelemetryIngest,
         inputOptions: {
             size: Number(env.BATCH_SIZE || 256), prefetch: Number(env.AMQP_PREFETCH || 512), maxWaitMs: Number(env.BATCH_WAIT_MS || 1000),
+            ...(env.AMQP_PREDECLARED_TOPOLOGY === 'true' && { predeclared: true }),
             ...(env.AMQP_CONSUMER_TAG && { consumerTag: env.AMQP_CONSUMER_TAG })
         },
         port: Number(env.TELEMETRY_HEALTH_PORT || 9093)
