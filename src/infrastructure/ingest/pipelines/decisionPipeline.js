@@ -25,7 +25,7 @@ import userDecisionSink from '../sinks/userDecisionSink.js';
 export default function decisionPipeline(stomp, pool, config) {
     const sink = userDecisionSink(pool);
     const codec = userDecisionCodec(sink);
-    const source = stompSource(stomp, '/exchange/scada.user_decisions', codec,
+    const source = stompSource(stomp, config.decisionsDestination || '/exchange/scada.user_decisions', codec,
         stompOptions(config));
     return {
         health() { return source.health(); },
