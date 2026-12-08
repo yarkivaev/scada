@@ -59,6 +59,25 @@ function processorOutputs(env) {
     };
 }
 
+function pipelineDestinations(env) {
+    const destinations = {
+        segmentsDestination: env.SEGMENTS_STOMP_DESTINATION || segmentsIngestDestination,
+        decisionsDestination: env.DECISIONS_STOMP_DESTINATION,
+        alertsDestination: env.ALERTS_STOMP_DESTINATION
+    };
+    if (env.STOMP_PREDECLARED_TOPOLOGY === 'true') {
+        for (const name of ['SEGMENTS_STOMP_DESTINATION', 'DECISIONS_STOMP_DESTINATION', 'ALERTS_STOMP_DESTINATION']) {
+            if (!/^\/amq\/queue\/[^\s/]+$/u.test(env[name] ?? '')) {
+                throw new Error(`${name} must select a predeclared /amq/queue/ destination`);
+            }
+        }
+        if (new Set(Object.values(destinations)).size !== 3) {
+            throw new Error('Predeclared segment, decision and alert destinations must be distinct');
+        }
+    }
+    return destinations;
+}
+
 export function readDeploymentConfig(env) {
     const root = path.join(appRoot, '../..');
     const prefetch = Number(env.STOMP_PREFETCH || '128');
@@ -100,8 +119,7 @@ export function readDeploymentConfig(env) {
             timeout: parseInt(env.CIRCUIT_TIMEOUT || '60', 10),
             poll: parseInt(env.POLL_INTERVAL || '5', 10),
             segmentWindow: parseInt(env.SEGMENT_WINDOW_SECONDS || '15', 10),
-            segmentsDestination: env.SEGMENTS_STOMP_DESTINATION ||
-                segmentsIngestDestination,
+            ...pipelineDestinations(env),
             login: env.STOMP_LOGIN || 'guest',
             passcode: env.STOMP_PASSCODE || 'guest',
             host: env.STOMP_HOST || '/'
@@ -133,6 +151,17 @@ async function prepareDatabase(cfg, pool) {
     }
 }
 
+function applySegmentPolicy(pipeline, policy, managed, health) {
+    if (managed && policy) {
+        for (const name of ['segmentsDestination', 'decisionsDestination', 'alertsDestination']) {
+            if (Object.hasOwn(policy, name) && policy[name] !== pipeline[name]) {
+                throw new Error('Segment policy cannot override managed STOMP destinations');
+            }
+        }
+    }
+    Object.assign(pipeline, policy, { onFatal(error) { health.fail(error); } });
+}
+
 /**
  * Wires STOMP pipelines, migrations, and state data access from env config.
  * HTTP binding uses edgeApi (metrics, checkpoint, retention).
@@ -143,7 +172,7 @@ async function prepareDatabase(cfg, pool) {
 export default function supervisorSink(env = process.env, options = {}) {
     const cfg = readDeploymentConfig(env);
     const health = ingestHealth(options);
-    Object.assign(cfg.pipeline, options.segmentPolicy, { onFatal(error) { health.fail(error); } });
+    applySegmentPolicy(cfg.pipeline, options.segmentPolicy, env.STOMP_PREDECLARED_TOPOLOGY === 'true', health);
     if (cfg.pipeline.transactions.enabled) { cfg.pipeline.onBatch = segmentBatchStats(cfg.pipeline.transactions.statsIntervalMs); }
     const pool = holdClient(new pg.Pool({ connectionString: cfg.postgres, max: cfg.dbPoolMax }));
     const metricsEnabled = cfg.sinkDbProfile === 'edge';

@@ -109,3 +109,15 @@ describe('supervisorSink migration mode', function() {
         } finally { await sink.pool.end(); }
     });
 });
+
+it('rejects policy overrides of controller-managed queue destinations', () => {
+    const env = {
+        STOMP_PREDECLARED_TOPOLOGY: 'true',
+        SEGMENTS_STOMP_DESTINATION: '/amq/queue/segments',
+        DECISIONS_STOMP_DESTINATION: '/amq/queue/decisions',
+        ALERTS_STOMP_DESTINATION: '/amq/queue/alerts'
+    };
+    assert.throws(() => {
+        supervisorSink(env, { segmentPolicy: { segmentsDestination: '/queue/legacy' } });
+    }, /cannot override managed STOMP destinations/u);
+});
