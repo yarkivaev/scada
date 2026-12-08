@@ -73,6 +73,7 @@ describe('publishSplit wire time', function() {
                 { start: cut, end, tag: '', open: true }
             ], { displayName: 'Елена', id: 7, decidedAt: new Date('2026-10-19T08:00:00.137Z') });
             const body = JSON.parse(broker.bodies[0]);
+            assert.match(body.event_id, /^[0-9a-f-]{36}$/u);
             assert.deepStrictEqual(body.splits.map((piece) => {
                 return [piece.start, piece.end];
             }), [

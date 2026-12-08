@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { phaseReferenceWire } from '../../../domain/segment/phaseReference.js';
 import { stompSend } from '../../streams/index.js';
 import userDecisionBody from './userDecisionBody.js';
@@ -48,12 +49,12 @@ export default function userDecisions(config) {
          * @param {object} audit - id, displayName, decidedAt
          */
         async publish(machine, start, tags, properties, audit) {
-            const body = userDecisionBody(machine, start, tags, properties, audit);
+            const body = { ...userDecisionBody(machine, start, tags, properties, audit), event_id: randomUUID() };
             if (audit.phase) { body.phase = phaseReferenceWire(audit.phase); }
             await stompSend(config.stompUrl, destination, body, stompOptions);
         },
         async publishSplit(machine, start, splits, audit) {
-            const body = userDecisionBody(machine, start, [], {}, audit);
+            const body = { ...userDecisionBody(machine, start, [], {}, audit), event_id: randomUUID() };
             body.splits = (splits || []).map(splitWire);
             await stompSend(config.stompUrl, destination, body, stompOptions);
         }

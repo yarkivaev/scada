@@ -21,7 +21,9 @@ function stompFromEnv(env) {
         login: env.STOMP_LOGIN || 'guest',
         passcode: env.STOMP_PASSCODE || 'guest',
         host: env.STOMP_HOST || '/',
-        operatorUser: env.HMI_OPERATOR_USER
+        operatorUser: env.HMI_OPERATOR_USER,
+        predeclared: env.SITE_STOMP_PREDECLARED_TOPOLOGY === 'true',
+        timelineDestination: env.SITE_TIMELINE_STOMP_DESTINATION
     };
 }
 

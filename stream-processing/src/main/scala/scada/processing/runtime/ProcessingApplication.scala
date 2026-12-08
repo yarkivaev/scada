@@ -83,8 +83,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
           ProcessingApplication.keepRunning(task, report, 2.seconds)
         if !config.leaseHeld || tasks.isEmpty then IO.never
         else
-          val decisions = ProcessingApplication.keepRunning(decisionStream(config, segments, owners), error =>
-            Logger[IO].error(error)("Retrying operator decisions subscription"), 2.seconds)
+          val decisions = decisionStream(config, segments, owners, resilient = true)
           Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisions).compile.drain
 
   private def legacyLive(config: AppConfig): IO[Unit] =
@@ -278,18 +277,30 @@ final class ProcessingApplication(profile: RuntimeProfile):
       case _: IllegalArgumentException => IO.unit
       case error => IO.raiseError(error)
 
-  private def decisionStream(config: AppConfig, segments: CoreSegments[IO], owners: Ref[IO, Map[String, Long]])
+  private def decisionStream(config: AppConfig, segments: CoreSegments[IO], owners: Ref[IO, Map[String, Long]],
+      resilient: Boolean = false)
       : Stream[IO, Unit] =
     if !config.leaseHeld then Stream.empty
     else
       val byMachine = config.machines.map(m => m.id -> m).toMap
-      StompDecisions(config.connectivity.rabbitmq).subscribe.evalMap: decision =>
+      val source = StompDecisions(config.connectivity.rabbitmq)
+      val apply = source.consume: decision =>
         val target = decision.machineId.flatMap(byMachine.get)
         target.filter(_.mode.isEmpty).fold(IO.unit): machine =>
-          owners.get.flatMap(current =>
-            IO.whenA(config.leaseUrl.isEmpty || current.contains(machine.id.raw))(heed(decision, segments, machine.tags)))
+          owners.get.flatMap: current =>
+            ProcessingApplication.applyOwnedDecision(
+              config.leaseUrl.isEmpty || current.contains(machine.id.raw), source.predeclared, machine.id.raw
+            )(heed(decision, segments, machine.tags))
+      if resilient || source.predeclared then
+        ProcessingApplication.keepRunning(apply, error =>
+          Logger[IO].error(error)("Retrying operator decisions subscription"), 2.seconds)
+      else apply
 
 private[runtime] object ProcessingApplication:
+  def applyOwnedDecision(owned: Boolean, predeclared: Boolean, machine: String)(write: => IO[Unit]): IO[Unit] =
+    if owned then write
+    else IO.raiseWhen(predeclared)(IllegalStateException(s"No active decision writer for $machine"))
+
   def keepRunning[A](task: Stream[IO, A], report: Throwable => IO[Unit], delay: FiniteDuration): Stream[IO, A] =
     task.handleErrorWith(error =>
       Stream.exec(report(error) *> IO.sleep(delay)) ++ keepRunning(task, report, delay))

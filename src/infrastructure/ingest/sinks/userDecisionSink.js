@@ -1,5 +1,6 @@
 import processingErrorLog from '../processingErrorLog.js';
-import { applyDecision } from './decisionSegment.js';
+import applyBrokerEvent from './brokerEventReceipt.js';
+import { applyDecision, applyDecisionWithClient } from './decisionSegment.js';
 
 /**
  * Sink for operator decisions from the user_decisions queue.
@@ -27,26 +28,29 @@ export default function userDecisionSink(pool) {
          *
          * @param {object} record - machine, startTime, username, operatorId, decidedAt, payload
          */
-        async accept({ machine, startTime, username, operatorId, decidedAt, payload }) {
+        async accept({ machine, startTime, username, operatorId, decidedAt, payload, event }) {
             const context = { machine, startTime, username, operatorId, decidedAt, payload };
-            try {
-                await applyDecision(pool, machine, startTime, payload);
-            } catch (error) {
-                if (!(error instanceof RangeError)) {
+            await applyBrokerEvent(pool, { stream: 'decisions', machine, event }, async (runner) => {
+                try {
+                    const apply = event ? applyDecisionWithClient : applyDecision;
+                    await apply(runner, machine, startTime, payload);
+                } catch (error) {
+                    if (!(error instanceof RangeError)) {
+                        processingErrorLog('decision_sink_insert', error, context);
+                        throw error;
+                    }
+                    processingErrorLog('decision_sink_refused', error, context);
+                }
+                try {
+                    await runner.query(
+                        'INSERT INTO user_decisions (machine, start_time, username, operator_id, decided_at, payload) VALUES ($1, $2, $3, $4, $5, $6)',
+                        [machine, startTime, username, operatorId ?? null, decidedAt, payload]
+                    );
+                } catch (error) {
                     processingErrorLog('decision_sink_insert', error, context);
                     throw error;
                 }
-                processingErrorLog('decision_sink_refused', error, context);
-            }
-            try {
-                await pool.query(
-                    'INSERT INTO user_decisions (machine, start_time, username, operator_id, decided_at, payload) VALUES ($1, $2, $3, $4, $5, $6)',
-                    [machine, startTime, username, operatorId ?? null, decidedAt, payload]
-                );
-            } catch (error) {
-                processingErrorLog('decision_sink_insert', error, context);
-                throw error;
-            }
+            });
         }
     };
 }
