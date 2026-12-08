@@ -40,13 +40,26 @@ function timelineBusesInPlant(p) {
  */
 export const timelineSegmentDestination = '/exchange/scada.segments/#';
 
+export function siteSubscriptionDestinations(stomp) {
+    const destinations = {
+        timelineDestination: stomp.timelineDestination || timelineSegmentDestination,
+        alertDestination: stomp.predeclared ? null : '/exchange/scada.alerts'
+    };
+    if (stomp.predeclared) {
+        if (!/^\/amq\/queue\/[^\s/]+$/u.test(destinations.timelineDestination)) {
+            throw new Error('Site STOMP subscriptions require a predeclared /amq/queue/ destination');
+        }
+    }
+    return destinations;
+}
+
 function wireTimelineSegments(stomp, plant) {
     const buses = timelineBusesInPlant(plant);
     if (Object.keys(buses).length === 0) { return undefined; }
     const pool = postgresPool({});
     const changes = pool && watchPhaseChanges(pool,buses);
     const broker = stomp?.url && stompTimelineSegments(
-        stompCollectorFactory(stomp.url,timelineSegmentDestination,{login:stomp.login,passcode:stomp.passcode,host:stomp.host}),
+        stompCollectorFactory(stomp.url,stomp.timelineDestination,{login:stomp.login,passcode:stomp.passcode,host:stomp.host}),
         gateTimelineBuses(buses,pool)
     );
     if (!changes && !broker) { return undefined; }
@@ -68,13 +81,14 @@ async function initStomp(stomp, translations, requirePool) {
         return {};
     }
     const pool = postgresPool({});
-    if (requirePool && !pool) {
+    if ((requirePool || stomp.predeclared) && !pool) {
         throw new Error('SUPERVISOR_STATE_PG_URL is required for plant server alerts');
     }
     const credentials = { login: stomp.login, passcode: stomp.passcode, host: stomp.host };
     let alerts;
     if (pool) {
-        alerts = stompAlerts(pgAlerts(pool), stompCollectorFactory(stomp.url, '/exchange/scada.alerts', credentials), translations || {});
+        const source = stomp.predeclared ? null : stompCollectorFactory(stomp.url, stomp.alertDestination, credentials);
+        alerts = stompAlerts(pgAlerts(pool), source, translations || {}, stomp.predeclared ? 1000 : 0);
         await alerts.init();
     }
     const decisions = userDecisions({
@@ -89,7 +103,10 @@ async function initStomp(stomp, translations, requirePool) {
         passcode: stomp.passcode,
         host: stomp.host
     });
-    return { alerts, userDecisions: decisions, segments };
+    return { alerts, userDecisions: decisions, segments, closeAlerts: async () => {
+        alerts?.stop();
+        await pool?.end();
+    } };
 }
 
 /**
@@ -105,9 +122,10 @@ async function initStomp(stomp, translations, requirePool) {
  *   await plantServer({ port: 3000, basePath: '/api/v1', plantFactory, extraRoutes });
  */
 export default async function plantServer(config) {
-    const { alerts, userDecisions: decisions, segments: retags } = await initStomp(config.stomp, config.translations, config.requirePool);
+    const stomp = config.stomp && { ...config.stomp, ...siteSubscriptionDestinations(config.stomp) };
+    const { alerts, userDecisions: decisions, segments: retags, closeAlerts } = await initStomp(stomp, config.translations, config.requirePool);
     const p = await config.plantFactory({ alerts, userDecisions: decisions, segments: retags });
-    const segments = wireTimelineSegments(config.stomp, p);
+    const segments = wireTimelineSegments(stomp, p);
     const clock = virtualClock(() => {
         return new Date();
     });
@@ -129,6 +147,7 @@ export default async function plantServer(config) {
         return api.handle(req, res);
     });
     server.once('close', () => {
+        void closeAlerts?.().catch(error => { process.stderr.write(`[scada] alert shutdown failed: ${error.message}\n`); });
         void segments?.stop().catch(error => { process.stderr.write(`[scada] timeline shutdown failed: ${error.message}\n`); });
     });
     server.on('upgrade', (req, socket, head) => {

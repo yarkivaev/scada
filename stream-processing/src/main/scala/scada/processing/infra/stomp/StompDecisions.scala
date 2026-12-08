@@ -15,6 +15,8 @@ import scada.processing.infra.config.RabbitMqConfig
  * }}}
  */
 final class StompDecisions(open: Resource[IO, StompLink], dest: String):
+  private val queuePrefix = "/amq/queue/"
+  def predeclared: Boolean = dest.startsWith(queuePrefix)
 
   def this(config: RabbitMqConfig) =
     this(
@@ -38,6 +40,12 @@ final class StompDecisions(open: Resource[IO, StompLink], dest: String):
           Stream.repeatEval(conn.receive).takeThrough(_.isDefined).unNone.flatMap: frame =>
             Stream.fromOption[IO](decode(frame))
       .repeat
+
+  def consume(handle: Decision => IO[Unit]): Stream[IO, Unit] =
+    if predeclared then
+      StompQueue(open, dest.stripPrefix(queuePrefix), decode).subscribeDurable.evalMap:
+        case (decision, ack) => handle(decision) *> ack
+    else subscribe.evalMap(handle)
 
   private def decode(frame: StompFrame): Option[Decision] =
     if frame.command != "MESSAGE" then None else DecisionMessage.parse(frame.body)

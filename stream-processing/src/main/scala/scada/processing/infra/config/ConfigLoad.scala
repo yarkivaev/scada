@@ -78,11 +78,19 @@ final class ConfigLoad(
     val segmentsDest =
       if raw.hasPath("rabbitmq.destinations.segments") then Some(raw.getString("rabbitmq.destinations.segments"))
       else None
+    val decisionsDest = env.get("SUPERVISOR_DECISIONS_STOMP_DESTINATION").map: destination =>
+      require(destination.matches("/amq/queue/[^\\s/]+"), "Managed decisions require an existing /amq/queue/ destination")
+      destination
+    val login = env.get("SUPERVISOR_STOMP_LOGIN")
+    val passcode = env.get("SUPERVISOR_STOMP_PASSCODE")
+    require(login.isDefined == passcode.isDefined && login.forall(_.nonEmpty) && passcode.forall(_.nonEmpty),
+      "Supervisor STOMP credentials require a nonempty login and passcode")
     RabbitMqConfig(
       StompAddress(raw.getString("rabbitmq.address.host"), raw.getInt("rabbitmq.address.port")),
       raw.getString("rabbitmq.vhost"),
-      StompCredentials(raw.getString("rabbitmq.credentials.login"), raw.getString("rabbitmq.credentials.passcode")),
-      StompDestinations(raw.getString("rabbitmq.destinations.user-decisions"), segmentsDest)
+      StompCredentials(login.getOrElse(raw.getString("rabbitmq.credentials.login")),
+        passcode.getOrElse(raw.getString("rabbitmq.credentials.passcode"))),
+      StompDestinations(decisionsDest.getOrElse(raw.getString("rabbitmq.destinations.user-decisions")), segmentsDest)
     )
 
   private def checkpointApi(raw: Config): Option[CheckpointApiConfig] =

@@ -1,3 +1,4 @@
+import brokerEvent from './brokerEvent.js';
 import processingErrorLog from '../processingErrorLog.js';
 
 function parseStartTime(parsed) {
@@ -25,7 +26,8 @@ function decisionRecord(raw, parsed, startTime, decidedAt) {
         startTime: startTime.toISOString(),
         username: parsed.user,
         payload: raw.payload,
-        decidedAt
+        decidedAt,
+        ...brokerEvent(parsed.event_id, raw.payload)
     };
     if (parsed.operator_id !== undefined && parsed.operator_id !== null) {
         record.operatorId = Number(parsed.operator_id);

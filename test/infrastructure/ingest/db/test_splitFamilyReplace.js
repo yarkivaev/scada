@@ -3,6 +3,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
 import { GenericContainer, Wait } from 'testcontainers';
+import userDecisionSink from '../../../../src/infrastructure/ingest/sinks/userDecisionSink.js';
+import alertSink from '../../../../src/infrastructure/ingest/sinks/alertSink.js';
 import ciContainerImage from '../../../helpers/ciContainerImage.js';
 import migrate, { migratePrivileged } from '../../../../src/infrastructure/ingest/db/migrate.js';
 import { checkSplit, familyCover, loadFamily, replaceSplit, splitRows } from '../../../../src/domain/segment/splitFamily.js';
@@ -74,6 +76,46 @@ describe('split family replace on postgres', function() {
         }
     });
 
+    it('applies concurrent duplicate broker copies once and preserves distinct events', async function() {
+        this.timeout(30000);
+        const machine = 'queue-cutover-fixture';
+        const startTime = '2026-10-19T06:02:18.000Z';
+        const decision = { machine, startTime, username: 'operator', decidedAt: startTime,
+            payload: '{"tags":["checked"]}', event: { id: 'decision-1', fingerprint: 'body1' } };
+        const decisions = userDecisionSink(sinkPool);
+        const alerts = alertSink(sinkPool);
+        const alert = { machine, name: 'fixture', message: 'fixture', severity: 'warning', status: 'pending',
+            timestamp: startTime, event: { id: 'alert-1', fingerprint: 'body2' } };
+        await Promise.all([decisions.accept(decision), decisions.accept(decision), alerts.accept(alert), alerts.accept(alert)]);
+        const decisionCount = await sinkPool.query('SELECT count(*)::int AS n FROM user_decisions WHERE machine=$1', [machine]);
+        const alertCount = await sinkPool.query('SELECT count(*)::int AS n FROM alerts WHERE machine=$1', [machine]);
+        assert.equal(decisionCount.rows[0].n, 1);
+        assert.equal(alertCount.rows[0].n, 1);
+        await alerts.accept({ ...alert, event: { id: 'alert-2', fingerprint: 'body2' } });
+        const distinct = await sinkPool.query('SELECT count(*)::int AS n FROM alerts WHERE machine=$1', [machine]);
+        assert.equal(distinct.rows[0].n, 2);
+        await assert.rejects(alerts.accept({ ...alert, event: { id: 'alert-1', fingerprint: 'other' } }), /Event ID conflict/u);
+    });
+
+    it('rolls back the broker receipt and the tag change when the decision insert fails', async function() {
+        this.timeout(30000);
+        const machine = 'queue-cutover-rollback-fixture';
+        const startTime = '2026-10-19T06:02:18.000Z';
+        await adminPool.query("INSERT INTO segments (machine, name, start_time, end_time, duration, tags) VALUES ($1,'off',$2,$2,0,'[]')",
+            [machine, startTime]);
+        const decisions = userDecisionSink(sinkPool);
+        const decision = { machine, startTime, decidedAt: startTime, username: 'operator',
+            payload: '{"tags":["checked"]}', event: { id: 'decision-rollback', fingerprint: 'body3' } };
+        await assert.rejects(decisions.accept({ ...decision, username: 'bad\0name' }));
+        const before = await sinkPool.query('SELECT tags FROM segments WHERE machine=$1', [machine]);
+        assert.equal(before.rows[0].tags, '[]');
+        await decisions.accept(decision);
+        const after = await sinkPool.query('SELECT tags FROM segments WHERE machine=$1', [machine]);
+        assert.equal(after.rows[0].tags, '["checked"]');
+        const count = await sinkPool.query('SELECT count(*)::int AS n FROM user_decisions WHERE machine=$1', [machine]);
+        assert.equal(count.rows[0].n, 1);
+    });
+
     it('drops a stale middle piece and leaves the neighboring on segment', async function() {
         this.timeout(30000);
         const machine = `линия-${Date.now()}`;
@@ -140,6 +182,34 @@ describe('split family replace on postgres', function() {
             };
         });
     }
+
+    it('retries an identified split atomically after an audit insert rolls back', async function() {
+        this.timeout(30000);
+        const machine = 'queue-cutover-split-rollback';
+        const start = new Date('2026-10-19T06:02:18.000Z');
+        const cut = new Date(start.getTime() + 120000);
+        const end = new Date(start.getTime() + 240000);
+        await seedOff(machine, start, end);
+        const original = await bounds(machine);
+        const decision = {
+            machine, startTime: start.toISOString(), decidedAt: start.toISOString(), username: 'operator',
+            payload: JSON.stringify({ splits: [{ start: start.getTime() / 1000, end: cut.getTime() / 1000, tag: 'checked' },
+                { start: cut.getTime() / 1000, end: end.getTime() / 1000, tag: '' }] }),
+            event: { id: 'decision-split-rollback', fingerprint: 'split-body' }
+        };
+        const sink = userDecisionSink(sinkPool);
+        await assert.rejects(sink.accept({ ...decision, username: 'bad\0name' }));
+        assert.deepEqual(await bounds(machine), original);
+        await sink.accept(decision);
+        await sink.accept(decision);
+        assert.deepEqual(await bounds(machine), [
+            { ...original[0], end: cut.toISOString() },
+            { ...original[0], start: cut.toISOString() },
+            original[1]
+        ]);
+        const count = await sinkPool.query('SELECT count(*)::int AS n FROM user_decisions WHERE machine=$1', [machine]);
+        assert.equal(count.rows[0].n, 1);
+    });
 
     it('keeps the original off bounds when every piece but one is removed', async function() {
         this.timeout(30000);

@@ -1,3 +1,4 @@
+import brokerEvent from './brokerEvent.js';
 import processingErrorLog from '../processingErrorLog.js';
 
 /**
@@ -45,7 +46,8 @@ export default function alertCodec(collector, translations) {
                     machine: parsed.machine,
                     severity: parsed.severity,
                     status: parsed.status,
-                    timestamp: timestamp.toISOString()
+                    timestamp: timestamp.toISOString(),
+                    ...brokerEvent(parsed.event_id, raw.payload)
                 });
             } catch (error) {
                 processingErrorLog('alert_codec', error, { destination: raw.destination, payload: raw.payload });
