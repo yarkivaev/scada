@@ -80,6 +80,10 @@ function trackedConsume(channel, collector, options, pending) {
     };
 }
 async function topology(channel, queue, options) {
+    if (options.predeclared) {
+        await channel.prefetch(options.prefetch);
+        return queue;
+    }
     await Promise.all((options.exchanges || []).map((exchange) => {
         return channel.assertExchange(exchange.name, exchange.type, exchange.options);
     }));
@@ -95,6 +99,9 @@ async function topology(channel, queue, options) {
 export default function amqpSource(url, queue, collector, options = {}) {
     if (!collector || typeof collector.accept !== 'function') { throw new Error('Collector must have an accept() method'); }
     const settings = capacity(options);
+    if (settings.predeclared && (!queue || settings.exchanges?.length || settings.bindings?.length || settings.queueOptions)) {
+        throw new TypeError('A predeclared AMQP source requires a queue name and forbids topology declarations');
+    }
     if (![undefined, true, false].includes(settings.exclusive)) { throw new TypeError('AMQP exclusive must be boolean'); }
     const pending = new Set();
     const state = {};

@@ -39,10 +39,11 @@ export default async function runHistoryReceiver(env, { sinkOptions, history, de
     const sink = (ports.sinkFactory ?? supervisorSink)({ ...env, SINK_PIPELINES: 'false' }, { ...sinkOptions, ...ports.sinkOptions, stateData: historyData(env, ports, history) });
     const http = (ports.apiFactory ?? historyApi)(sink.dataAccess, apiOptions(sink));
     const destination = env.SEGMENT_ADMIT_DESTINATION ?? destinationQueue;
-    const outbound = ports.outbound ?? segmentPublish(env.HISTORY_AMQP_URL, destination);
+    const predeclared = env.SEGMENT_ADMIT_PREDECLARED_TOPOLOGY === 'true';
+    const outbound = ports.outbound ?? segmentPublish(env.HISTORY_AMQP_URL, destination, { predeclared });
     await outbound.start();
     const source = (ports.sourceFactory ?? amqpSource)(env.HISTORY_AMQP_URL, env.SEGMENT_ADMIT_QUEUE ?? sourceQueue,
-        segmentCollector(epoch, (body) => { return outbound.write(body); }), { prefetch: 16 });
+        segmentCollector(epoch, (body) => { return outbound.write(body); }), { prefetch: 16, predeclared });
     await source.start();
     await sink.run(http);
     await abutSegments(sink.pool, silenceBudget(Number(env.SEGMENT_WINDOW || 15)));

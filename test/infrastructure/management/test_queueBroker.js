@@ -26,13 +26,13 @@ describe('queue control RabbitMQ adapter', () => {
         });
         return {
             binding, responses, sent,
-            async withBroker(action) {
+            async withBroker(action, options = {}) {
                 server.listen(0, '127.0.0.1');
                 await once(server, 'listening');
                 try {
                     const { default: broker } = await import('../../../src/infrastructure/management/rabbitmqQueueAccess.js');
                     return await action(broker({ url: `http://127.0.0.1:${server.address().port}`, node: 'edge', vhost: '/',
-                        ownerTags: { writer: { tag: 'fixture-writer', user: 'fixture-consumer' } } }));
+                        ownerTags: { writer: { tag: 'fixture-writer', user: 'fixture-consumer' } }, ...options }));
                 } finally { await new Promise((resolve) => { server.close(resolve); }); }
             }
         };
@@ -49,6 +49,24 @@ describe('queue control RabbitMQ adapter', () => {
             assert.equal(snapshot.queues[0].inbound, 1);
             assert.equal(snapshot.bindings[0].propertiesKey, 'meter%#');
         });
+        assert.ok(rabbit.sent.every(([method]) => {return method === 'GET'}));
+    });
+
+    it('reports shovel endpoints without credentials and treats missing endpoint data as incomplete', async () => {
+        const rabbit = fixture();
+        const shovels = rabbit.responses['/api/shovels/%2F'];
+        Object.assign(shovels[0], { src_queue: 'readings', dest_queue: 'copy',
+            src_uri: 'amqp://user:secret@localhost/%2F', dest_uri: 'amqp://user:secret@localhost/standby' });
+        await rabbit.withBroker(async (broker) => {
+            const sample = await broker.sample();
+            assert.deepEqual(sample.queueReferences, [
+                { queue: 'readings', name: 'archive', kind: 'shovel-source', vhost: '/' },
+                { queue: 'copy', name: 'archive', kind: 'shovel-destination', vhost: 'standby' }
+            ]);
+            assert.doesNotMatch(JSON.stringify(sample), /secret|amqp:/u);
+            shovels.push({ name: 'unknown', state: 'terminated' });
+            assert.equal((await broker.sample()).queueReferencesComplete, false);
+        }, { write: false, auditReferences: true, shovels: false });
         assert.ok(rabbit.sent.every(([method]) => {return method === 'GET'}));
     });
 
