@@ -17,8 +17,8 @@ function apiOptions(sink) {
 }
 
 /** AMQP delivery adapter. A string payload is the same body the tests pass through. */
-export function segmentCollector(epoch, publish, { retryUnroutable = false, wait = () => { return pause(1000); } } = {}) {
-    const admit = segmentAdmit(epoch, publish);
+export function segmentCollector(epoch, publish, { retryUnroutable = false, enforceEpoch = false, wait = () => { return pause(1000); } } = {}) {
+    const admit = segmentAdmit(epoch, publish, { enforceEpoch });
     return {
         async accept(delivery) {
             const payload = delivery.content ? delivery.content.toString() : delivery;
@@ -52,10 +52,11 @@ export default async function runHistoryReceiver(env, { sinkOptions, history, de
     const http = (ports.apiFactory ?? historyApi)(sink.dataAccess, apiOptions(sink));
     const destination = env.SEGMENT_ADMIT_DESTINATION ?? destinationQueue;
     const predeclared = env.SEGMENT_ADMIT_PREDECLARED_TOPOLOGY === 'true';
+    const enforceEpoch = env.SEGMENT_ADMIT_ENFORCE_EPOCH === 'true';
     const outbound = ports.outbound ?? segmentPublish(env.HISTORY_AMQP_URL, destination, { predeclared });
     await outbound.start();
     const source = (ports.sourceFactory ?? amqpSource)(env.HISTORY_AMQP_URL, env.SEGMENT_ADMIT_QUEUE ?? sourceQueue,
-        segmentCollector(epoch, (body) => { return outbound.write(body); }, { retryUnroutable: predeclared }),
+        segmentCollector(epoch, (body) => { return outbound.write(body); }, { retryUnroutable: predeclared, enforceEpoch }),
         { prefetch: 16, predeclared });
     await source.start();
     await sink.run(http);

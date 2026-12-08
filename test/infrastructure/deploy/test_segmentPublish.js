@@ -51,3 +51,54 @@ describe('predeclared admit route temporarily missing', () => {
         assert.equal(pauses, 1);
     });
 });
+
+describe('predeclared admission with an existing epoch fence', () => {
+    it('selects the predeclared source and epoch fence through the receiver environment', async () => {
+        const { default: runHistoryReceiver } = await import('../../../src/infrastructure/deploy/highAvailability/historyReceiver.js');
+        const stop = new Error('Verified the subscriber before opening its HTTP API');
+        const forwarded = [];
+        const settings = {
+            SUPERVISOR_WRITER_EPOCH: '4', HISTORY_AMQP_URL: 'amqp://localhost',
+            SEGMENT_ADMIT_PREDECLARED_TOPOLOGY: 'true', SEGMENT_ADMIT_ENFORCE_EPOCH: 'true'
+        };
+        await assert.rejects(runHistoryReceiver(settings, {
+            sourceQueue: 'source', destinationQueue: 'destination'
+        }, {
+            sinkFactory() { return {}; },
+            apiFactory() { return {}; },
+            outbound: {
+                async start() {},
+                async write(body) { forwarded.push(body); }
+            },
+            sourceFactory(url, name, collector, options) {
+                assert.equal(url, settings.HISTORY_AMQP_URL);
+                assert.equal(name, 'source');
+                assert.equal(options.predeclared, true);
+                return {
+                    async start() {
+                        const { applied } = await collector.accept({ content: Buffer.from('{"epoch":3}'), active() { return true; } });
+                        assert.equal(applied, false);
+                        throw stop;
+                    }
+                };
+            }
+        }), stop);
+        assert.deepEqual(forwarded, []);
+    });
+
+    it('rejects a stale stamped writer while forwarding matching and legacy segments', async () => {
+        const { segmentCollector } = await import('../../../src/infrastructure/deploy/highAvailability/historyReceiver.js');
+        const forwarded = [];
+        const collector = segmentCollector(4, async (body) => { forwarded.push(body); }, {
+            retryUnroutable: true, enforceEpoch: true
+        });
+        const accept = (body) => {
+            return collector.accept({ content: Buffer.from(JSON.stringify(body)), active() { return true; } });
+        };
+        const segment = { type: 'segment', machine: 'fixture' };
+        assert.deepEqual(await accept({ ...segment, epoch: 3 }), { applied: false });
+        assert.deepEqual(await accept({ ...segment, epoch: 4 }), { applied: true });
+        assert.deepEqual(await accept(segment), { applied: true });
+        assert.deepEqual(forwarded, [{ ...segment, epoch: 4 }, segment]);
+    });
+});
