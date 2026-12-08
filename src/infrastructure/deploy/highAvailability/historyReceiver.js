@@ -1,3 +1,4 @@
+import { setTimeout as pause } from 'node:timers/promises';
 import runRetention from '../../ingest/db/runRetention.js';
 import supervisorSink from '../../../application/supervisorSink.js';
 import historyApi from './historyWatermark.js';
@@ -16,12 +17,23 @@ function apiOptions(sink) {
 }
 
 /** AMQP delivery adapter. A string payload is the same body the tests pass through. */
-export function segmentCollector(epoch, publish) {
+export function segmentCollector(epoch, publish, { retryUnroutable = false, wait = () => { return pause(1000); } } = {}) {
     const admit = segmentAdmit(epoch, publish);
     return {
-        accept(delivery) {
+        async accept(delivery) {
             const payload = delivery.content ? delivery.content.toString() : delivery;
-            return admit(payload);
+            if (!retryUnroutable) { return admit(payload); }
+            // A basic.return proves the broker did not deliver this publication.
+            // Hold the delivery instead of consuming the queue's redelivery budget.
+            /* eslint-disable no-await-in-loop */
+            while (delivery.active()) {
+                try { return await admit(payload); } catch (error) {
+                    if (error.code !== 'AMQP_UNROUTABLE') { throw error; }
+                    await wait();
+                }
+            }
+            /* eslint-enable no-await-in-loop */
+            return { applied: false };
         }
     };
 }
@@ -43,7 +55,8 @@ export default async function runHistoryReceiver(env, { sinkOptions, history, de
     const outbound = ports.outbound ?? segmentPublish(env.HISTORY_AMQP_URL, destination, { predeclared });
     await outbound.start();
     const source = (ports.sourceFactory ?? amqpSource)(env.HISTORY_AMQP_URL, env.SEGMENT_ADMIT_QUEUE ?? sourceQueue,
-        segmentCollector(epoch, (body) => { return outbound.write(body); }), { prefetch: 16, predeclared });
+        segmentCollector(epoch, (body) => { return outbound.write(body); }, { retryUnroutable: predeclared }),
+        { prefetch: 16, predeclared });
     await source.start();
     await sink.run(http);
     await abutSegments(sink.pool, silenceBudget(Number(env.SEGMENT_WINDOW || 15)));

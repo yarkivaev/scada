@@ -64,6 +64,9 @@ describe('queue control RabbitMQ adapter', () => {
                 { queue: 'copy', name: 'archive', kind: 'shovel-destination', vhost: 'standby' }
             ]);
             assert.doesNotMatch(JSON.stringify(sample), /secret|amqp:/u);
+            shovels.push({ name: 'exchange', state: 'running', src_queue: 'readings', dest_exchange: 'events' });
+            assert.equal((await broker.sample()).queueReferencesComplete, false);
+            shovels.pop();
             shovels.push({ name: 'unknown', state: 'terminated' });
             assert.equal((await broker.sample()).queueReferencesComplete, false);
         }, { write: false, auditReferences: true, shovels: false });

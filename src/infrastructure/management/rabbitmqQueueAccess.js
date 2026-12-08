@@ -72,7 +72,9 @@ function shovelReferences(shovels) {
             });
     });
     const queueReferencesComplete = shovels.every((row) => {
-        return row.state === 'running' && queueReferences.some(({ name }) => { return name === row.name; });
+        return row.state === 'running' && ['shovel-source', 'shovel-destination'].every((side) => {
+            return queueReferences.some(({ name, kind }) => { return name === row.name && kind === side; });
+        });
     });
     return { queueReferences, queueReferencesComplete };
 }

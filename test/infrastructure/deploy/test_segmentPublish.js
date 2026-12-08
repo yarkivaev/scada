@@ -35,3 +35,19 @@ describe('segment admit publisher without topology ownership', () => {
         }
     });
 });
+
+describe('predeclared admit route temporarily missing', () => {
+    it('holds the current delivery until a previously unroutable publication succeeds', async () => {
+        const { segmentCollector } = await import('../../../src/infrastructure/deploy/highAvailability/historyReceiver.js');
+        let attempts = 0;
+        let pauses = 0;
+        const collector = segmentCollector(1, async () => {
+            attempts += 1;
+            if (attempts === 1) { throw Object.assign(new Error('returned'), { code: 'AMQP_UNROUTABLE' }); }
+        }, { retryUnroutable: true, async wait() { pauses += 1; } });
+        const delivery = { content: Buffer.from('{"segment":1}'), active() { return true; } };
+        assert.deepEqual(await collector.accept(delivery), { applied: true });
+        assert.equal(attempts, 2);
+        assert.equal(pauses, 1);
+    });
+});
