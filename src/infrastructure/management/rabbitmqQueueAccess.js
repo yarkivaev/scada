@@ -54,12 +54,40 @@ async function queuePages(request, host, signal) {
     return rows;
 }
 
-async function snapshot(request, { node, vhost, ownerTags, shovels }, host) {
+function endpointVhost(uri) {
+    try {
+        const { protocol, pathname } = new URL(uri);
+        return ['amqp:', 'amqps:'].includes(protocol) ? (decodeURIComponent(pathname.slice(1)) || '/') : undefined;
+    } catch { return undefined; }
+}
+
+function shovelReferences(shovels) {
+    const queueReferences = shovels.flatMap((row) => {
+        return [['source', row.src_queue, row.src_uri],
+            ['destination', row.dest_queue ?? (row.dest_exchange === '' ? row.dest_exchange_key : undefined), row.dest_uri]]
+            .filter(([, queue]) => { return typeof queue === 'string' && queue.length > 0; })
+            .map(([side, queue, uri]) => {
+                const vhost = endpointVhost(uri);
+                return { queue, name: row.name, kind: `shovel-${side}`, ...(vhost !== undefined && { vhost }) };
+            });
+    });
+    const queueReferencesComplete = shovels.every((row) => {
+        return row.state === 'running' && ['shovel-source', 'shovel-destination'].every((side) => {
+            return queueReferences.some(({ name, kind }) => { return name === row.name && kind === side; });
+        });
+    });
+    return { queueReferences, queueReferencesComplete };
+}
+
+async function snapshot(request, { node, vhost, ownerTags, shovels, auditReferences }, host) {
     const signal = AbortSignal.timeout(7000);
     const [rows, bindings, consumers, upstreams, members] = await Promise.all([
         queuePages(request, host, signal), request('GET', `bindings/${host}`, signal).then(list),
         request('GET', `consumers/${host}`, signal).then(list),
-        shovels ? request('GET', `shovels/${host}`, signal).then(list) : [],
+        shovels || auditReferences ? request('GET', `shovels/${host}`, signal).then(list).catch((error) => {
+            if (shovels) { throw error; }
+            return null;
+        }) : [],
         request('GET', 'nodes', signal).then(list)
     ]);
     const links = bindings.filter((row) => { return row.destination_type === 'queue' && row.source; }).map((row) => {
@@ -68,12 +96,13 @@ async function snapshot(request, { node, vhost, ownerTags, shovels }, host) {
     const nodes = new Map(members.map(({ name, uptime }) => { return [name, uptime]; }));
     return {
         node, vhost, at: Date.now(), complete: true, bindings: links,
-        shovels: Object.fromEntries(upstreams.map(({ name, state }) => { return [name, state]; })),
+        shovels: Object.fromEntries((upstreams ?? []).map(({ name, state }) => { return [name, state]; })),
+        ...(auditReferences && upstreams && shovelReferences(upstreams)),
         queues: rows.map((row) => { return reading(row, links, consumers, nodes, ownerTags); })
     };
 }
 
-export default function rabbitmqQueueAccess({ url, node, vhost, username, password, ownerTags = {}, write = true, shovels = true }) {
+export default function rabbitmqQueueAccess({ url, node, vhost, username, password, ownerTags = {}, write = true, shovels = true, auditReferences = false }) {
     const origin = new URL(url);
     if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.pathname !== '/'
         || origin.search || origin.hash || (username === undefined) !== (password === undefined)) {
@@ -96,7 +125,7 @@ export default function rabbitmqQueueAccess({ url, node, vhost, username, passwo
         return `bindings/${host}/e/${encoded(binding.source)}/q/${encoded(binding.queue)}`;
     }
     return {
-        sample() { return snapshot(request, { node, vhost, ownerTags, shovels }, host); },
+        sample() { return snapshot(request, { node, vhost, ownerTags, shovels, auditReferences }, host); },
         async detach(binding) {
             if (!write || !binding.propertiesKey) { throw new Error('RabbitMQ binding modification is unavailable'); }
             await request('DELETE', `${bindingPath(binding)}/${encoded(binding.propertiesKey)}`, AbortSignal.timeout(5000));

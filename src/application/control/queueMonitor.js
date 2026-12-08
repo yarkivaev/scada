@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import assessQueueHealth from './queueHealth.js';
+import auditTopology from './queueTopologyAudit.js';
 
 function revision(witness, configuration) {
     const entries = Object.entries(witness).sort(([first], [second]) => { return first.localeCompare(second); });
@@ -13,8 +14,9 @@ async function sampleOf(source, at) {
 }
 
 export default function queueMonitor({ node, vhost, contracts, rules, samples, witness, continuity, configuration,
-    clock = Date.now, healthOptions = {} }) {
+    clock = Date.now, healthOptions = {}, topologyAudit = [] }) {
     const history = [];
+    const audit = auditTopology(topologyAudit, contracts);
     let report = { scopes: [], queues: [], continuity: {}, witnessAvailable: false, revision: null };
     function remember(snapshots) {
         history.push(...snapshots);
@@ -40,7 +42,8 @@ export default function queueMonitor({ node, vhost, contracts, rules, samples, w
             const local = snapshots.find((item) => { return item.node === node && item.vhost === vhost; });
             report = { scopes: snapshots.map(({ node: site, vhost: host, at: time, complete }) => {
                 return { node: site, vhost: host, at: time, complete };
-            }), queues: health, continuity: byRule, witnessAvailable, revision: currentRevision };
+            }), queues: health, continuity: byRule, witnessAvailable, revision: currentRevision,
+                ...(topologyAudit.length && { topologyAudit: audit(snapshots, clock(), healthOptions.maxAgeMs) }) };
             return {
                 at, quorum: witnessAvailable, complete: snapshots.length > 0 && snapshots.every(({ complete }) => { return complete; }),
                 revision: currentRevision, witness: observed,

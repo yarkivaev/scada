@@ -1,14 +1,26 @@
 import amqp from 'amqplib';
+import amqpSink from '../../streams/amqpSink.js';
 
 /** Durable confirm publisher for admitted segment bodies. */
-export default function segmentPublish(url, queue) {
+export default function segmentPublish(url, queue, { predeclared = false, connect = amqp.connect } = {}) {
     if (typeof url !== 'string' || url.length === 0 || typeof queue !== 'string' || queue.length === 0) {
         throw new TypeError('Segment admit destination required');
+    }
+    if (predeclared) {
+        const sink = amqpSink(url, { connect });
+        return {
+            start() { return sink.start(); },
+            stop() { return sink.stop(); },
+            write(body) {
+                return sink.write([{ exchange: '', routingKey: queue, body: JSON.stringify(body),
+                    options: { persistent: true, mandatory: true } }]);
+            }
+        };
     }
     let channel = null;
     return {
         async start() {
-            const connection = await amqp.connect(url);
+            const connection = await connect(url);
             const confirmed = await connection.createConfirmChannel();
             await confirmed.assertQueue(queue, { durable: true });
             channel = confirmed;

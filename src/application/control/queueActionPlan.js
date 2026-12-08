@@ -19,7 +19,9 @@ export function identity(binding) {
     return { source, queue, key, arguments: options };
 }
 
-export function matches(left, right) { return digest(identity(left)) === digest(identity(right)); }
+export function bindingKey(binding) { return digest(identity(binding)); }
+
+export function matches(left, right) { return bindingKey(left) === bindingKey(right); }
 export function existing(snapshot, binding) { return snapshot.bindings.find((row) => { return matches(row, binding); }); }
 
 export function validRule({ id, binding, replacement }) {

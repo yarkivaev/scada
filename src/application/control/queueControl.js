@@ -53,18 +53,18 @@ function monitoring(config, env, clock) {
 }
 
 export default function queueControl(config, { env = process.env, call, connect = rabbitmqQueueAccess, clock = Date.now } = {}) {
-    const { node, vhost, statePrefix, brokers, revisionKeys, contracts, rules = [], prometheus, healthOptions, allowWrites = false } = config;
+    const { node, vhost, statePrefix, brokers, revisionKeys, contracts, rules = [], prometheus, healthOptions, topologyAudit = [], allowWrites = false } = config;
     validate({ brokers, revisionKeys, contracts, rules, prometheus });
     validateRules(config, rules);
     const store = queueStore(call ?? clientFromEnv(env, 'QUEUE_ETCD'), statePrefix);
     const samples = brokers.map((broker) => {
         const write = allowWrites === true && sameScope(broker, config);
-        return { ...connect({ ...broker, write, password: passwordFor(broker, env) }), node: broker.node, vhost: broker.vhost };
+        return { ...connect({ ...broker, write, auditReferences: topologyAudit.length > 0, password: passwordFor(broker, env) }), node: broker.node, vhost: broker.vhost };
     });
     const local = samples.find((sample) => { return sameScope(sample, config); });
     if (!local) { throw new Error('Queue control requires a local broker scope'); }
-    const monitor = queueMonitor({ node, vhost, contracts, rules, samples, healthOptions, clock,
-        configuration: { node, vhost, contracts, rules },
+    const monitor = queueMonitor({ node, vhost, contracts, rules, samples, healthOptions, clock, topologyAudit,
+        configuration: { node, vhost, contracts, rules, ...(topologyAudit.length && { topologyAudit }) },
         witness() { return store.witness(revisionKeys); }, continuity: monitoring(prometheus, env, clock) });
     const operations = queueOperations({ store, node, rules, observe: monitor.observe, now: clock,
         allowWrites: allowWrites === true, detach: local.detach, attach: local.attach });
