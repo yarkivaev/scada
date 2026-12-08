@@ -13,8 +13,9 @@ test-fast:
 test-deep:
 	@test "$$(uname -s)" = Linux || { echo 'Run test-deep on the Linux GitLab VM' >&2; exit 1; }
 	$(MAKE) test-fast
-	npm test
-	./node_modules/.bin/mocha --exit 'test/integration/*Container.js' \
+	env -u CONTIGUOUS_TEST_PG_URL npm test
+	env -u HISTORY_TEST_POSTGRES_URL -u SCADA_WRITE_FENCE_TEST_DATABASE_URL \
+		./node_modules/.bin/mocha --exit 'test/integration/*Container.js' \
 		test/integration/historyWriteFencePg.js test/integration/historyOutbox.js
 	PYTHONPATH=src/infrastructure/deploy/ci python3 -m unittest discover -s test/infrastructure/deploy/ci -p 'test_*.py'
 	python3 -m unittest discover -s test/kiosk -p 'test_*.py'
