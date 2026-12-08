@@ -1,0 +1,21 @@
+.PHONY: test-fast test-deep
+
+# Keep local checks independent of the container-backed persistence and broker fixtures.
+test-fast:
+	npm run lint
+	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
+		'test/infrastructure/ingest/codecs/test*.js' \
+		test/infrastructure/ingest/sinks/test_alertSink.js \
+		test/infrastructure/ingest/sinks/test_userDecisionSink.js \
+		'test/infrastructure/messaging/stomp/**/test*.js'
+
+# Run in a clean checkout on the GitLab VM with the project test dependencies installed.
+test-deep:
+	@test "$$(uname -s)" = Linux || { echo 'Run test-deep on the Linux GitLab VM' >&2; exit 1; }
+	$(MAKE) test-fast
+	npm test
+	./node_modules/.bin/mocha --exit 'test/integration/*Container.js' \
+		test/integration/historyWriteFencePg.js test/integration/historyOutbox.js
+	PYTHONPATH=src/infrastructure/deploy/ci python3 -m unittest discover -s test/infrastructure/deploy/ci -p 'test_*.py'
+	python3 -m unittest discover -s test/kiosk -p 'test_*.py'
+	sh scripts/test-deep-services.sh
