@@ -17,13 +17,13 @@ function binding(source, destination, type, key) {
     return { source, vhost: '/', destination, 'destination_type': type, 'routing_key': key, arguments: {} };
 }
 
-function bindings(nodeId, { groups, queueGroups, keys, mesh }) {
+function bindings(nodeId, { groups, queueGroups, keys, mesh, withQueues }) {
     const local = new Set(groups.filter((group) => {
         return (group.home ?? group.preference[0]) === nodeId || (mesh.originCopies ?? []).includes(nodeId);
     }).flatMap((group) => { return group.keys ?? []; }));
     return [
         ...[...local].map((key) => { return binding(mesh.exchange, mesh.meshExchange, 'exchange', key); }),
-        ...keys.map((key) => { return binding(mesh.meshExchange, mesh.sharedQueue, 'queue', key); }),
+        ...(withQueues ? keys.map((key) => { return binding(mesh.meshExchange, mesh.sharedQueue, 'queue', key); }) : []),
         ...queueGroups.flatMap((group) => {
             return (group.keys ?? []).map((key) => { return binding(mesh.meshExchange, mesh.groupQueuePrefix + group.id, 'queue', key); });
         }),
@@ -37,17 +37,18 @@ function bindings(nodeId, { groups, queueGroups, keys, mesh }) {
 export function classifierFederation(nodeId, endpoints, { groups, mesh }) {
     const peers = Object.keys(endpoints).filter((id) => { return id !== nodeId && endpoints[id]; });
     const keys = [...new Set(groups.flatMap((group) => { return group.keys ?? []; }))];
-    const queueGroups = mesh.groupQueuePlacement === 'eligible'
-        ? groups.filter(({ preference }) => { return preference.includes(nodeId); })
-        : groups;
+    const withQueues = !mesh.exchangeOnlyNodes?.includes(nodeId);
+    const queueGroups = withQueues ? groups.filter(({ preference }) => {
+        return mesh.groupQueuePlacement !== 'eligible' || preference.includes(nodeId);
+    }) : [];
     return {
         parameters: peers.map((peer) => { return upstream(peer, endpoints[peer], mesh); }),
         policies: peers.length ? [policy(mesh)] : [],
         exchanges: keys.length ? [{ ...durable(mesh.meshExchange), type: 'topic' }] : [],
-        queues: keys.length ? [durable(mesh.sharedQueue), ...queueGroups.map((group) => {
+        queues: keys.length && withQueues ? [durable(mesh.sharedQueue), ...queueGroups.map((group) => {
             return durable(mesh.groupQueuePrefix + group.id);
         })] : [],
-        bindings: bindings(nodeId, { groups, queueGroups, keys, mesh })
+        bindings: bindings(nodeId, { groups, queueGroups, keys, mesh, withQueues })
     };
 }
 

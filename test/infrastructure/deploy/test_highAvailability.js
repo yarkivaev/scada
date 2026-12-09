@@ -74,6 +74,31 @@ describe('declarative high-availability reconciliation', function() {
         }, /home .* eligible/u);
     });
 
+    it('keeps exchange routing on a legacy MQTT node without declaring unused AMQP queues', function() {
+        const settings = compileClassifierRules({
+            ...rules,
+            groups: [{ ...rules.groups[0], preference: ['alpha'] }],
+            mesh: { ...rules.mesh, groupQueuePlacement: 'eligible', exchangeOnlyNodes: ['alpha'] }
+        });
+        const peers = { alpha: 'amqp://alpha', beta: 'amqp://beta' };
+        const home = classifierFederation('alpha', peers, settings);
+        const peer = classifierFederation('beta', peers, settings);
+        assert.deepEqual(home.queues, []);
+        assert.deepEqual(home.bindings.map(({ source, destination, routing_key }) => { return [source, destination, routing_key]; }),
+            [['telemetry', 'telemetry.mesh', 'temperature.#']]);
+        assert.equal(home.parameters[0].name, 'mirror-beta');
+        assert.deepEqual(peer.queues.map(({ name }) => { return name; }), ['calculations']);
+    });
+
+    it('rejects an exchange-only node that an AMQP classification shovel could target', function() {
+        assert.throws(() => {
+            compileClassifierRules({
+                ...rules,
+                mesh: { ...rules.mesh, groupQueuePlacement: 'eligible', exchangeOnlyNodes: ['beta'] }
+            });
+        }, /exchange-only.*shovel/iu);
+    });
+
     it('prunes only configured queue bindings and shovels', function() {
         const owns = brokerOwnership({ queues: [{ name: 'factory.live' }] }, rules, ['old-transfer']);
         assert.equal(owns.ownsBinding({ source: 'factory.mesh', destination_type: 'queue', destination: 'factory.live' }), true);
