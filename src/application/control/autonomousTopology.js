@@ -83,12 +83,14 @@ async function dispatch(runtime, row, operation, plan, witness) {
             && runtime.store.guard(current.revision, witness);
     }
     let result = 'uncertain';
-    try { result = await runtime.adapter.apply(operation, guard) ? 'applied' : 'stale'; } catch {
-        // An ambiguous broker write must fence further operations until checked.
+    let failure;
+    try { result = await runtime.adapter.apply(operation, guard) ? 'applied' : 'stale'; } catch (error) {
+        // Keep the operation fenced without storing arbitrary broker errors in etcd.
+        failure = /^BROKER_(?:HTTP_[0-9]{3}|TRANSPORT)$/u.test(error.code ?? '') ? error.code : 'OUTCOME_UNKNOWN';
     }
     const current = await runtime.store.read();
     if (current.state.topologyPlan?.id === plan.id && current.state.topologyPlan.status === 'dispatching') {
-        await persist(runtime, current, plan, result);
+        await persist(runtime, current, { ...plan, ...(failure && { failure }) }, result);
     }
 }
 

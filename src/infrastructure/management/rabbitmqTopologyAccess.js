@@ -61,6 +61,10 @@ async function confirmedArchive(url, source, destination, guard) {
     }
 }
 
+function brokerError(code) {
+    return Object.assign(new Error('RabbitMQ topology request failed'), { code });
+}
+
 function management(url, username, password) {
     const origin = new URL(url);
     if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
@@ -69,12 +73,12 @@ function management(url, username, password) {
     const authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
     return async function request(method, path, body) {
         const response = await fetch(new URL(`/api/${path}`, origin), {
-            method, redirect: 'error', headers: { authorization, 'content-type': 'application/json' },
-            ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5000)
-        });
-        if (!response.ok) { throw new Error(`Topology broker HTTP ${response.status}`); }
+            method, redirect: 'manual', headers: { authorization, 'content-type': 'application/json' },
+            ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(7000)
+        }).catch(() => { throw brokerError('BROKER_TRANSPORT'); });
+        if (!response.ok) { throw brokerError(`BROKER_HTTP_${response.status}`); }
         if (method === 'GET') { return responseJson(response, limit); }
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => { return undefined; });
         return undefined;
     };
 }
