@@ -10,7 +10,8 @@ async function value(query, expression) {
 /** A fresh scrape is insufficient. Each predicate also supplies its source event timestamp. */
 export default function queueContinuity(query, { clock = Date.now, maxAgeMs = 60000 } = {}) {
     return async function continuity(rule) {
-        const pairs = await Promise.all(paths.map(async (path) => {
+        const checks = rule.proofs?.access ? [...paths, 'access'] : paths;
+        const pairs = await Promise.all(checks.map(async (path) => {
             const proof = rule.proofs?.[path];
             if (!proof?.valid || !proof.timestamp) { return { path, valid: false }; }
             try {

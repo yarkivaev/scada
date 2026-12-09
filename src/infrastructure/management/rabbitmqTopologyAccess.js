@@ -1,0 +1,154 @@
+import amqp from 'amqplib';
+import { serialize } from 'node:v8';
+import responseJson from './responseJson.js';
+
+const encoded = encodeURIComponent;
+const limit = 4 * 1024 * 1024;
+const components = ['shovel', 'federation-upstream', 'federation-upstream-set'];
+const collections = { exchange: 'exchanges', queue: 'queues', policy: 'policies' };
+
+function bindingPath(host, item) {
+    const target = item.destination_type === 'exchange' ? 'e' : 'q';
+    return `bindings/${host}/e/${encoded(item.source)}/${target}/${encoded(item.destination)}`;
+}
+
+function resourcePath(host, resource, item) {
+    if (resource === 'parameter') { return `parameters/${encoded(item.component)}/${host}/${encoded(item.name)}`; }
+    return `${collections[resource]}/${host}/${encoded(item.name)}`;
+}
+
+function definition(item) {
+    return Object.fromEntries(Object.entries(item).filter(([key]) => { return !['name', 'vhost', 'component'].includes(key); }));
+}
+
+function publishConfirmed(channel, archive, message) {
+    const body = serialize({ content: message.content, properties: message.properties, fields: message.fields });
+    return new Promise((resolve, reject) => {
+        function unroutable() { reject(new Error('Archive queue is unavailable')); }
+        channel.once('return', unroutable);
+        channel.sendToQueue(archive, body, { persistent: true, mandatory: true, contentType: 'application/x-v8-serialized' }, (error) => {
+            channel.removeListener('return', unroutable);
+            if (error) { reject(error); } else { resolve(); }
+        });
+    });
+}
+
+async function archiveBatch(channel, source, destination, guard) {
+    /* eslint-disable no-await-in-loop -- Never acknowledge a source delivery before its own archive confirmation. */
+    for (let count = 0; count < 256; count += 1) {
+        if (count % 16 === 0 && !await guard()) { return; }
+        const delivery = await channel.get(source, { noAck: false });
+        if (!delivery) { return; }
+        await publishConfirmed(channel, destination, delivery);
+        channel.ack(delivery);
+    }
+    /* eslint-enable no-await-in-loop */
+}
+
+async function confirmedArchive(url, source, destination, guard) {
+    if (!url) { throw new Error('Queue archive transport is unavailable'); }
+    const connection = await amqp.connect(url, { timeout: 4000 });
+    connection.on('error', () => { return undefined; });
+    const deadline = setTimeout(() => { connection.connection.stream.destroy(); }, 12000).unref();
+    try {
+        const channel = await connection.createConfirmChannel();
+        channel.on('error', () => { return undefined; });
+        await archiveBatch(channel, source, destination, guard);
+        await channel.close();
+    } finally {
+        clearTimeout(deadline);
+        await connection.close().catch(() => { return undefined; });
+    }
+}
+
+function management(url, username, password) {
+    const origin = new URL(url);
+    if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
+        throw new Error('Invalid topology broker URL');
+    }
+    const authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+    return async function request(method, path, body) {
+        const response = await fetch(new URL(`/api/${path}`, origin), {
+            method, redirect: 'error', headers: { authorization, 'content-type': 'application/json' },
+            ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5000)
+        });
+        if (!response.ok) { throw new Error(`Topology broker HTTP ${response.status}`); }
+        if (method === 'GET') { return responseJson(response, limit); }
+        await response.body?.cancel();
+        return undefined;
+    };
+}
+
+function archiveURL(value, { url, vhost, username, password }) {
+    if (!value) { return undefined; }
+    const uri = new URL(value);
+    if (!['amqp:', 'amqps:'].includes(uri.protocol) || uri.hostname !== new URL(url).hostname
+        || (decodeURIComponent(uri.pathname.slice(1)) || '/') !== vhost || uri.search || uri.hash
+        || decodeURIComponent(uri.username) !== username || decodeURIComponent(uri.password) !== password) {
+        throw new Error('Archive transport must use the topology broker and vhost identity');
+    }
+    return uri.toString();
+}
+
+async function confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard) {
+    await confirmedArchive(amqpUrl, name, archive, async () => {
+        const target = await request('GET', `queues/${host}/${encoded(archive)}`);
+        if (!target.durable || target.auto_delete || target.exclusive || target.policy || target.operator_policy
+            || target.consumers !== 0 || target.messages_unacknowledged !== 0
+            || Object.keys(target.arguments ?? {}).length || Object.keys(target.effective_policy_definition ?? {}).length) {
+            throw new Error('Archive queue has a consumer, expiry, overflow, or unexpected settings');
+        }
+        return guard();
+    });
+}
+
+async function deleteEmpty(request, host, name, guard) {
+    const path = `queues/${host}/${encoded(name)}`;
+    const queue = await request('GET', path);
+    if (queue.type !== 'classic' || queue.messages_ready !== 0 || queue.messages_unacknowledged !== 0 || queue.consumers !== 0) {
+        throw new Error('Only an idle, empty classic queue can be deleted');
+    }
+    if (await guard()) { await request('DELETE', `${path}?if-empty=true&if-unused=true`); }
+}
+
+function mutate(request, host, amqpUrl, operation, guard) {
+    const { action, resource, item, name, archive } = operation;
+    switch (action) {
+        case 'bind':
+            return request('POST', bindingPath(host, item), { routing_key: item.routing_key, arguments: item.arguments ?? {} });
+        case 'unbind':
+            return request('DELETE', `${bindingPath(host, item)}/${encoded(item.properties_key)}`);
+        case 'delete-empty':
+            return deleteEmpty(request, host, name, guard);
+        case 'archive':
+            return confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard);
+        case 'put':
+            return request('PUT', resourcePath(host, resource, item), definition(item));
+        default:
+            throw new Error('Invalid topology operation');
+    }
+}
+
+export default function rabbitmqTopologyAccess({ url, vhost, username, password, amqpUrl }) {
+    const request = management(url, username, password);
+    const archive = archiveURL(amqpUrl, { url, vhost, username, password });
+    const host = encoded(vhost);
+    return {
+        async inventory() {
+            const [exchanges, queues, bindings, shovels, upstreams, upstreamSets, policies] = await Promise.all([
+                request('GET', `exchanges/${host}`), request('GET', `queues/${host}`), request('GET', `bindings/${host}`),
+                ...components.map((component) => { return request('GET', `parameters/${component}/${host}`); }),
+                request('GET', `policies/${host}`)
+            ]);
+            if (![exchanges, queues, bindings, shovels, upstreams, upstreamSets, policies].every(Array.isArray)) {
+                throw new Error('Incomplete topology inventory');
+            }
+            return { exchanges, queues, bindings, parameters: [...shovels, ...upstreams, ...upstreamSets], policies };
+        },
+        async apply(operation, guard) {
+            if (!await guard()) { return false; }
+            await mutate(request, host, archive, operation, guard);
+            return true;
+        }
+    };
+}

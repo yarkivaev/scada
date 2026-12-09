@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { deserialize } from 'node:v8';
+import { setTimeout as delay } from 'node:timers/promises';
+import autonomousTopology from '../../src/application/control/autonomousTopology.js';
+import { topologyDigest } from '../../src/application/control/topologyLifecycle.js';
+import rabbitmqTopologyAccess from '../../src/infrastructure/management/rabbitmqTopologyAccess.js';
 import amqp from 'amqplib';
 import { GenericContainer, Wait } from 'testcontainers';
 import queueOperations from '../../src/application/control/queueOperations.js';
@@ -83,6 +88,47 @@ async function exercise(call, broker, channel) {
     assert.equal(audit.entries.find(({ event }) => { return event === 'approved'; }).actor, 'fixture-operator');
 }
 
+async function autonomousExercise(call, brokerSettings, channel) {
+    const prefix = `/integration/queue-control/${randomUUID()}`;
+    const desiredKey = `${prefix}-active`;
+    const retired = 'retained';
+    const archive = 'retained.archive';
+    const replacement = { source: 'measurements', destination: 'working', destination_type: 'queue', routing_key: 'line.#', arguments: {} };
+    const config = { desiredKey, desired: { queues: [], exchanges: [], parameters: [], policies: [], bindings: [replacement] },
+        retirements: [{ queue: retired, archive, isolated: true, exclusiveQueueAccess: true, replacements: [replacement] }] };
+    const adapter = rabbitmqTopologyAccess(brokerSettings);
+    const store = queueStore(call, prefix);
+    const options = { store, config, revisionKeys: [], adapter, allowWrites: true, clock: Date.now };
+    const putRevision = (digest) => { return call('/v3/kv/put', { key: Buffer.from(desiredKey).toString('base64'),
+        value: Buffer.from(JSON.stringify(digest)).toString('base64') }); };
+    await putRevision('different-deployment');
+    await autonomousTopology(options).tick();
+    assert.equal((await channel.checkQueue(retired)).messageCount, 2);
+    await putRevision(topologyDigest(config));
+    /* eslint-disable no-await-in-loop -- Each stage must survive a controller restart before the next. */
+    for (let step = 0; step < 25; step += 1) {
+        await autonomousTopology(options).tick();
+        const current = await store.read();
+        assert.notEqual(current.state.topologyPlan?.status, 'uncertain', JSON.stringify(current.state.topologyPlan));
+        if (current.state.topologyPlan?.action === 'delete-empty' && current.state.topologyPlan?.status === 'applied') { break; }
+        await delay(800);
+    }
+    /* eslint-enable no-await-in-loop */
+    const { queues } = await adapter.inventory();
+    assert.ok(!queues.some(({ name }) => { return name === retired; }));
+    assert.equal((await channel.checkQueue(archive)).messageCount, 2);
+    const first = await channel.get(archive);
+    const second = await channel.get(archive);
+    assert.deepEqual([first, second].map(({ content }) => {
+        const row = deserialize(content);
+        assert.equal(row.fields.routingKey, 'line.temperature');
+        return row.content.toString();
+    }), ['before', 'restored']);
+    channel.ack(first);
+    channel.ack(second);
+    await deliver(channel, 'still-live');
+}
+
 export default async function queueControlContainer(call) {
     const rabbit = await new GenericContainer('rabbitmq:3.13-management-alpine')
         .withEnvironment({ RABBITMQ_DEFAULT_USER: credentials.username, RABBITMQ_DEFAULT_PASS: credentials.password })
@@ -96,6 +142,8 @@ export default async function queueControlContainer(call) {
             const broker = rabbitmqQueueAccess({ ...credentials, url: `http://${host}:${rabbit.getMappedPort(15672)}`,
                 node: 'fixture-edge', vhost: '/', shovels: false });
             await exercise(call, broker, channel);
+            const amqpUrl = `amqp://${credentials.username}:${credentials.password}@${host}:${rabbit.getMappedPort(5672)}`;
+            await autonomousExercise(call, { ...credentials, url: `http://${host}:${rabbit.getMappedPort(15672)}`, vhost: '/', amqpUrl }, channel);
         } finally { await connection.close(); }
     } finally { await rabbit.stop(); }
     process.stdout.write('Queue control preserves backlog, verifies delivery, persists approval across restart, and rolls back an exact binding\n');
