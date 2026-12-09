@@ -53,6 +53,19 @@ function message(index) {
         end: 1700000060000 + index * 60000, duration: 60, tags: [] }));
 }
 async function count(pool) { return Number((await pool.query('SELECT count(*) FROM segments')).rows[0].count); }
+async function waitForSink(fixture, probe, milliseconds, phase) {
+    try {
+        await until(async () => {
+            const { exitCode, signalCode } = fixture.child;
+            assert.ok(exitCode === null && signalCode === null, `Sink exited (code=${exitCode}, signal=${signalCode})`);
+            return probe();
+        }, milliseconds);
+    } catch (cause) {
+        const transactionCount = await count(fixture.pool).catch(() => {return 'unavailable'});
+        const queue = await fixture.channel?.checkQueue('scada.segments.ingest').catch(() => {return undefined});
+        throw new Error(`${phase}: stored=${transactionCount}, ready=${queue?.messageCount ?? 'unavailable'}, consumers=${queue?.consumerCount ?? 'unavailable'}\n${fixture.output.slice(-4000)}`, { cause });
+    }
+}
 async function drained(fixture) {
     const response = await fetch(`${fixture.managementUrl}/api/queues/%2F/scada.segments.ingest`, {
         headers: { authorization: `Basic ${Buffer.from('streams:streams').toString('base64')}` }, signal: AbortSignal.timeout(2000)
@@ -98,7 +111,7 @@ describe('supervisor sink durable recovery integration', function() {
         assert.equal(policy.exitCode, 0);
         await fixture.channel.bindQueue('scada.segments.ingest', 'scada.segments', '#');
         Object.assign(fixture, { port: await freePort() });processFor(fixture);
-        await until(() => {return healthy(fixture.port)}, 60000);
+        await waitForSink(fixture, () => {return healthy(fixture.port)}, 60000, 'Initial readiness');
         await fixture.pool.query(`CREATE TABLE test_ingest_delay (ms integer); INSERT INTO test_ingest_delay VALUES (10);
             CREATE FUNCTION test_slow_insert() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN PERFORM pg_sleep((SELECT ms::float / 1000 FROM test_ingest_delay)); RETURN NEW; END $$;
@@ -113,8 +126,8 @@ describe('supervisor sink durable recovery integration', function() {
         for (let index = 0; index < 600; index += 1) {
             fixture.channel.publish('scada.segments', 'integration-machine', message(index), { persistent: true });
         }
-        await until(async () => { return await count(fixture.pool) === 600; }, 60000);
-        await until(() => {return drained(fixture)});
+        await waitForSink(fixture, async () => {return await count(fixture.pool) === 600}, 60000, 'Backlog persistence');
+        await waitForSink(fixture, () => {return drained(fixture)}, 30000, 'Backlog acknowledgements');
         assert.equal(fixture.child.exitCode, null, fixture.output);
         await fixture.pool.query('UPDATE segments SET tags=$1 WHERE start_time=$2', ['["operator-label"]', new Date(1700000000000)]);
         const previous = (await fixture.pool.query('SELECT updated_at FROM segments WHERE start_time=$1', [new Date(1700000000000)])).rows[0].updated_at;
