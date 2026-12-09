@@ -38,7 +38,7 @@ function processFor(fixture) {
         FLUSH_INTERVAL: '1', STOMP_ACCEPT_TIMEOUT_MS: '500', STOMP_PREFETCH: '128', RETENTION_ENABLED: 'false', ...fixture.env
     }, stdio: ['ignore', 'pipe', 'pipe'] });
     fixture.output = '';
-    for (const stream of [child.stdout, child.stderr]) { stream.on('data', chunk => { fixture.output += chunk.toString(); }); }
+    for (const stream of [child.stdout, child.stderr]) { stream.on('data', chunk => { fixture.output = (fixture.output + chunk.toString()).slice(-16000); }); }
     fixture.child = child;
     return child;
 }
@@ -53,6 +53,13 @@ function message(index) {
         end: 1700000060000 + index * 60000, duration: 60, tags: [] }));
 }
 async function count(pool) { return Number((await pool.query('SELECT count(*) FROM segments')).rows[0].count); }
+async function inspectIngestQueue(fixture) {
+    const response = await fetch(`${fixture.managementUrl}/api/queues/%2F/scada.segments.ingest`, {
+        headers: { authorization: `Basic ${Buffer.from('streams:streams').toString('base64')}` }, signal: AbortSignal.timeout(2000)
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+}
 async function waitForSink(fixture, probe, milliseconds, phase) {
     try {
         await until(async () => {
@@ -62,16 +69,12 @@ async function waitForSink(fixture, probe, milliseconds, phase) {
         }, milliseconds);
     } catch (cause) {
         const transactionCount = await count(fixture.pool).catch(() => {return 'unavailable'});
-        const queue = await fixture.channel?.checkQueue('scada.segments.ingest').catch(() => {return undefined});
-        throw new Error(`${phase}: stored=${transactionCount}, ready=${queue?.messageCount ?? 'unavailable'}, consumers=${queue?.consumerCount ?? 'unavailable'}\n${fixture.output.slice(-4000)}`, { cause });
+        const queue = await inspectIngestQueue(fixture).catch(() => {return undefined});
+        throw new Error(`${phase}: stored=${transactionCount}, ready=${queue?.messages_ready ?? 'unavailable'}, unacknowledged=${queue?.messages_unacknowledged ?? 'unavailable'}, consumers=${queue?.consumers ?? 'unavailable'}\n${fixture.output}`, { cause });
     }
 }
 async function drained(fixture) {
-    const response = await fetch(`${fixture.managementUrl}/api/queues/%2F/scada.segments.ingest`, {
-        headers: { authorization: `Basic ${Buffer.from('streams:streams').toString('base64')}` }, signal: AbortSignal.timeout(2000)
-    });
-    assert.equal(response.status, 200);
-    const queue = await response.json();
+    const queue = await inspectIngestQueue(fixture);
     return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.consumers === 1;
 }
 async function writtenAt(fixture, index) {
@@ -305,10 +308,11 @@ describe('supervisor sink durable recovery integration', function() {
             }
             const terminal = { ...row(machine, start), end: start + 501000, duration: 501 };
             publish({ ...terminal, type: 'split' });publish(terminal);
-            await until(async () => {
+            await waitForSink(fixture, async () => {
                 const result = await fixture.pool.query('SELECT duration FROM segments WHERE machine=$1', [machine]);
                 return result.rows[0]?.duration === 501;
-            });await until(empty);
+            }, 30000, 'Alternating snapshots terminal write');
+            await waitForSink(fixture, empty, 30000, 'Alternating snapshots terminal write acknowledgements');
             const commits = await fixture.pool.query('SELECT count(*)::int writes,count(DISTINCT tx)::int commits FROM test_segment_commits WHERE machine=$1', [machine]);
             process.stdout.write(`        snapshot fixture: ${JSON.stringify({ messages: 1002, ...commits.rows[0] })}\n`);
             assert.equal(commits.rows[0].writes, 1002);
@@ -316,10 +320,10 @@ describe('supervisor sink durable recovery integration', function() {
             await fixture.pool.query('UPDATE segments SET tags=$1 WHERE machine=$2', ['["operator"]', machine]);
             const before = (await fixture.pool.query('SELECT updated_at FROM segments WHERE machine=$1', [machine])).rows[0].updated_at;
             publish(terminal);
-            await until(async () => {
+            await waitForSink(fixture, async () => {
                 const result = await fixture.pool.query('SELECT updated_at FROM segments WHERE machine=$1', [machine]);
                 return result.rows[0].updated_at.getTime() > before.getTime();
-            });
+            }, 30000, 'Alternating snapshots replay write');
             const result = await fixture.pool.query('SELECT tags,duration FROM segments WHERE machine=$1', [machine]);
             assert.equal(result.rows.length, 1);assert.equal(result.rows[0].tags, '["operator"]');assert.equal(result.rows[0].duration, 501);
         });
@@ -331,10 +335,11 @@ describe('supervisor sink durable recovery integration', function() {
                 publish({ ...row(machine, start, 'on', 0), end: start + (index + 1) * 1000 });
             }
             publish({ ...row(machine, start, 'on', 1001), end: start + 1001000 });
-            await until(async () => {
+            await waitForSink(fixture, async () => {
                 const rows = (await fixture.pool.query('SELECT duration FROM segments WHERE machine=$1', [machine])).rows;
                 return rows[0]?.duration === 1001;
-            });await until(empty);
+            }, 30000, 'Plain snapshots terminal write');
+            await waitForSink(fixture, empty, 30000, 'Plain snapshots terminal write acknowledgements');
             const result = await fixture.pool.query('SELECT count(*)::int writes,count(DISTINCT tx)::int commits FROM test_segment_commits WHERE machine=$1', [machine]);
             process.stdout.write(`        plain snapshots: ${JSON.stringify({ messages: 1001, ...result.rows[0] })}\n`);
             const { rows: phases } = await fixture.pool.query(
@@ -347,10 +352,11 @@ describe('supervisor sink durable recovery integration', function() {
         it('isolates a poison row after rollback while acknowledging the valid neighbours', async () => {
             const start = 1700300000000;const machine = 'transaction-poison';
             publish(row(machine, start, 'on'));publish(row(machine, start + 60000, 'invalid-test'));publish(row(machine, start + 120000));
-            await until(async () => {
+            await waitForSink(fixture, async () => {
                 const result = await fixture.pool.query('SELECT count(*)::int total FROM segments WHERE machine=$1', [machine]);
                 return result.rows[0].total === 2;
-            });await until(empty);
+            }, 30000, 'Poison batch valid neighbours');
+            await waitForSink(fixture, empty, 30000, 'Poison batch valid neighbours acknowledgements');
             const commits = await fixture.pool.query('SELECT count(DISTINCT tx)::int total FROM test_segment_commits WHERE machine=$1', [machine]);
             assert.equal(commits.rows[0].total, 2);
             assert.equal(fixture.child.exitCode, null, fixture.output);
