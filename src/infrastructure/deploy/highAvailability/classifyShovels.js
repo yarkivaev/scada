@@ -22,10 +22,18 @@ function assertEdge(uri, central) {
     if (host === new URL(central).host) { throw new TypeError(`Classification shovel must stay off the central broker ${host}`); }
     return uri;
 }
-function homeOf(group, rules) {
+function groupOf(group, rules) {
     const rule = rules.groups.find(({ id }) => { return id === group; });
     if (!rule) { throw new TypeError(`Unknown classify group ${group}`); }
-    return rule.home ?? rule.preference[0];
+    return rule;
+}
+function requireShovelQueues(group, source, destination, mesh) {
+    const nodes = [source, destination];
+    const eligibleOnly = mesh.groupQueuePlacement === 'eligible';
+    if (nodes.some((node) => { return mesh.exchangeOnlyNodes?.includes(node) || (eligibleOnly && !group.preference?.includes(node)); })
+        || ((eligibleOnly || mesh.exchangeOnlyNodes?.length) && !group.keys?.length)) {
+        throw new TypeError(`Classification shovel for ${group.id} needs queues on both placement nodes`);
+    }
 }
 function ownerOf(row) {
     return row?.pending ?? row?.active;
@@ -55,8 +63,11 @@ export function shovelsFor(record, brokers, central, rules) {
     return Object.entries(record).flatMap(([group, row]) => {
         const owner = ownerOf(row);
         if (!owner) { return []; }
-        const home = homeOf(group, rules);
-        return owner === home ? [] : [shovel(group, home, owner, brokers, { central, prefix: rules.mesh.groupQueuePrefix })];
+        const placement = groupOf(group, rules);
+        const home = placement.home ?? placement.preference[0];
+        if (owner === home) { return []; }
+        requireShovelQueues(placement, home, owner, rules.mesh);
+        return [shovel(group, home, owner, brokers, { central, prefix: rules.mesh.groupQueuePrefix })];
     });
 }
 function belongs(row, uri) {

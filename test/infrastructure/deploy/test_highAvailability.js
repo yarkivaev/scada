@@ -99,6 +99,30 @@ describe('declarative high-availability reconciliation', function() {
         }, /exchange-only.*shovel/iu);
     });
 
+    it('rejects a stale persisted shovel owner with no queue under the active placement', function() {
+        const settings = compileClassifierRules({
+            ...rules,
+            mesh: { ...rules.mesh, groupQueuePlacement: 'eligible' }
+        });
+        const brokers = { alpha: 'amqp://alpha', beta: 'amqp://beta', gamma: 'amqp://gamma' };
+        assert.throws(() => {
+            shovelsFor({ mix: { active: 'alpha', pending: 'gamma' } }, brokers, 'amqp://cloud', settings);
+        }, /shovel.*queue/iu);
+        assert.equal(shovelsFor({ mix: { active: 'alpha', pending: 'beta' } }, brokers, 'amqp://cloud', settings).length, 1);
+    });
+
+    it('rejects a group without routing keys that could require a classification shovel', function() {
+        for (const placement of [{ groupQueuePlacement: 'eligible' }, { exchangeOnlyNodes: ['gamma'] }]) {
+            assert.throws(() => {
+                compileClassifierRules({
+                    ...rules,
+                    groups: [{ ...rules.groups[0], keys: [] }],
+                    mesh: { ...rules.mesh, ...placement }
+                });
+            }, /routing keys.*shovel/u);
+        }
+    });
+
     it('prunes only configured queue bindings and shovels', function() {
         const owns = brokerOwnership({ queues: [{ name: 'factory.live' }] }, rules, ['old-transfer']);
         assert.equal(owns.ownsBinding({ source: 'factory.mesh', destination_type: 'queue', destination: 'factory.live' }), true);

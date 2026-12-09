@@ -43,7 +43,7 @@ export default function queueTopologyAudit(scopes, contracts) {
         function fresh(snapshot) {
             return snapshot?.complete && snapshot.at <= now && now - snapshot.at <= maxAgeMs;
         }
-        const referencesComplete = snapshots.every((snapshot) => {
+        const observedReferencesComplete = snapshots.every((snapshot) => {
             return fresh(snapshot) && Array.isArray(snapshot.queueReferences) && snapshot.queueReferencesComplete !== false;
         });
         const references = snapshots.flatMap(({ queueReferences = [], node, vhost }) => {
@@ -51,6 +51,7 @@ export default function queueTopologyAudit(scopes, contracts) {
         });
         return coverage.map(({ scope, inventoryAll, patterns, verifyQueues }) => {
             const snapshot = snapshots.find((row) => { return sameScope(scope, row); });
+            const referencesComplete = scope.referenceCoverage !== 'local' && observedReferencesComplete;
             const report = { ...scope, complete: Boolean(fresh(snapshot)), referencesComplete, missingQueues: [], missingBindings: [],
                 unexpectedBindings: [], undeclaredQueues: [], ...(inventoryAll && { matchesDeclaredTopology: null }) };
             if (!report.complete) { return report; }

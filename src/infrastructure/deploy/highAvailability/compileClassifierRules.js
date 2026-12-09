@@ -1,12 +1,16 @@
 function validateQueuePlacement({ groups, mesh }) {
     const exchangeOnly = new Set(mesh?.exchangeOnlyNodes);
-    for (const { id, home, preference } of groups) {
-        if (mesh?.groupQueuePlacement === 'eligible' && (!preference?.length || !preference.includes(home ?? preference[0]))) {
+    const eligibleOnly = mesh?.groupQueuePlacement === 'eligible';
+    for (const { id, home, preference, keys } of groups) {
+        if (eligibleOnly && (!preference?.length || !preference.includes(home ?? preference[0]))) {
             throw new TypeError(`Classify group ${id} home must be eligible`);
         }
         const source = home ?? preference?.[0];
         if (preference?.some((node) => { return node !== source && (exchangeOnly.has(source) || exchangeOnly.has(node)); })) {
             throw new TypeError(`Classify group ${id} uses an exchange-only node for a shovel`);
+        }
+        if ((eligibleOnly || exchangeOnly.size > 0) && preference?.length > 1 && !keys?.length) {
+            throw new TypeError(`Classify group ${id} needs routing keys for a shovel`);
         }
     }
 }
