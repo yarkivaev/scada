@@ -36,6 +36,24 @@ describe('queue control safety observations', () => {
 });
 
 describe('queue topology audit', () => {
+    it('preserves a backlog when broker inventory covers only local shovel references', async () => {
+        const { default: queueMonitor } = await import('../../../src/application/control/queueMonitor.js');
+        const scope = { node: 'edge', vhost: '/' };
+        const snapshot = { ...scope, at: 100000, complete: true, queueReferences: [], bindings: [],
+            queues: [{ name: 'legacy', consumers: 0, ready: 2, unacked: 0 }] };
+        const monitor = queueMonitor({
+            ...scope, contracts: [], rules: [], clock: () => { return 100000; },
+            topologyAudit: [{ ...scope, queuePatterns: ['^legacy$'], referenceCoverage: 'local' }],
+            samples: [{ ...scope, async sample() { return snapshot; } }],
+            async witness() { return {}; }
+        });
+        await monitor.observe();
+        const [report] = monitor.health().topologyAudit;
+        assert.equal(report.referencesComplete, false);
+        assert.equal(report.undeclaredQueues[0].recommendation, 'verify-route');
+        assert.equal(report.undeclaredQueues[0].remainder, 'preserve');
+    });
+
     it('compares exact bindings and proposes conserving an undeclared queue backlog only outside live references', async () => {
         const { default: queueMonitor } = await import('../../../src/application/control/queueMonitor.js');
         const now = 100000;

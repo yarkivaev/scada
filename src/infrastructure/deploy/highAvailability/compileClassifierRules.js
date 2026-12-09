@@ -1,5 +1,23 @@
+function validateQueuePlacement({ groups, mesh }) {
+    const exchangeOnly = new Set(mesh?.exchangeOnlyNodes);
+    const eligibleOnly = mesh?.groupQueuePlacement === 'eligible';
+    for (const { id, home, preference, keys } of groups) {
+        if (eligibleOnly && (!preference?.length || !preference.includes(home ?? preference[0]))) {
+            throw new TypeError(`Classify group ${id} home must be eligible`);
+        }
+        const source = home ?? preference?.[0];
+        if (preference?.some((node) => { return node !== source && (exchangeOnly.has(source) || exchangeOnly.has(node)); })) {
+            throw new TypeError(`Classify group ${id} uses an exchange-only node for a shovel`);
+        }
+        if ((eligibleOnly || exchangeOnly.size > 0) && preference?.length > 1 && !keys?.length) {
+            throw new TypeError(`Classify group ${id} needs routing keys for a shovel`);
+        }
+    }
+}
+
 /** Expand reusable group workloads and shared watermark URLs into the mounted rules. */
 export function compileClassifierRules({ workloads, watermarks, ...rules }) {
+    validateQueuePlacement(rules);
     const groups = new Set(rules.groups.map(({ id }) => { return id; }));
     const local = { ...rules.local };
     for (const { name, nodes, groups: owned } of workloads ?? []) {

@@ -43,6 +43,86 @@ describe('declarative high-availability reconciliation', function() {
         assert.equal(new URL(shovel.value['dest-uri']).host, 'beta');
     });
 
+    it('keeps the shared mesh but declares dedicated queues only on eligible nodes when configured', function() {
+        const peers = { alpha: 'amqp://alpha', beta: 'amqp://beta', gamma: 'amqp://gamma' };
+        const settings = {
+            ...rules,
+            groups: [
+                { id: 'mix', home: 'alpha', preference: ['alpha'], stores: ['alpha', 'beta'], keys: ['temperature.#'] },
+                { id: 'line', home: 'beta', preference: ['beta', 'gamma'], keys: ['weight.#'] }
+            ],
+            mesh: { ...rules.mesh, groupQueuePlacement: 'eligible' }
+        };
+        for (const [node, expected] of [['alpha', 'calc.mix'], ['beta', 'calc.line'], ['gamma', 'calc.line']]) {
+            const topology = classifierFederation(node, peers, settings);
+            assert.deepEqual(topology.queues.map(({ name }) => { return name; }), ['calculations', expected]);
+            assert.deepEqual(topology.bindings.filter(({ destination }) => { return destination.startsWith('calc.'); })
+                .map(({ destination }) => { return destination; }), [expected]);
+            assert.deepEqual(topology.bindings.filter(({ destination }) => { return destination === 'calculations'; })
+                .map(({ routing_key }) => { return routing_key; }), ['temperature.#', 'weight.#']);
+            assert.equal(topology.parameters.length, 2);
+        }
+    });
+
+    it('rejects an eligible-only queue configuration with no queue at the shovel source', function() {
+        assert.throws(() => {
+            compileClassifierRules({
+                ...rules,
+                groups: [{ ...rules.groups[0], home: 'gamma' }],
+                mesh: { ...rules.mesh, groupQueuePlacement: 'eligible' }
+            });
+        }, /home .* eligible/u);
+    });
+
+    it('keeps exchange routing on a legacy MQTT node without declaring unused AMQP queues', function() {
+        const settings = compileClassifierRules({
+            ...rules,
+            groups: [{ ...rules.groups[0], preference: ['alpha'] }],
+            mesh: { ...rules.mesh, groupQueuePlacement: 'eligible', exchangeOnlyNodes: ['alpha'] }
+        });
+        const peers = { alpha: 'amqp://alpha', beta: 'amqp://beta' };
+        const home = classifierFederation('alpha', peers, settings);
+        const peer = classifierFederation('beta', peers, settings);
+        assert.deepEqual(home.queues, []);
+        assert.deepEqual(home.bindings.map(({ source, destination, routing_key }) => { return [source, destination, routing_key]; }),
+            [['telemetry', 'telemetry.mesh', 'temperature.#']]);
+        assert.equal(home.parameters[0].name, 'mirror-beta');
+        assert.deepEqual(peer.queues.map(({ name }) => { return name; }), ['calculations']);
+    });
+
+    it('rejects an exchange-only node that an AMQP classification shovel could target', function() {
+        assert.throws(() => {
+            compileClassifierRules({
+                ...rules,
+                mesh: { ...rules.mesh, groupQueuePlacement: 'eligible', exchangeOnlyNodes: ['beta'] }
+            });
+        }, /exchange-only.*shovel/iu);
+    });
+
+    it('rejects a stale persisted shovel owner with no queue under the active placement', function() {
+        const settings = compileClassifierRules({
+            ...rules,
+            mesh: { ...rules.mesh, groupQueuePlacement: 'eligible' }
+        });
+        const brokers = { alpha: 'amqp://alpha', beta: 'amqp://beta', gamma: 'amqp://gamma' };
+        assert.throws(() => {
+            shovelsFor({ mix: { active: 'alpha', pending: 'gamma' } }, brokers, 'amqp://cloud', settings);
+        }, /shovel.*queue/iu);
+        assert.equal(shovelsFor({ mix: { active: 'alpha', pending: 'beta' } }, brokers, 'amqp://cloud', settings).length, 1);
+    });
+
+    it('rejects a group without routing keys that could require a classification shovel', function() {
+        for (const placement of [{ groupQueuePlacement: 'eligible' }, { exchangeOnlyNodes: ['gamma'] }]) {
+            assert.throws(() => {
+                compileClassifierRules({
+                    ...rules,
+                    groups: [{ ...rules.groups[0], keys: [] }],
+                    mesh: { ...rules.mesh, ...placement }
+                });
+            }, /routing keys.*shovel/u);
+        }
+    });
+
     it('prunes only configured queue bindings and shovels', function() {
         const owns = brokerOwnership({ queues: [{ name: 'factory.live' }] }, rules, ['old-transfer']);
         assert.equal(owns.ownsBinding({ source: 'factory.mesh', destination_type: 'queue', destination: 'factory.live' }), true);
