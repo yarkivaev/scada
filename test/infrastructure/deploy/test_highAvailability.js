@@ -43,6 +43,37 @@ describe('declarative high-availability reconciliation', function() {
         assert.equal(new URL(shovel.value['dest-uri']).host, 'beta');
     });
 
+    it('keeps the shared mesh but declares dedicated queues only on eligible nodes when configured', function() {
+        const peers = { alpha: 'amqp://alpha', beta: 'amqp://beta', gamma: 'amqp://gamma' };
+        const settings = {
+            ...rules,
+            groups: [
+                { id: 'mix', home: 'alpha', preference: ['alpha'], stores: ['alpha', 'beta'], keys: ['temperature.#'] },
+                { id: 'line', home: 'beta', preference: ['beta', 'gamma'], keys: ['weight.#'] }
+            ],
+            mesh: { ...rules.mesh, groupQueuePlacement: 'eligible' }
+        };
+        for (const [node, expected] of [['alpha', 'calc.mix'], ['beta', 'calc.line'], ['gamma', 'calc.line']]) {
+            const topology = classifierFederation(node, peers, settings);
+            assert.deepEqual(topology.queues.map(({ name }) => { return name; }), ['calculations', expected]);
+            assert.deepEqual(topology.bindings.filter(({ destination }) => { return destination.startsWith('calc.'); })
+                .map(({ destination }) => { return destination; }), [expected]);
+            assert.deepEqual(topology.bindings.filter(({ destination }) => { return destination === 'calculations'; })
+                .map(({ routing_key }) => { return routing_key; }), ['temperature.#', 'weight.#']);
+            assert.equal(topology.parameters.length, 2);
+        }
+    });
+
+    it('rejects an eligible-only queue configuration with no queue at the shovel source', function() {
+        assert.throws(() => {
+            compileClassifierRules({
+                ...rules,
+                groups: [{ ...rules.groups[0], home: 'gamma' }],
+                mesh: { ...rules.mesh, groupQueuePlacement: 'eligible' }
+            });
+        }, /home .* eligible/u);
+    });
+
     it('prunes only configured queue bindings and shovels', function() {
         const owns = brokerOwnership({ queues: [{ name: 'factory.live' }] }, rules, ['old-transfer']);
         assert.equal(owns.ownsBinding({ source: 'factory.mesh', destination_type: 'queue', destination: 'factory.live' }), true);
