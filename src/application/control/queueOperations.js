@@ -123,12 +123,12 @@ function records(store, node, now) {
 }
 
 /** Plan-only by default. The store commits each transition and audit entry atomically. */
-export default function queueOperations({ store, node, rules, observe, detach, attach, now = Date.now, allowWrites = true }) {
+export default function queueOperations({ store, node, rules, observe, detach, attach, now = Date.now, allowWrites = true, defaultMode }) {
     const byId = new Map(rules.map((rule) => { return [rule.id, rule]; }));
     if (byId.size !== rules.length || rules.some((rule) => { return !validRule(rule); })) {
         throw new Error('Invalid queue action rule or replacement binding');
     }
-    const runtime = { store, rules, observe, detach, attach, now, allowWrites, byId };
+    const runtime = { store, rules, observe, detach, attach, now, allowWrites, byId, defaultMode };
     const record = records(store, node, now);
     return { tick() { return tick(runtime, record); }, ...queueOperator(runtime, record) };
 }

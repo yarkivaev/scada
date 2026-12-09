@@ -1,0 +1,166 @@
+import { planTopology, topologyDigest } from './topologyLifecycle.js';
+
+const formats = ['exchanges', 'queues', 'bindings', 'parameters', 'policies'];
+const guarded = ['dispatching', 'uncertain'];
+const allowedComponents = ['shovel', 'federation-upstream', 'federation-upstream-set'];
+
+function validRetirement(rule, desired, archives) {
+    return typeof rule.queue === 'string' && rule.queue && typeof rule.archive === 'string' && rule.archive
+        && !archives.has(rule.queue) && !desired.queues.some(({ name }) => { return name === rule.archive; })
+        && rule.exclusiveQueueAccess === true && Array.isArray(rule.replacements)
+        && (rule.isolated === true || (rule.replacements.length > 0 && Boolean(rule.proofs?.access)));
+}
+
+export function topologyConfiguration(config, prefix, vhost) {
+    const { desired, desiredKey, retirements = [] } = config;
+    if (!desired || !formats.every((key) => { return Array.isArray(desired[key]); })
+        || !Object.values(desired).every((items) => { return Array.isArray(items) && items.every((item) => {
+            return item && (item.vhost === undefined || item.vhost === vhost);
+        }); }) || !desired.parameters.every(({ component }) => { return allowedComponents.includes(component); })
+        || typeof desiredKey !== 'string' || !desiredKey.startsWith('/') || desiredKey.startsWith(`${prefix}/`) || !Array.isArray(retirements)) {
+        throw new Error('Invalid autonomous topology configuration');
+    }
+    const archives = new Set(retirements.map(({ archive }) => { return archive; }));
+    if (archives.size !== retirements.length || new Set(retirements.map(({ queue }) => { return queue; })).size !== retirements.length
+        || !retirements.every((rule) => { return validRetirement(rule, desired, archives); })) {
+        throw new Error('Invalid autonomous topology retirements');
+    }
+    return { desired, desiredKey, retirements };
+}
+
+function noShovelReferences(queue, live) {
+    return !live.parameters.some(({ component, value }) => {
+        return component === 'shovel' && (value?.['src-queue'] === queue || value?.['dest-queue'] === queue
+            || (['', undefined].includes(value?.['dest-exchange']) && value?.['dest-exchange-key'] === queue));
+    });
+}
+
+function retirementReady(rule, live, proof, checkpoint) {
+    return noShovelReferences(rule.queue, live) && (rule.isolated === true
+        || ['collection', 'recalculation', 'central', 'access'].every((phase) => {
+            return proof?.[phase] === true && (!checkpoint || proof.observedAt?.[phase] > checkpoint);
+        }));
+}
+
+function describe(operation, witness, epoch) {
+    const { action, resource, name, archive, item } = operation;
+    const summary = { action, resource, name: name ?? item?.name ?? item?.destination,
+        ...(archive && { archive }), ...(resource === 'binding' && { source: item.source, key: item.routing_key }) };
+    return { ...summary, id: topologyDigest([operation, witness, epoch ?? 0]) };
+}
+
+function modeOf(state) { return state.mode ?? 'autonomous'; }
+
+function persist(runtime, row, plan, status, witness) {
+    const topologyPlan = { ...plan, status };
+    const checkpoints = { ...row.state.topologyRetirementCheckpoints };
+    if (['applied', 'reobserve'].includes(status) && plan.action === 'unbind') { checkpoints[plan.name] = runtime.clock(); }
+    if (status === 'applied' && plan.action === 'delete-empty') { delete checkpoints[plan.name]; }
+    return runtime.store.commit(row.revision, { ...row.state, topologyPlan, topologyRetirementCheckpoints: checkpoints },
+        { at: runtime.clock(), event: `topology:${status}`, actor: plan.actor ?? 'controller', plan: topologyPlan }, witness);
+}
+
+async function probe(runtime) {
+    const { store, revisionKeys, config, adapter, continuity } = runtime;
+    const row = await store.read();
+    const [witness, live, proofRows] = await Promise.all([
+        store.witness(revisionKeys, { [config.desiredKey]: runtime.revision }), adapter.inventory(),
+        Promise.all(config.retirements.map(async (rule) => { return [rule.queue, rule.proofs ? await continuity(rule) : {}]; }))
+    ]);
+    const proofs = Object.fromEntries(proofRows);
+    const plan = planTopology(config.desired, live, { retirements: config.retirements,
+        canRetire(rule) { return retirementReady(rule, live, proofs[rule.queue], row.state.topologyRetirementCheckpoints?.[rule.queue]); } });
+    runtime.report({ ready: true, blockers: plan.blockers });
+    return { ...plan, witness, row };
+}
+
+async function settle(runtime, plan, result) {
+    /* eslint-disable no-await-in-loop -- A mode change can race with a completed broker request. */
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const row = await runtime.store.read();
+        if (row.state.topologyPlan?.id !== plan.id || row.state.topologyPlan.status !== 'dispatching'
+            || await persist(runtime, row, plan, result)) { return; }
+    }
+    /* eslint-enable no-await-in-loop */
+    throw new Error('Could not settle the fenced topology operation');
+}
+
+async function dispatch(runtime, row, operation, plan, witness) {
+    if (!await persist(runtime, row, plan, 'dispatching', witness)) { return; }
+    async function guard() {
+        const current = await runtime.store.read();
+        return current.state.topologyPlan?.id === plan.id && current.state.topologyPlan.status === 'dispatching'
+            && current.state.epoch === row.state.epoch && modeOf(current.state) !== 'observe'
+            && runtime.store.guard(current.revision, witness);
+    }
+    let result = 'uncertain';
+    let failure;
+    try { result = await runtime.adapter.apply(operation, guard) ? 'applied' : 'stale'; } catch (error) {
+        // Keep the operation fenced without storing arbitrary broker errors in etcd.
+        failure = /^BROKER_(?:HTTP_[0-9]{3}|TRANSPORT)$/u.test(error.code ?? '') ? error.code : 'OUTCOME_UNKNOWN';
+    }
+    await settle(runtime, { ...plan, ...(failure && { failure }) }, result);
+}
+
+async function advance(runtime, { operation, witness, row }) {
+    if (!operation || !runtime.allowWrites || modeOf(row.state) === 'observe') { return; }
+    const prior = row.state.topologyPlan;
+    if (guarded.includes(prior?.status)) { return; }
+    const plan = describe(operation, witness, row.state.epoch);
+    if (modeOf(row.state) === 'approval' && prior?.id === plan.id && prior.status === 'canceled') { return; }
+    if (modeOf(row.state) === 'approval' && !(prior?.id === plan.id && prior.status === 'approved' && prior.approvalEpoch === (row.state.epoch ?? 0))) {
+        if (prior?.id !== plan.id || prior.status !== 'proposed') { await persist(runtime, row, plan, 'proposed', witness); }
+        return;
+    }
+    await dispatch(runtime, row, operation, { ...plan, ...(prior?.id === plan.id && { actor: prior.actor }) }, witness);
+}
+
+function operator(runtime) {
+    return {
+        async approve(id, actor) {
+            const { row, operation, witness } = await probe(runtime);
+            const plan = row.state.topologyPlan;
+            if (modeOf(row.state) !== 'approval' || plan?.status !== 'proposed' || plan.id !== id || !operation
+                || describe(operation, witness, row.state.epoch).id !== id
+                || !await persist(runtime, row, { ...plan, actor, approvalEpoch: row.state.epoch ?? 0 }, 'approved', witness)) {
+                throw new Error('Topology plan is absent or stale');
+            }
+            return { ...plan, actor, status: 'approved' };
+        },
+        async cancel(id, actor) {
+            const row = await runtime.store.read();
+            const plan = row.state.topologyPlan;
+            if (plan?.id !== id || !['proposed', 'approved'].includes(plan.status)
+                || !await persist(runtime, row, { ...plan, actor }, 'canceled')) { throw new Error('Topology plan cannot be canceled'); }
+            return { ...plan, status: 'canceled' };
+        },
+        async resolve(id, actor, fenced) {
+            const row = await runtime.store.read();
+            const plan = row.state.topologyPlan;
+            if (modeOf(row.state) !== 'observe' || fenced !== true || plan?.id !== id || !guarded.includes(plan.status)) {
+                throw new Error('Pause topology and fence the previous writer before resolving');
+            }
+            const { witness } = await probe(runtime);
+            if (!await persist(runtime, row, { ...plan, actor }, 'reobserve', witness)) { throw new Error('Topology plan changed'); }
+            return { ...plan, status: 'reobserve' };
+        }
+    };
+}
+
+export default function autonomousTopology({ config, store, revisionKeys, adapter, allowWrites, continuity, clock }) {
+    const revision = topologyDigest(config);
+    let report = { ready: false, blockers: [] };
+    const runtime = { config, store, revisionKeys: [...new Set([...revisionKeys, config.desiredKey])],
+        adapter, allowWrites, continuity, clock, revision, report(value) { report = value; } };
+    return {
+        async tick() {
+            const snapshot = await probe(runtime).catch(() => {
+                runtime.report({ ready: false, blockers: [{ blocked: 'inventory-or-etcd-unavailable' }] });
+                return null;
+            });
+            if (snapshot) { await advance(runtime, snapshot); }
+        },
+        health() { return { ...report, revision }; },
+        ...operator(runtime)
+    };
+}

@@ -20,6 +20,14 @@ function auditEnd(prefix, cursor) {
     return path;
 }
 
+async function verifyGuard(call, key, revision, witness) {
+    const response = await call('/v3/kv/txn', {
+        compare: [compare(key, revision), ...Object.entries(witness).map(([item, value]) => { return compare(item, value); })],
+        success: [{ request_range: range(key) }], failure: []
+    });
+    return response.succeeded === true;
+}
+
 /** An atomic, durable state and audit write for the queue controller. */
 export default function queueStore(call, prefix) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/')) {
@@ -32,7 +40,7 @@ export default function queueStore(call, prefix) {
             const row = kvs?.[0];
             return row ? { revision: row.mod_revision, state: record(row.value) } : { revision: '0', state: {} };
         },
-        async witness(keys) {
+        async witness(keys, expected = {}) {
             const { succeeded, responses } = await call('/v3/kv/txn', {
                 success: keys.map((item) => { return { request_range: range(item) }; })
             });
@@ -40,9 +48,13 @@ export default function queueStore(call, prefix) {
             return Object.fromEntries(keys.map((item, index) => {
                 const row = responses[index].response_range?.kvs?.[0];
                 if (!row?.mod_revision) { throw new Error('Queue assignment revision is absent'); }
+                if (Object.hasOwn(expected, item) && decoded(row.value ?? '') !== JSON.stringify(expected[item])) {
+                    throw new Error('Queue topology revision does not match the active configuration');
+                }
                 return [item, row.mod_revision];
             }));
         },
+        guard(revision, witness) { return verifyGuard(call, key, revision, witness); },
         async commit(revision, state, event, witness = {}) {
             const audit = `${prefix}/audit/${event.at}-${randomUUID()}`;
             const response = await call('/v3/kv/txn', {

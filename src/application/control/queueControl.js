@@ -1,3 +1,5 @@
+import autonomousTopology, { topologyConfiguration } from './autonomousTopology.js';
+import rabbitmqTopologyAccess from '../../infrastructure/management/rabbitmqTopologyAccess.js';
 import { clientFromEnv } from './controlClient.js';
 import queueStore from './queueStore.js';
 import { matches } from './queueActionPlan.js';
@@ -52,11 +54,43 @@ function monitoring(config, env, clock) {
     }, { clock });
 }
 
-export default function queueControl(config, { env = process.env, call, connect = rabbitmqQueueAccess, clock = Date.now } = {}) {
+function topologyRuntime(config, { store, env, topologyConnect, clock }) {
+    const { topology, statePrefix, vhost, brokers, rules = [], allowWrites, prometheus, revisionKeys } = config;
+    if (!topology) { return null; }
+    const settings = topologyConfiguration(topology, statePrefix, vhost);
+    if (rules.length || settings.retirements.some((rule) => { return !rule.isolated && !prometheus; })) {
+        throw new Error('Topology lifecycle requires a single writer and retirement proof sources');
+    }
+    const broker = brokers.find((scope) => { return sameScope(scope, config); });
+    if (!broker) { throw new Error('Queue control requires a local broker scope'); }
+    const amqpUrl = topology.archiveUrlEnv && env[topology.archiveUrlEnv];
+    if (allowWrites === true && settings.retirements.length && !amqpUrl) {
+        throw new Error('Retirement requires a scoped archive transport');
+    }
+    const adapter = topologyConnect({ ...broker, password: passwordFor(broker, env), amqpUrl });
+    const scope = { node: config.node, vhost, broker: broker.url, username: broker.username, statePrefix, revisionKeys, prometheus: prometheus?.url };
+    return autonomousTopology({ config: { ...settings, scope }, store, revisionKeys, adapter, allowWrites: allowWrites === true,
+        continuity: monitoring(prometheus, env, clock), clock });
+}
+
+function topologyCommands(topology, operations, store) {
+    if (!topology) { return operations; }
+    return {
+        ...operations, approve: topology.approve, cancel: topology.cancel, resolve: topology.resolve,
+        async status(id) {
+            const { state } = await store.read();
+            if (id) { return state.topologyPlan?.id === id ? state.topologyPlan : operations.status(id); }
+            return { ...await operations.status(), topologyPlan: state.topologyPlan ?? null };
+        }
+    };
+}
+
+export default function queueControl(config, { env = process.env, call, connect = rabbitmqQueueAccess, topologyConnect = rabbitmqTopologyAccess, clock = Date.now } = {}) {
     const { node, vhost, statePrefix, brokers, revisionKeys, contracts, rules = [], prometheus, healthOptions, topologyAudit = [], allowWrites = false } = config;
     validate({ brokers, revisionKeys, contracts, rules, prometheus });
     validateRules(config, rules);
     const store = queueStore(call ?? clientFromEnv(env, 'QUEUE_ETCD'), statePrefix);
+    const topology = topologyRuntime(config, { store, env, topologyConnect, clock });
     const samples = brokers.map((broker) => {
         const write = allowWrites === true && sameScope(broker, config);
         return { ...connect({ ...broker, write, auditReferences: topologyAudit.length > 0, password: passwordFor(broker, env) }), node: broker.node, vhost: broker.vhost };
@@ -67,8 +101,16 @@ export default function queueControl(config, { env = process.env, call, connect 
         configuration: { node, vhost, contracts, rules, ...(topologyAudit.length && { topologyAudit }) },
         witness() { return store.witness(revisionKeys); }, continuity: monitoring(prometheus, env, clock) });
     const operations = queueOperations({ store, node, rules, observe: monitor.observe, now: clock,
-        allowWrites: allowWrites === true, detach: local.detach, attach: local.attach });
-    function health() { return { ...monitor.health(), writesEnabled: allowWrites === true }; }
-    return { tick: operations.tick, metrics() { return queueMetrics(monitor.health()); }, execute: queueCommands({ ...operations, health, audit: store.audit },
-        { allowWrites: allowWrites === true }) };
+        allowWrites: allowWrites === true, detach: local.detach, attach: local.attach,
+        defaultMode: topology && allowWrites === true ? 'autonomous' : 'observe' });
+    function health() {
+        return { ...monitor.health(), writesEnabled: allowWrites === true, ...(topology && { topologyLifecycle: topology.health() }) };
+    }
+    async function tick() {
+        if (!topology) { await operations.tick(); return; }
+        await monitor.observe({ record: true });
+        await topology.tick();
+    }
+    return { tick, metrics() { return queueMetrics(monitor.health()); },
+        execute: queueCommands({ ...topologyCommands(topology, operations, store), health, audit: store.audit }, { allowWrites: allowWrites === true }) };
 }

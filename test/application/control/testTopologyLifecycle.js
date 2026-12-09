@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { planTopology } from '../../../src/application/control/topologyLifecycle.js';
+
+const topology = (overrides = {}) => {return { exchanges: [], queues: [], bindings: [], parameters: [], policies: [], ...overrides }};
+const queues = (name, ready = 0) => {return { name, type: 'classic', durable: true, auto_delete: false,
+    arguments: {}, messages_ready: ready, messages_unacknowledged: 0, consumers: 0 }};
+const queue = 'fixture.stale';
+const link = { source: 'fixture.events', destination: queue, destination_type: 'queue',
+    routing_key: '#', properties_key: '%23', arguments: {} };
+const replacement = { ...link, destination: 'fixture.active' };
+const retire = { queue, archive: 'fixture.archive', replacements: [replacement] };
+
+describe('autonomous broker topology planning', () => {
+    it('creates exchanges and queues before binding them', () => {
+        const desired = topology({ exchanges: [{ name: 'fixture.events', type: 'topic' }],
+            queues: [{ name: queue }], bindings: [link] });
+        assert.equal(planTopology(desired, topology()).operation.resource, 'exchange');
+        assert.equal(planTopology(desired, topology({ exchanges: desired.exchanges })).operation.resource, 'queue');
+        assert.equal(planTopology(desired, topology({ exchanges: desired.exchanges, queues: desired.queues })).operation.resource, 'binding');
+    });
+
+    it('leaves unknown, referenced, or active queues alone', () => {
+        const live = topology({ queues: [queues(queue)] });
+        assert.equal(planTopology(topology(), live).operation, null);
+        assert.equal(planTopology(topology(), live, { retirements: [retire] }).operation, null);
+        for (const override of [{ consumers: 1 }, { messages_unacknowledged: 1 }, { messages_ready: null }]) {
+            const active = topology({ queues: [{ ...queues(queue), ...override }] });
+            assert.equal(planTopology(topology(), active, { retirements: [retire], canRetire: () => {return true} }).operation, null);
+        }
+    });
+
+    it('prepares a durable archive before detaching a retired route, and transfers before deleting', () => {
+        const options = { retirements: [retire], canRetire: () => {return true} };
+        const old = queues(queue, 42);
+        const archive = queues(retire.archive);
+        const desired = topology({ exchanges: [{ name: link.source }], bindings: [replacement] });
+        const active = topology({ exchanges: desired.exchanges, queues: [old], bindings: [link, replacement] });
+        assert.deepEqual(planTopology(desired, active, options).operation,
+            { action: 'put', resource: 'queue', item: { name: retire.archive, durable: true, auto_delete: false, arguments: {} } });
+        active.queues.push(archive);
+        assert.equal(planTopology(desired, active, options).operation.action, 'unbind');
+        active.bindings = [replacement];
+        assert.equal(planTopology(desired, active, options).operation.action, 'archive');
+        old.messages_ready = 0;
+        assert.deepEqual(planTopology(desired, active, options).operation, { action: 'delete-empty', resource: 'queue', name: queue });
+    });
+});
+
+function memoryStore() {
+    let revision = '0';
+    let state = {};
+    let witness = '1';
+    const audit = [];
+    return {
+        audit,
+        changeWitness() { witness = '2'; },
+        async read() { return { revision, state }; },
+        async witness() { return { '/fixture/active': witness }; },
+        async guard(expected, evidence) { return revision === expected && witness === evidence['/fixture/active']; },
+        async commit(expected, next, event, evidence) {
+            if (revision !== expected || (evidence && witness !== evidence['/fixture/active'])) { return false; }
+            revision = String(Number(revision) + 1);
+            state = next;
+            audit.push(event.event);
+            return true;
+        }
+    };
+}
+
+describe('autonomous topology dispatch', () => {
+    it('commits a single mutation when two replicas race and stops dispatch after a revision change', async () => {
+        const { default: autonomousTopology } = await import('../../../src/application/control/autonomousTopology.js');
+        const store = memoryStore();
+        let calls = 0;
+        let writes = 0;
+        const config = { desired: topology({ queues: [queues(queue)] }), desiredKey: '/fixture/active', retirements: [] };
+        const adapter = {
+            async inventory() { return topology(); },
+            async apply(_operation, guard) {
+                calls += 1;
+                store.changeWitness();
+                if (!await guard()) { return false; }
+                writes += 1;
+                return true;
+            }
+        };
+        const options = { config, store, revisionKeys: [], adapter, allowWrites: true, clock: Date.now };
+        await Promise.all([autonomousTopology(options).tick(), autonomousTopology(options).tick()]);
+        assert.equal(calls, 1);
+        assert.equal(writes, 0);
+        assert.deepEqual(store.audit, ['topology:dispatching', 'topology:stale']);
+    });
+
+    it('does not repeat a broker mutation with an unknown outcome', async () => {
+        const { default: autonomousTopology } = await import('../../../src/application/control/autonomousTopology.js');
+        const store = memoryStore();
+        const config = { desired: topology({ queues: [queues(queue)] }), desiredKey: '/fixture/active', retirements: [] };
+        const adapter = {
+            async inventory() { return topology(); },
+            async apply() { throw new Error('lost broker response'); }
+        };
+        const options = { config, store, revisionKeys: [], adapter, allowWrites: true, clock: Date.now };
+        await autonomousTopology(options).tick();
+        await autonomousTopology(options).tick();
+        assert.deepEqual(store.audit, ['topology:dispatching', 'topology:uncertain']);
+    });
+});
+
+describe('guarded broker deletion', () => {
+    it('reports no change when the final guard fails after the queue inventory', async () => {
+        const { default: topologyAccess } = await import('../../../src/infrastructure/management/rabbitmqTopologyAccess.js');
+        const methods = [];
+        const original = globalThis.fetch;
+        globalThis.fetch = async (_url, options) => {
+            methods.push(options.method);
+            return new Response(JSON.stringify(queues(queue)));
+        };
+        try {
+            let checks = 0;
+            const broker = topologyAccess({ url: 'http://rabbit.example', vhost: '/', username: 'fixture', password: 'fixture' });
+            const applied = await broker.apply({ action: 'delete-empty', resource: 'queue', name: queue }, async () => {
+                checks += 1;
+                return checks === 1;
+            });
+            assert.equal(applied, false);
+            assert.deepEqual(methods, ['GET']);
+        } finally { Object.defineProperty(globalThis, 'fetch', { value: original }); }
+    });
+});

@@ -47,17 +47,18 @@ function recovery({ store, now, byId, observe }, { save }) {
 
 export default function queueOperator(runtime, record) {
     const { store, now } = runtime;
+    const defaultMode = runtime.defaultMode ?? 'observe';
     const { save, audit } = record;
     return {
         async status(id) {
             const { state } = await store.read();
-            return id ? find(state, id) ?? null : { mode: state.mode ?? 'observe', plans: state.plans ?? [] };
+            return id ? find(state, id) ?? null : { mode: state.mode ?? defaultMode, plans: state.plans ?? [] };
         },
         async mode(mode, actor) {
             requiredActor(actor);
             if (!modes.includes(mode)) { throw new Error('Invalid queue control mode'); }
             const row = await store.read();
-            if ((row.state.mode ?? 'observe') === mode) { return mode; }
+            if ((row.state.mode ?? defaultMode) === mode) { return mode; }
             if (!await store.commit(row.revision, { ...row.state, mode, epoch: (row.state.epoch ?? 0) + 1 }, audit(`mode:${mode}`, actor))) {
                 throw new Error('Queue control state changed');
             }

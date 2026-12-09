@@ -1,0 +1,108 @@
+import { createHash } from 'node:crypto';
+
+function canonical(data) {
+    if (Array.isArray(data)) { return data.map(canonical); }
+    if (data && typeof data === 'object') {
+        return Object.fromEntries(Object.entries(data).sort(([a], [b]) => { return a.localeCompare(b); })
+            .map(([key, value]) => { return [key, canonical(value)]; }));
+    }
+    return data;
+}
+
+export function topologyDigest(data) {
+    return createHash('sha256').update(JSON.stringify(canonical(data))).digest('hex');
+}
+
+function equal(actual, expected) {
+    return JSON.stringify(canonical(actual)) === JSON.stringify(canonical(expected));
+}
+
+function hasFields(actual, expected) {
+    return Object.entries(expected).every(([key, value]) => { return key === 'vhost' || equal(actual[key], value); });
+}
+
+function bindingKey({ source, destination, destination_type: type, routing_key: routingKey, arguments: args }) {
+    return topologyDigest([source, destination, type ?? 'queue', routingKey, args ?? {}]);
+}
+
+const resources = [['exchanges', 'exchange'], ['queues', 'queue'], ['bindings', 'binding'],
+    ['parameters', 'parameter'], ['policies', 'policy']];
+
+function changesFor(desired, live, list, resource) {
+    return desired[list].flatMap((item) => {
+        if (resource === 'binding') {
+            return live[list].some((binding) => { return bindingKey(binding) === bindingKey(item); }) ? []
+                : [{ action: 'bind', resource, item }];
+        }
+        const previous = live[list].find((row) => { return row.name === item.name && row.component === item.component; });
+        if (!previous || (!['queue', 'exchange'].includes(resource) && !hasFields(previous, item))) {
+            return [{ action: 'put', resource, item }];
+        }
+        return hasFields(previous, item) ? [] : [{ action: 'conflict', resource, name: item.name }];
+    });
+}
+
+function countKnown(count) { return Number.isSafeInteger(count) && count >= 0; }
+
+function archiveProblem(archive, definition) {
+    if (!hasFields(archive, definition) || archive.consumers !== 0 || archive.messages_unacknowledged !== 0) {
+        return true;
+    }
+    return Boolean(archive.policy || archive.operator_policy);
+}
+
+function retireQueue(live, { queue, archive }, current) {
+    const route = live.bindings.find(({ source, destination_type: type, destination }) => {
+        return source && type === 'queue' && destination === queue;
+    });
+    const target = live.queues.find(({ name }) => { return name === archive; });
+    const definition = { name: archive, durable: true, auto_delete: false, arguments: {} };
+    if (target && archiveProblem(target, definition)) { return { queue, blocked: 'archive-unsafe' }; }
+    if (!target && (current.messages_ready > 0 || route)) {
+        return { operation: { action: 'put', resource: 'queue', item: definition } };
+    }
+    if (route?.properties_key) { return { operation: { action: 'unbind', resource: 'binding', item: route } }; }
+    if (route) { return { queue, blocked: 'binding-identity-missing' }; }
+    if (current.messages_ready > 0) {
+        return { operation: { action: 'archive', resource: 'queue', name: queue, archive } };
+    }
+    return { operation: { action: 'delete-empty', resource: 'queue', name: queue } };
+}
+
+function replacementRoutes(desired, live, rule) {
+    const replacements = rule.replacements ?? [];
+    const inbound = live.bindings.filter(({ source, destination_type: type, destination }) => {
+        return source && type === 'queue' && destination === rule.queue;
+    });
+    return replacements.every((binding) => {
+        return binding.destination !== rule.queue && desired.bindings.some((item) => { return bindingKey(item) === bindingKey(binding); })
+            && live.bindings.some((item) => { return bindingKey(item) === bindingKey(binding); });
+    }) && inbound.every((binding) => {
+        return replacements.some((replacement) => {
+            return bindingKey({ ...binding, destination: replacement.destination }) === bindingKey(replacement);
+        });
+    });
+}
+
+function retirement(desired, live, rule, canRetire) {
+    const { queue } = rule;
+    const current = live.queues.find(({ name }) => { return name === queue; });
+    if (!current) { return {}; }
+    if (current.type !== 'classic') { return { queue, blocked: 'unsupported-queue-type' }; }
+    if (desired.queues.some(({ name }) => { return name === queue; })) { return { queue, blocked: 'declared' }; }
+    if (current.consumers !== 0 || current.messages_unacknowledged !== 0 || !countKnown(current.messages_ready)) {
+        return { queue, blocked: 'active-or-unknown' };
+    }
+    if (!replacementRoutes(desired, live, rule) || !canRetire(rule, live)) { return { queue, blocked: 'route-unverified' }; }
+    return retireQueue(live, rule, current);
+}
+
+export function planTopology(desired, live, { retirements = [], canRetire = () => { return false; } } = {}) {
+    const differences = resources.flatMap(([list, resource]) => { return changesFor(desired, live, list, resource); });
+    const blockers = differences.filter(({ action }) => { return action === 'conflict'; });
+    if (blockers.length) { return { operation: null, blockers }; }
+    if (differences.length) { return { operation: differences[0], blockers: [] }; }
+    const actions = retirements.map((rule) => { return retirement(desired, live, rule, canRetire); });
+    const operation = actions.find((row) => { return row.operation; })?.operation ?? null;
+    return { operation, blockers: actions.filter((row) => { return row.blocked; }) };
+}
