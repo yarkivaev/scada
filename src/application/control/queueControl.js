@@ -63,8 +63,13 @@ function topologyRuntime(config, { store, env, topologyConnect, clock }) {
     }
     const broker = brokers.find((scope) => { return sameScope(scope, config); });
     if (!broker) { throw new Error('Queue control requires a local broker scope'); }
-    const adapter = topologyConnect({ ...broker, password: passwordFor(broker, env), amqpUrl: env[topology.archiveUrlEnv] });
-    return autonomousTopology({ config: settings, store, revisionKeys, adapter, allowWrites: allowWrites === true,
+    const amqpUrl = topology.archiveUrlEnv && env[topology.archiveUrlEnv];
+    if (allowWrites === true && settings.retirements.length && !amqpUrl) {
+        throw new Error('Retirement requires a scoped archive transport');
+    }
+    const adapter = topologyConnect({ ...broker, password: passwordFor(broker, env), amqpUrl });
+    const scope = { node: config.node, vhost, broker: broker.url, username: broker.username, statePrefix, revisionKeys, prometheus: prometheus?.url };
+    return autonomousTopology({ config: { ...settings, scope }, store, revisionKeys, adapter, allowWrites: allowWrites === true,
         continuity: monitoring(prometheus, env, clock), clock });
 }
 

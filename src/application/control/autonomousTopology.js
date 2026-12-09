@@ -54,7 +54,7 @@ function modeOf(state) { return state.mode ?? 'autonomous'; }
 function persist(runtime, row, plan, status, witness) {
     const topologyPlan = { ...plan, status };
     const checkpoints = { ...row.state.topologyRetirementCheckpoints };
-    if (status === 'applied' && plan.action === 'unbind') { checkpoints[plan.name] = runtime.clock(); }
+    if (['applied', 'reobserve'].includes(status) && plan.action === 'unbind') { checkpoints[plan.name] = runtime.clock(); }
     if (status === 'applied' && plan.action === 'delete-empty') { delete checkpoints[plan.name]; }
     return runtime.store.commit(row.revision, { ...row.state, topologyPlan, topologyRetirementCheckpoints: checkpoints },
         { at: runtime.clock(), event: `topology:${status}`, actor: plan.actor ?? 'controller', plan: topologyPlan }, witness);
@@ -74,6 +74,17 @@ async function probe(runtime) {
     return { ...plan, witness, row };
 }
 
+async function settle(runtime, plan, result) {
+    /* eslint-disable no-await-in-loop -- A mode change can race with a completed broker request. */
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const row = await runtime.store.read();
+        if (row.state.topologyPlan?.id !== plan.id || row.state.topologyPlan.status !== 'dispatching'
+            || await persist(runtime, row, plan, result)) { return; }
+    }
+    /* eslint-enable no-await-in-loop */
+    throw new Error('Could not settle the fenced topology operation');
+}
+
 async function dispatch(runtime, row, operation, plan, witness) {
     if (!await persist(runtime, row, plan, 'dispatching', witness)) { return; }
     async function guard() {
@@ -88,10 +99,7 @@ async function dispatch(runtime, row, operation, plan, witness) {
         // Keep the operation fenced without storing arbitrary broker errors in etcd.
         failure = /^BROKER_(?:HTTP_[0-9]{3}|TRANSPORT)$/u.test(error.code ?? '') ? error.code : 'OUTCOME_UNKNOWN';
     }
-    const current = await runtime.store.read();
-    if (current.state.topologyPlan?.id === plan.id && current.state.topologyPlan.status === 'dispatching') {
-        await persist(runtime, current, { ...plan, ...(failure && { failure }) }, result);
-    }
+    await settle(runtime, { ...plan, ...(failure && { failure }) }, result);
 }
 
 async function advance(runtime, { operation, witness, row }) {

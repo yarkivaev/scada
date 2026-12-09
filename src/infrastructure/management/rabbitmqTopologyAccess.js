@@ -35,14 +35,16 @@ function publishConfirmed(channel, archive, message) {
 
 async function archiveBatch(channel, source, destination, guard) {
     /* eslint-disable no-await-in-loop -- Never acknowledge a source delivery before its own archive confirmation. */
-    for (let count = 0; count < 256; count += 1) {
-        if (count % 16 === 0 && !await guard()) { return; }
+    let count = 0;
+    for (; count < 256; count += 1) {
+        if (count % 16 === 0 && !await guard()) { break; }
         const delivery = await channel.get(source, { noAck: false });
-        if (!delivery) { return; }
+        if (!delivery) { break; }
         await publishConfirmed(channel, destination, delivery);
         channel.ack(delivery);
     }
     /* eslint-enable no-await-in-loop */
+    return count > 0;
 }
 
 async function confirmedArchive(url, source, destination, guard) {
@@ -53,8 +55,9 @@ async function confirmedArchive(url, source, destination, guard) {
     try {
         const channel = await connection.createConfirmChannel();
         channel.on('error', () => { return undefined; });
-        await archiveBatch(channel, source, destination, guard);
+        const moved = await archiveBatch(channel, source, destination, guard);
         await channel.close();
+        return moved;
     } finally {
         clearTimeout(deadline);
         await connection.close().catch(() => { return undefined; });
@@ -94,8 +97,8 @@ function archiveURL(value, { url, vhost, username, password }) {
     return uri.toString();
 }
 
-async function confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard) {
-    await confirmedArchive(amqpUrl, name, archive, async () => {
+function confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard) {
+    return confirmedArchive(amqpUrl, name, archive, async () => {
         const target = await request('GET', `queues/${host}/${encoded(archive)}`);
         if (!target.durable || target.auto_delete || target.exclusive || target.policy || target.operator_policy
             || target.consumers !== 0 || target.messages_unacknowledged !== 0
@@ -112,7 +115,9 @@ async function deleteEmpty(request, host, name, guard) {
     if (queue.type !== 'classic' || queue.messages_ready !== 0 || queue.messages_unacknowledged !== 0 || queue.consumers !== 0) {
         throw new Error('Only an idle, empty classic queue can be deleted');
     }
-    if (await guard()) { await request('DELETE', `${path}?if-empty=true&if-unused=true`); }
+    if (!await guard()) { return false; }
+    await request('DELETE', `${path}?if-empty=true&if-unused=true`);
+    return true;
 }
 
 function mutate(request, host, amqpUrl, operation, guard) {
@@ -151,8 +156,7 @@ export default function rabbitmqTopologyAccess({ url, vhost, username, password,
         },
         async apply(operation, guard) {
             if (!await guard()) { return false; }
-            await mutate(request, host, archive, operation, guard);
-            return true;
+            return await mutate(request, host, archive, operation, guard) !== false;
         }
     };
 }

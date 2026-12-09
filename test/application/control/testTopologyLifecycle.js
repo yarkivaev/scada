@@ -105,3 +105,25 @@ describe('autonomous topology dispatch', () => {
         assert.deepEqual(store.audit, ['topology:dispatching', 'topology:uncertain']);
     });
 });
+
+describe('guarded broker deletion', () => {
+    it('reports no change when the final guard fails after the queue inventory', async () => {
+        const { default: topologyAccess } = await import('../../../src/infrastructure/management/rabbitmqTopologyAccess.js');
+        const methods = [];
+        const original = globalThis.fetch;
+        globalThis.fetch = async (_url, options) => {
+            methods.push(options.method);
+            return new Response(JSON.stringify(queues(queue)));
+        };
+        try {
+            let checks = 0;
+            const broker = topologyAccess({ url: 'http://rabbit.example', vhost: '/', username: 'fixture', password: 'fixture' });
+            const applied = await broker.apply({ action: 'delete-empty', resource: 'queue', name: queue }, async () => {
+                checks += 1;
+                return checks === 1;
+            });
+            assert.equal(applied, false);
+            assert.deepEqual(methods, ['GET']);
+        } finally { Object.defineProperty(globalThis, 'fetch', { value: original }); }
+    });
+});
