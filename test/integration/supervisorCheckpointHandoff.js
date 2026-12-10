@@ -86,13 +86,20 @@ async function send(channel, id, time, value) {
 }
 
 async function collect(channel, match) {
-    return until(async () => {
-        const message = await channel.get(output);
-        if (!message) { return null; }
-        channel.ack(message);
-        const row = JSON.parse(message.content.toString());
-        return match(row) ? row : null;
-    }, 'Supervisor emitted no matching checkpoint handoff phase');
+    const observed = [];
+    try {
+        return await until(async () => {
+            const message = await channel.get(output);
+            if (!message) { return null; }
+            channel.ack(message);
+            const row = JSON.parse(message.content.toString());
+            observed.push({ type: row.type, name: row.name, start: row.start, end: row.end,
+                generation: row.processorOutput?.generation, pieces: row.pieces?.length });
+            return match(row) ? row : null;
+        }, 'Supervisor emitted no matching checkpoint handoff phase');
+    } catch (error) {
+        throw new Error(`Supervisor output observed while waiting: ${JSON.stringify(observed)}`, { cause: error });
+    }
 }
 
 async function acknowledged(count) {
@@ -139,17 +146,19 @@ try {
     assert.equal(opened.processorOutput.generation, 3);
     writer = await store.claimTarget(phaseTarget);
     const segmentId = await applyPublished(opened, writer, 0);
-    await until(() => { return acknowledged(1); }, 'The first Supervisor did not ACK its input');
+    await send(channel, 'still-open', start + 2000, 43);
+    await until(() => { return acknowledged(2); }, 'The first Supervisor did not ACK the open phase observations');
     await stopWorker(first, 'SIGKILL');
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 0; }, 'Stopped worker is still subscribed');
     second = await startWorker(config, 4);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Successor did not subscribe');
     await send(channel, 'opening', start, 42);
     await send(channel, 'closing', start + 4000, 0);
+    await until(() => { return acknowledged(4); }, 'The successor did not ACK the replay and closure');
     const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
     assert.equal(closed.start, start);
     assert.equal(closed.end, start + 4000);
     assert.equal(closed.processorOutput.generation, 4);
-    await until(() => { return acknowledged(3); }, 'The successor did not ACK the replay and closure');
     assert.equal(await applyPublished(closed, writer, 1, segmentId), segmentId);
     assert.equal((await authority.readTarget(phaseTarget)).revision, 2);
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
