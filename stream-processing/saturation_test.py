@@ -141,11 +141,10 @@ def main(args):
             command = [str(executable), *java_opts, "-jar", str(args.jar.resolve()), str(conf)]
         else:
             command = [
-                "docker", "run", "--name", prefix, "--network", "host", "--cpus", "1",
+                "docker", "create", "--name", prefix, "--network", "host", "--cpus", "1",
                 "--memory", "768m", "--memory-swap", "768m", "--restart", "no",
                 *[arg for key, value in env.items() for arg in ("-e", f"{key}={value}")],
-                "-v", f"{args.jar.resolve()}:/app/worker.jar:ro", "-v", f"{conf}:/app/application.json:ro",
-                "eclipse-temurin:21-jre", "java", *java_opts, "-jar", "/app/worker.jar", "/app/application.json",
+                "eclipse-temurin:21-jre", "java", *java_opts, "-jar", "/tmp/worker.jar", "/tmp/application.json",
             ]
         worker = None
         log_path = folder / "worker.log"
@@ -153,7 +152,18 @@ def main(args):
 
         def start():
             with log_path.open("ab") as logs:
-                return subprocess.Popen(command, env=os.environ | env, stdout=logs, stderr=subprocess.STDOUT)
+                if args.native:
+                    return subprocess.Popen(command, env=os.environ | env, stdout=logs, stderr=subprocess.STDOUT)
+                subprocess.run(command, check=True, stdout=logs, stderr=subprocess.STDOUT, timeout=120)
+                try:
+                    # Transfer files explicitly when the Docker daemon has a different filesystem.
+                    for source, target in ((args.jar.resolve(), "worker.jar"), (conf, "application.json")):
+                        subprocess.run(["docker", "cp", str(source), f"{prefix}:/tmp/{target}"],
+                                       check=True, stdout=logs, stderr=subprocess.STDOUT, timeout=30)
+                    return subprocess.Popen(["docker", "start", "-a", prefix], stdout=logs, stderr=subprocess.STDOUT)
+                except BaseException:
+                    subprocess.run(["docker", "rm", "-f", prefix], stdout=logs, stderr=subprocess.STDOUT, timeout=30)
+                    raise
 
         def stop():
             nonlocal worker
