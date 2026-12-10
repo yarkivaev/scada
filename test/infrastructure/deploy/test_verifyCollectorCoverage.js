@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import localAssignment from '../../../src/application/control/localAssignment.js';
+import { taskSpecHash } from '../../../src/application/runtime/assignment.js';
 import verifyCollectorCoverage from '../../../src/infrastructure/deploy/verifyCollectorCoverage.js';
 
 const spec = { adapter: 'modbus', url: 'mqtt://unused' };
@@ -30,6 +32,20 @@ describe('live surviving reader cutover gate', function() {
         const { options, calls } = fixture();
         verifyCollectorCoverage(options);
         assert(calls.some(({ args }) => { return args.includes('exec') && args.includes('deployment/maintenance-bridge'); }));
+    });
+    it('checks the exact node-local session spec for a controlled reader', function() {
+        const { options, status } = fixture();
+        const [task] = options.tasks;
+        task.spec = { adapter: 'modbus', config: { clientId: 'sensor-reader' }, url: 'mqtt://unused' };
+        status.tasks[0].specHash = taskSpecHash(localAssignment(task, 'spare').spec);
+        verifyCollectorCoverage(options);
+
+        status.tasks[0].specHash = taskSpecHash(localAssignment(task, 'old').spec);
+        assert.throws(() => { verifyCollectorCoverage(options); }, /reader/u);
+
+        const differentTask = { ...task, spec: { ...task.spec, url: 'mqtt://different' } };
+        status.tasks[0].specHash = taskSpecHash(localAssignment(differentTask, 'spare').spec);
+        assert.throws(() => { verifyCollectorCoverage(options); }, /reader/u);
     });
     it('rejects stale reads, wrong source configuration, failed and uninitialized readers', function() {
         for (const change of [(status) => { status.tasks[0].lastRead = 1; },
