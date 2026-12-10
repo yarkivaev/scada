@@ -138,4 +138,26 @@ describe('historical segment worker', () => {
         assert.equal(lagging.status, 'pending');
         assert.equal(ready.status, 'committed');
     });
+
+    it('continues with the next request for a target after an unchanged calculation', async () => {
+        const jobs = queue();
+        const proposed = [];
+        const central = centralHistoricalWorker({
+            jobs,
+            async readContext() { return { position: 4, coverage: [{ start: 0, end: 30 }] }; },
+            async calculate({ commandId }) {
+                return commandId === 'late-a1' ? null : { segments: [{ start: 10, end: 20, state: 'off' }] };
+            },
+            async submitProposal(command) {
+                proposed.push(command);
+                return { position: 5 };
+            }
+        });
+        const unchanged = await central.admit(request('kiln-a/phase', 'late-a1'));
+        const changed = await central.admit(request('kiln-a/phase', 'late-a2'));
+        await central.drain();
+        assert.equal(unchanged.status, 'unchanged');
+        assert.equal(changed.status, 'committed');
+        assert.equal(proposed.length, 1);
+    });
 });

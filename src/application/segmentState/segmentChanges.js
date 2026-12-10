@@ -12,6 +12,9 @@ function applySegment(change, known, retired) {
     const { segmentId, expectedRevision, start, end, state, data, predecessorIds } = change;
     const previous = known.get(segmentId);
     checkedVersion(previous, segmentId, expectedRevision);
+    if (previous && state !== previous.state) {
+        throw commandError('SEGMENT_STATE_REPLACED', 'A replacement state must retire the old ID and create a new segment');
+    }
     if (end !== null && end <= start) { throw commandError('INVALID_INTERVAL', 'Segment interval is empty or reversed'); }
     if (predecessorIds && (previous || predecessorIds.some(id => { return !retired.has(id); }))) {
         throw commandError('INVALID_LINEAGE', 'A new segment can only derive from segments retired in this command');

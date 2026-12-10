@@ -1,4 +1,4 @@
-.PHONY: test-fast test-deep
+.PHONY: test-fast test-deep test-deep-node test-deep-persistence test-deep-tools test-deep-services
 
 # Keep local checks independent of the container-backed persistence and broker fixtures.
 test-fast:
@@ -21,11 +21,19 @@ test-fast:
 # Run in a clean checkout on the GitLab VM with the project test dependencies installed.
 test-deep:
 	@test "$$(uname -s)" = Linux || { echo 'Run test-deep on the Linux GitLab VM' >&2; exit 1; }
-	$(MAKE) test-fast
+	$(MAKE) -k test-fast test-deep-node test-deep-persistence test-deep-tools test-deep-services
+
+test-deep-node:
 	env -u CONTIGUOUS_TEST_PG_URL npm test
+
+test-deep-persistence:
 	env -u HISTORY_TEST_POSTGRES_URL -u SCADA_WRITE_FENCE_TEST_DATABASE_URL \
 		./node_modules/.bin/mocha --exit 'test/integration/*Container.js' \
 		test/integration/historyWriteFencePg.js test/integration/historyOutbox.js
+
+test-deep-tools:
 	PYTHONPATH=src/infrastructure/deploy/ci python3 -m unittest discover -s test/infrastructure/deploy/ci -p 'test_*.py'
 	python3 -m unittest discover -s test/kiosk -p 'test_*.py'
+
+test-deep-services:
 	sh scripts/test-deep-services.sh

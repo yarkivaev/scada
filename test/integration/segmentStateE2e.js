@@ -15,7 +15,8 @@ const store = etcdSegmentStore(call, { prefix: `/${root}`, ttl: 120 });
 const authority = segmentAuthority(store);
 const archive = segmentStateArchive(pool);
 const sender = segmentJournalAmqp({ url, exchange: root, routingKey: targetId, store });
-const receiver = segmentArchiveAmqp({ url, queue: root, targetIds: [targetId], archive });
+const receiver = segmentArchiveAmqp({ url, queue: root, targetIds: [targetId], archive,
+    quarantine(record) { assert.fail(`Unexpected archive rejection: ${record.code}`); } });
 const broker = await amqplib.connect(url);
 
 try {

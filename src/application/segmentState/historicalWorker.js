@@ -1,7 +1,7 @@
 import deadline from '../../infrastructure/streams/deadline.js';
 import { centralHistoricalWork, edgeHistoricalWork } from './historicalWork.js';
 
-const terminal = new Set(['delivered', 'committed', 'insufficient-data']);
+const terminal = new Set(['delivered', 'committed', 'insufficient-data', 'unchanged']);
 
 function requestsByTarget(items, blocked) {
     const targets = new Map();

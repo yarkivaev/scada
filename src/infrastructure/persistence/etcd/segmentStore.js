@@ -45,17 +45,24 @@ function rowsFromTxn(response, count) {
     });
 }
 
-async function readView(call, root, command) {
+async function readView(call, target, command) {
+    const root = target(command.targetId);
     const segmentIds = referenced(command);
     const annotationIds = command.markup.flatMap(row => { return row.annotationId ? [row.annotationId] : []; });
+    const sources = command.sourceRevisions.map(source => { return `${target(source.targetId)}/head`; });
     const keys = [`${root}/head`, receipt(root, command.commandId), ...segmentIds.map(id => { return segment(root, id); }),
-        ...annotationIds.map(id => { return annotation(root, id); })];
+        ...annotationIds.map(id => { return annotation(root, id); }), ...sources];
     const result = await call('/v3/kv/txn', { compare: [], success: keys.map(range), failure: [] });
     const [head, stored, ...rows] = rowsFromTxn(result, keys.length);
     return {
         head: decode(head) ?? emptyHead, version: head?.mod_revision, receipt: decode(stored),
         segments: new Map(segmentIds.map((id, index) => { return [id, decode(rows[index])]; })),
-        markup: new Map(annotationIds.map((id, index) => { return [id, decode(rows[segmentIds.length + index])]; }))
+        markup: new Map(annotationIds.map((id, index) => { return [id, decode(rows[segmentIds.length + index])]; })),
+        dependencies: sources.map((key, index) => {
+            const row = rows[segmentIds.length + annotationIds.length + index];
+            return { key, version: row?.mod_revision, position: decode(row)?.revision ?? 0,
+                expected: command.sourceRevisions[index].expectedRevision };
+        })
     };
 }
 
@@ -99,7 +106,8 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         const receiptKey = receipt(root, command.commandId);
         const compare = [
             ...fence(`${root}/writer`, tokens.writer), ...(command.markup.length ? fence(markupKey, tokens.markup) : []),
-            version(headKey, view.version), missing(receiptKey)
+            version(headKey, view.version), missing(receiptKey),
+            ...view.dependencies.map(source => { return version(source.key, source.version); })
         ];
         const success = [
             put(headKey, head), put(receiptKey, saved), put(journal(root, head.revision), event),
@@ -121,7 +129,7 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         async publishedPosition(id) { return await get(`${target(id)}/published`) ?? 0; },
         advancePublished(id, position) { return advancePublished(call, target(id), position); },
         readReceipt(id, commandId) { return get(receipt(target(id), commandId)); },
-        readForCommit(command) { return readView(call, target(command.targetId), command); },
+        readForCommit(command) { return readView(call, target, command); },
         commit
     };
 }

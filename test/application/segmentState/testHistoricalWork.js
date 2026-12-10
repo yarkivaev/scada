@@ -70,6 +70,21 @@ describe('historical segment work', () => {
         assert.equal((await central.run(request)).status, 'insufficient-data');
     });
 
+    it('durably records that a completed historical calculation needs no correction', async () => {
+        const store = jobs();
+        let calculations = 0;
+        const central = centralHistoricalWork({
+            jobs: store,
+            async readContext() { return { position: 4, coverage: [{ start: 0, end: 300 }] }; },
+            async calculate() { calculations += 1; return null; }
+        });
+        await central.admit(request);
+        assert.equal((await central.run(request)).status, 'unchanged');
+        assert.equal((await store.read(request.targetId, request.commandId)).status, 'unchanged');
+        assert.equal((await central.run(request)).status, 'unchanged');
+        assert.equal(calculations, 1);
+    });
+
     it('retries the same prepared proposal after losing the connection during commit', async () => {
         const centralEtcd = memoryEtcd();
         const sent = [];

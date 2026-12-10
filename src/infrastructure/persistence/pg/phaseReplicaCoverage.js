@@ -109,6 +109,15 @@ export function subtractCoveredRanges(ranges,covered) {
     }); },ranges);
 }
 
+/** Only an old-format closed row can provide bounded geometry for otherwise empty archive intervals. */
+export function legacyPhaseExteriors(row, protectedRows) {
+    if (!row || !Number.isFinite(row.duration) || row.duration <= 0) { return []; }
+    const [from,to] = bounds(row);
+    if (!(to > from) || Math.abs(row.duration*1000-(to-from)) > 1) { return []; }
+    return subtractCoveredRanges([[from,to]],protectedRows.map(bounds).filter(([start,end]) => { return end > start; }))
+        .map(([start,end]) => { return slice(row,start,end); });
+}
+
 function restrictToCoverage(row,ranges) {
     const [from,to] = bounds(row);
     return ranges.flatMap(([left,right]) => {

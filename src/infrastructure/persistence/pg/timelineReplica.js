@@ -1,3 +1,6 @@
+import { notifyPhaseChange } from './phaseChanges.js';
+import { legacyPhaseExteriors } from './phaseReplicaCoverage.js';
+
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 const position = /^[1-9][0-9]{0,18}$/u;
 
@@ -55,9 +58,11 @@ export function decodeTimelineChanges(body) {
     return {machine:body.machine,type:body.type,timelineChanges};
 }
 
+const columns = 'machine,kind,name,start_time,end_time,duration,options,tags,properties,resolved,consumed,updated_at';
+const insertReplicaRow = `INSERT INTO segments(${columns}) SELECT ${columns} FROM jsonb_populate_record(NULL::segments,$1::jsonb)`;
+
 export async function upsertReplicaRow(client, row) {
-    const columns = 'machine,kind,name,start_time,end_time,duration,options,tags,properties,resolved,consumed,updated_at';
-    await client.query(`INSERT INTO segments(${columns}) SELECT ${columns} FROM jsonb_populate_record(NULL::segments,$1::jsonb)
+    await client.query(`${insertReplicaRow}
         ON CONFLICT(machine,kind,start_time) DO UPDATE SET name=EXCLUDED.name,end_time=EXCLUDED.end_time,
         duration=EXCLUDED.duration,options=EXCLUDED.options,tags=EXCLUDED.tags,properties=EXCLUDED.properties,
         resolved=EXCLUDED.resolved,consumed=EXCLUDED.consumed,updated_at=EXCLUDED.updated_at`,[JSON.stringify(row)]);
@@ -71,17 +76,51 @@ export async function claimTimelineChange(client, machine, {origin,position: seq
     return claimed.rowCount > 0;
 }
 
-async function supersededByCoverage(client,machine,{origin,position:sequence,startTime,row}) {
-    const {rows:[check]} = await client.query(`SELECT EXISTS (SELECT FROM timeline_replica_coverage
+async function newerCoverage(client,machine,{origin,position:sequence,startTime,row}) {
+    const {rows} = await client.query(`SELECT start_time,end_time FROM timeline_replica_coverage
         WHERE machine=$1 AND origin=$2 AND position >= $3 AND end_time > $4::timestamptz
-            AND (start_time < $5::timestamptz OR ($4::timestamptz = $5::timestamptz AND start_time = $4::timestamptz))) AS newer`,
+            AND (start_time < $5::timestamptz OR ($4::timestamptz = $5::timestamptz AND start_time = $4::timestamptz))`,
     [machine,origin,sequence,startTime,row?.end_time ?? startTime]);
-    return check.newer;
+    return rows;
+}
+
+async function occupiedExteriors(client,machine,row) {
+    const {rows} = await client.query(`SELECT start_time,
+        CASE WHEN duration=0 THEN $3::timestamptz ELSE end_time END AS end_time
+        FROM segments WHERE machine=$1 AND kind='phase' AND start_time < $3 AND (end_time > $2 OR duration=0)`,
+    [machine,row.start_time,row.end_time]);
+    return rows;
+}
+
+async function writeExterior(client,machine,change,row) {
+    const {start_time:startTime} = row;
+    if (Date.parse(startTime) !== Date.parse(change.startTime) &&
+        !await claimTimelineChange(client,machine,{...change,startTime})) { return false; }
+    const {rowCount} = await client.query(`${insertReplicaRow} ON CONFLICT(machine,kind,start_time) DO NOTHING`,[JSON.stringify(row)]);
+    return rowCount > 0;
+}
+
+async function fillLegacyExteriors(client,machine,change,coverage) {
+    const {row} = change;
+    if (!legacyPhaseExteriors(row,coverage).length) { return false; }
+    // A packet may already have inserted a row. Retry a competing lock upgrade instead of waiting in a deadlock.
+    await client.query('LOCK TABLE segments IN SHARE ROW EXCLUSIVE MODE NOWAIT');
+    if (!await claimTimelineChange(client,machine,change)) { return false; }
+    const occupied = await occupiedExteriors(client,machine,row);
+    const applied = await legacyPhaseExteriors(row,[...coverage,...occupied]).reduce(async (prior,piece) => {
+        const changed = await prior;
+        return await writeExterior(client,machine,change,piece) || changed;
+    },Promise.resolve(false));
+    if (applied) { await notifyPhaseChange(client,machine); }
+    return applied;
 }
 
 export default async function applyTimelineReplica(client, machine, change) {
     const {kind,startTime,row} = change;
-    if (kind === 'phase' && await supersededByCoverage(client,machine,change)) { return false; }
+    if (kind === 'phase') {
+        const coverage = await newerCoverage(client,machine,change);
+        if (coverage.length) { return fillLegacyExteriors(client,machine,change,coverage); }
+    }
     if (!await claimTimelineChange(client,machine,change)) { return false; }
     if (row) { await upsertReplicaRow(client,row); }
     else { await client.query('DELETE FROM segments WHERE machine=$1 AND kind=$2 AND start_time=$3',[machine,kind,startTime]); }

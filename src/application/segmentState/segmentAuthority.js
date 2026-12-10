@@ -14,6 +14,9 @@ function nextCommit(command, view) {
     if (expectedRevision !== view.head.revision) {
         throw commandError('STALE_TARGET', 'Target changed after the command was calculated');
     }
+    if (view.dependencies.some(({ expected, position }) => { return expected !== position; })) {
+        throw commandError('STALE_DEPENDENCY', 'An input target changed after the command was calculated');
+    }
     const { segments, markup, segmentIds } = segmentChanges(command, view);
     const position = expectedRevision + 1;
     const head = { revision: position, checkpoint: checkpoint === undefined ? view.head.checkpoint : checkpoint };

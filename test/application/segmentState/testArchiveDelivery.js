@@ -34,4 +34,14 @@ describe('canonical archive delivery', () => {
         await assert.rejects(collector.accept({ content: Buffer.from(JSON.stringify({ targetId: 'other', position: 1 })) }),
             { code: 'ARCHIVE_TARGET_NOT_ASSIGNED' });
     });
+
+    it('waits for durable quarantine before settling a permanent archive conflict', async () => {
+        const refused = [];
+        const collector = archiveCollector(['kiln/phase'], {
+            async receive() { throw Object.assign(new Error('position already assigned'), { code: 'ARCHIVE_EVENT_CONFLICT' }); }
+        }, async record => { refused.push(record); });
+        const body = JSON.stringify({ targetId: 'kiln/phase', position: 1 });
+        await collector.accept({ content: Buffer.from(body) });
+        assert.deepEqual(refused, [{ body, code: 'ARCHIVE_EVENT_CONFLICT' }]);
+    });
 });

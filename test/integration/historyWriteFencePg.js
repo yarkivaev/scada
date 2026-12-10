@@ -300,6 +300,49 @@ describe('fenced segment recipient on Postgres', function() {
             [['stopped',2000,6000,4],['running',6000,6000,0]]);
     });
 
+    it('converges when an old-format closed replica arrives before or after its covered replacement', async function() {
+        const {dispatch} = segmentRecipient(url,pool,{acceptReplicaSegments:true});
+        const origin = '01234567-89ab-cdef-0123-456789abcdef';
+        async function replay(order) {
+            const machine = randomUUID();
+            const deliveries = [[0,20000,'stopped'],[5000,10000,'running']].map(([from,to,name],index) => {
+                const startTime = new Date(from).toISOString();
+                return decodeSegmentBody({machine,type:'segment',committedOutputId:`mixed-format-${index}`,
+                    ...(index === 1 && {phaseCoverage:[[from,to]]}),timelineChange:{origin,position:String(index+1),kind:'phase',startTime,
+                        row:{machine,kind:'phase',name,start_time:startTime,end_time:new Date(to).toISOString(),
+                            duration:(to-from)/1000,updated_at:startTime}}});
+            });
+            for (const index of order) {
+                // eslint-disable-next-line no-await-in-loop
+                assert.equal((await dispatch.accept(deliveries[index])).applied,true);
+            }
+            const {rows} = await pool.query('SELECT name,start_time,end_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+            return rows.map(row => { return [row.name,row.start_time.getTime(),row.end_time.getTime()]; });
+        }
+        const expected = [['stopped',0,5000],['running',5000,10000],['stopped',10000,20000]];
+        assert.deepEqual(await replay([0,1]),expected);
+        assert.deepEqual(await replay([1,0]),expected);
+    });
+
+    it('keeps a newer open archive tail when recovering an old-format exterior', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{acceptReplicaSegments:true});
+        const origin = '01234567-89ab-cdef-0123-456789abcdef';
+        const send = (from,to,name,position,covered = false) => {
+            const startTime = new Date(from).toISOString();
+            return dispatch.accept(decodeSegmentBody({machine,type:'segment',committedOutputId:`archive-tail-${position}`,
+                ...(covered && {phaseCoverage:[[from,to]]}),timelineChange:{origin,position:String(position),kind:'phase',startTime,
+                    row:{machine,kind:'phase',name,start_time:startTime,end_time:new Date(to).toISOString(),
+                        duration:(to-from)/1000,updated_at:startTime}}}));
+        };
+        await send(15000,15000,'running',3);
+        await send(5000,10000,'maintenance',2,true);
+        assert.equal((await send(0,20000,'stopped',1)).applied,true);
+        const {rows} = await pool.query('SELECT name,start_time,end_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(rows.map(row => { return [row.name,row.start_time.getTime(),row.end_time.getTime()]; }),
+            [['stopped',0,5000],['maintenance',5000,10000],['stopped',10000,15000],['running',15000,15000]]);
+    });
+
     it('records sealed replay conflicts without changing annotated geometry', async function() {
         const machine = randomUUID();
         const {dispatch} = segmentRecipient(url,pool,{acceptProcessorOutputs:true});

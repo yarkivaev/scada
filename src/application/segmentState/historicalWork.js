@@ -67,6 +67,14 @@ function waiting(job) {
     return job.status === 'pending' ? { ...job, status: 'waiting-for-replica' } : job;
 }
 
+function saveEvaluation(jobs, job, changes, revision) {
+    if (changes === null) { return jobs.update(job, { status: 'unchanged' }); }
+    const { request } = job;
+    const commandId = `history:${jsonDigest([request.targetId, request.commandId, revision])}`;
+    const proposal = segmentCommand({ ...changes, targetId: request.targetId, commandId, expectedRevision: revision });
+    return jobs.update(job, { proposal });
+}
+
 async function prepareProposal(job, { jobs, readContext, calculate }, signal) {
     const { request } = job;
     signal?.throwIfAborted();
@@ -78,9 +86,7 @@ async function prepareProposal(job, { jobs, readContext, calculate }, signal) {
     if (missing.length) { return jobs.update(job, { status: 'insufficient-data', result: { missing } }); }
     const changes = await calculate(request, context, { signal });
     signal?.throwIfAborted();
-    const commandId = `history:${jsonDigest([request.targetId, request.commandId, revision])}`;
-    const proposal = segmentCommand({ ...changes, targetId: request.targetId, commandId, expectedRevision: revision });
-    return jobs.update(job, { proposal });
+    return saveEvaluation(jobs, job, changes, revision);
 }
 
 async function commitProposal(job, { jobs, submitProposal }, signal) {
@@ -103,6 +109,7 @@ async function commitProposal(job, { jobs, submitProposal }, signal) {
  * commands to the edge authority. The readContext port returns one coherent
  * replica snapshot. Its coverage reports all mandatory archived inputs and
  * definitively missing intervals at that position.
+ * Calculate returns null for a complete evaluation that needs no changes.
  *
  * Job ports atomically register by request key and compare-and-set updates
  * using the job returned by register/read. A lost compare returns the newer

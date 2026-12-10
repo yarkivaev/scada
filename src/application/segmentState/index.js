@@ -5,7 +5,9 @@ export { default as etcdHistoricalJobs } from '../../infrastructure/persistence/
 export { default as segmentStateArchive } from '../../infrastructure/persistence/pg/segmentStateArchive.js';
 export { default as segmentJournalAmqp } from '../../infrastructure/messaging/rabbitmq/segmentJournalAmqp.js';
 export { default as segmentArchiveAmqp } from '../../infrastructure/messaging/rabbitmq/segmentArchiveAmqp.js';
+export { default as segmentCommandStomp, segmentCommandProtocol } from '../../infrastructure/messaging/stomp/segmentCommandStomp.js';
 export { default as legacyIdentity } from './legacyIdentity.js';
 export { centralHistoricalWork, edgeHistoricalWork } from './historicalWork.js';
 export { centralHistoricalWorker, edgeHistoricalWorker } from './historicalWorker.js';
 export { default as relaySegmentJournal } from './relaySegmentJournal.js';
+export { default as recoverArchiveGap } from './recoverArchiveGap.js';

@@ -33,6 +33,7 @@ const command = z.strictObject({
     segments: z.array(segment).max(32).default([]),
     retire: z.array(retire).max(32).default([]),
     markup: z.array(markup).max(32).default([]),
+    sourceRevisions: z.array(z.strictObject({ targetId: id, expectedRevision: position })).max(16).default([]),
     checkpoint: z.json().optional()
 });
 
@@ -48,6 +49,10 @@ function duplicate(values) {
 export default function segmentCommand(value) {
     const parsed = command.parse(value);
     const { segments, retire: retired, markup: annotations, checkpoint } = parsed;
+    const targets = parsed.sourceRevisions.map(source => { return source.targetId; });
+    if (targets.includes(parsed.targetId) || duplicate(targets)) {
+        throw commandError('INVALID_DEPENDENCIES', 'Source target revisions must be distinct and independent of the result target');
+    }
     if (Buffer.byteLength(JSON.stringify(parsed)) > 128 * 1024 || segments.length + retired.length + annotations.length > 32) {
         throw commandError('COMMAND_CAPACITY', 'Segment state command exceeds its transaction budget');
     }

@@ -5,7 +5,7 @@ import { jsonDigest } from '../../replication/canonicalJSON.js';
 const id = z.string().min(1).max(240);
 const routeName = z.enum(['local', 'central']);
 const updateShape = z.strictObject({
-    status: z.enum(['delivered', 'insufficient-data', 'committed']).optional(),
+    status: z.enum(['delivered', 'insufficient-data', 'committed', 'unchanged']).optional(),
     proposal: z.json().optional(),
     result: z.json().optional(),
     minimumPosition: z.number().int().positive().optional()
