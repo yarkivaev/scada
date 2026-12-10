@@ -9,6 +9,10 @@ const split = z.object({ start: z.union([z.string(), z.number()]), end: z.union(
 const draft = z.object({ commandId: id, segmentId: id, expectedRevision: z.number().int().positive(),
     targetRevision: z.number().int().positive(), tags: z.array(tag).max(32).default([]),
     properties: properties.default({}), splits: z.array(split).min(1).max(32).optional() });
+const fieldEdit = z.object({ field: id, start: z.number().int(), end: z.number().int(), value: tag.nullable(),
+    annotationId: id.optional(), expectedRevision: z.number().int().positive().optional() });
+const fieldPatch = z.object({ commandId: id, segmentId: id, expectedRevision: z.number().int().positive(),
+    targetRevision: z.number().int().positive(), annotationEdits: z.array(fieldEdit).min(1).max(32) });
 
 function intervalPlan(draftPatch, segment, decidedAt) {
     const end = segment.end ?? decidedAt.getTime();
@@ -26,7 +30,22 @@ function intervalPlan(draftPatch, segment, decidedAt) {
 }
 
 function patchRequest(targetId, input, audit) {
-    return { targetId, ...draft.parse(input), operator: audit.id ?? audit.displayName };
+    if (input.annotationEdits && ['tags', 'splits', 'properties'].some(key => { return Object.hasOwn(input, key); })) {
+        throw commandError('INVALID_ANNOTATION', 'A field edit must not include a whole-segment retag');
+    }
+    const schema = input.annotationEdits === undefined ? draft : fieldPatch;
+    return { targetId, ...schema.parse(input), operator: audit.id ?? audit.displayName };
+}
+
+function operatorRecord(audit) {
+    return { ...(audit.id !== undefined && { id: audit.id }), displayName: audit.displayName, decidedAt: audit.decidedAt.toISOString() };
+}
+
+function planFields(patch, audit) {
+    const { targetId, commandId, targetRevision, segmentId, expectedRevision, annotationEdits } = patch;
+    const actor = operatorRecord(audit);
+    return segmentCommand({ targetId, commandId, expectedRevision: targetRevision,
+        markup: annotationEdits.map(edit => { return { ...edit, segmentId, expectedSegmentRevision: expectedRevision, data: { audit: actor } }; }) });
 }
 
 async function currentSnapshot({ archive, authority }, patch) {
@@ -45,8 +64,7 @@ async function currentSnapshot({ archive, authority }, patch) {
 
 function plan(patch, audit, { segments: [segment], markup }) {
     const { targetId, commandId, segmentId, targetRevision, expectedRevision } = patch;
-    const operator = { ...(audit.id !== undefined && { id: audit.id }), displayName: audit.displayName,
-        decidedAt: audit.decidedAt.toISOString() };
+    const operator = operatorRecord(audit);
     const expired = markup.filter(mark => { return mark.segmentId === segmentId && mark.field === undefined && mark.value !== null; }).map(mark => {
         const { annotationId, start, end, revision } = mark;
         return { annotationId, expectedRevision: revision, segmentId, expectedSegmentRevision: expectedRevision, start, end, value: null };
@@ -61,13 +79,19 @@ function plan(patch, audit, { segments: [segment], markup }) {
 export default function canonicalTimelineWrite({ targetId, archive, authority, store, commit }) {
     return {
         async replay(input, audit) {
-            if (!await store.readPreparedCommand(patchRequest(targetId, input, audit))) { return null; }
+            const patch = patchRequest(targetId, input, audit);
+            if (!await store.readPreparedCommand(patch)) { return null; }
+            if (patch.annotationEdits) {
+                const refusal = await authority.readMarkupRefusal(targetId, input.commandId);
+                if (refusal) { throw commandError(refusal.code, refusal.message); }
+            }
             const receipt = await authority.readReceipt(targetId, input.commandId);
             return receipt?.result ?? null;
         },
         async update(input, audit) {
             const patch = patchRequest(targetId, input, audit);
             const { command } = await store.prepareCommand(patch, async () => {
+                if (patch.annotationEdits) { return { command: planFields(patch, audit) }; }
                 return { command: plan(patch, audit, await currentSnapshot({ archive, authority }, patch)) };
             });
             return commit(command);

@@ -52,6 +52,23 @@ describe('canonical timeline markup writes', () => {
         await edits.update(patch, audit);
         await assert.rejects(edits.update({ ...patch, commandId: 'second' }, audit), { code: 'STALE_TARGET' });
     });
+
+    it('keeps authenticated field edits independent without trusting audit data from the client', async () => {
+        const { edits, authority, patch } = await fixture();
+        const { tags, properties, ...base } = patch;
+        assert.deepEqual([tags, properties], [['repair'], { note: 'r' }]);
+        function edit(field, commandId) {
+            return { ...base, commandId, annotationEdits: [{ field, start: 1000, end: 2000, value: field,
+                data: { audit: { id: 99 } } }] };
+        }
+        await edits.update(edit('a', 'field-a'), audit);
+        const result = await edits.update(edit('b', 'field-b'), audit);
+        assert.equal(result.position, 3);
+        assert.equal((await authority.readChange(targetId, 3)).markup[0].data.audit.id, 42);
+        const conflict = edit('a', 'conflict');
+        await assert.rejects(edits.update(conflict, audit), { code: 'MARKUP_CONFLICT' });
+        await assert.rejects(edits.replay(conflict, audit), { code: 'MARKUP_CONFLICT' });
+    });
     it('replaces legacy tags while keeping independent fields intact', async () => {
         const { edits, authority, patch } = await fixture([{ value: 'old tag' }, { field: 'note', value: 'keep this' }]);
         await edits.update(patch, audit);

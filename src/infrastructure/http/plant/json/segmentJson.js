@@ -18,7 +18,8 @@ export default function segmentJson(row, clock) {
     };
     if (row.segmentId) { Object.assign(mapped, { segmentId: row.segmentId, revision: row.revision,
         ...(Number.isSafeInteger(row.targetRevision) && { targetRevision: row.targetRevision }),
-        ...(row.markup?.length && { markup: row.markup }) }); }
+        ...(row.markup?.length && { markup: row.markup }),
+        ...(row.fieldAnnotations?.length && { fieldAnnotations: row.fieldAnnotations }) }); }
     if (row.kind) {
         mapped.kind = row.kind;
     }

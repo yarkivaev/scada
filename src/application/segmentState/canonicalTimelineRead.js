@@ -11,16 +11,23 @@ function wholeSegmentDetails(segment, marks) {
     return { tags: mark.tags ?? [mark.value], properties: mark.properties ?? segment.data?.properties };
 }
 
+function editableFields(segmentId, records) {
+    return records.filter(mark => { return mark.segmentId === segmentId && mark.field !== undefined && mark.value !== null; })
+        .map(({ annotationId, revision, field, start, end, value }) => { return { annotationId, revision, field, start, end, value }; });
+}
+
 function rows({ position, segments, lineage, markup }, kind) {
     const ancestors = new Map(lineage.map(row => { return [row.segmentId, row]; }));
     return segments.map(segment => {
         const { segmentId, revision, state, start, end, data } = segment;
         const marks = projectSegmentMarkup(segment, ancestors, markup);
         const legacyMarks = marks.filter(mark => { return mark.field === undefined; });
+        const fieldAnnotations = editableFields(segmentId, markup);
         return {
             segmentId, revision, targetRevision: position, kind, name: state,
             start_time: new Date(start), end_time: new Date(end ?? start), duration: end === null ? 0 : (end - start) / 1000,
-            options: data?.options, ...wholeSegmentDetails(segment, legacyMarks), markup: marks
+            options: data?.options, ...wholeSegmentDetails(segment, legacyMarks), markup: marks,
+            ...(fieldAnnotations.length && { fieldAnnotations })
         };
     });
 }

@@ -16,12 +16,13 @@ export default async function sendCanonical(canonical, parsed, { gate, res, reje
     if (receipt) { return jsonResponse(receipt).send(res); }
     const row = await canonical.rowById(parsed.segmentId);
     if (!row) { return errorResponse('NOT_FOUND', 'Segment ID was not found', 404).send(res); }
-    if (await rejectTags(row)) { return undefined; }
+    if (parsed.annotationEdits === undefined && await rejectTags(row)) { return undefined; }
     return jsonResponse(await canonical.update(parsed, audit)).send(res);
 }
 
 export function sendCanonicalError(res, err) {
-    if (['CONFLICT', 'STALE_ENTITY', 'STALE_TARGET', 'COMMAND_ID_REUSED'].includes(err.code)) {
+    if (['CONFLICT', 'STALE_ENTITY', 'STALE_TARGET', 'COMMAND_ID_REUSED', 'MARKUP_CONFLICT',
+        'ANNOTATION_FIELD_CHANGED', 'ANNOTATION_INTERVAL_CHANGED', 'ANNOTATION_TARGET_CHANGED'].includes(err.code)) {
         errorResponse(err.code, err.message, 409).send(res);
         return true;
     }
