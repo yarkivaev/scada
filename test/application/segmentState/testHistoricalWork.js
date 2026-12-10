@@ -132,4 +132,27 @@ describe('historical segment work', () => {
         assert.deepEqual(sent.map(command => { return command.expectedRevision; }), [4, 5]);
         assert.notEqual(sent[0].commandId, sent[1].commandId);
     });
+
+    it('recalculates when a dependency advances while the result target revision stays the same', async () => {
+        let sourceRevision = 6;
+        const sent = [];
+        const central = centralHistoricalWork({
+            jobs: jobs(),
+            async readContext() { return { position: 4, coverage: [{ start: 0, end: 300 }] }; },
+            async calculate() {
+                return { checkpoint: { sourceRevision }, sourceRevisions: [{ targetId: 'furnace/input', expectedRevision: sourceRevision }] };
+            },
+            async submitProposal(command) {
+                sent.push(command);
+                if (sent.length === 1) { throw Object.assign(new Error('input changed'), { code: 'STALE_DEPENDENCY' }); }
+                return { position: 5 };
+            }
+        });
+        await central.admit(request);
+        assert.equal((await central.run(request)).status, 'waiting-for-replica');
+        sourceRevision = 7;
+        assert.equal((await central.run(request)).status, 'committed');
+        assert.notEqual(sent[0].commandId, sent[1].commandId);
+        assert.deepEqual(sent.map(command => { return command.expectedRevision; }), [4, 4]);
+    });
 });

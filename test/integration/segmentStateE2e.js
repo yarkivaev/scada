@@ -5,9 +5,12 @@ import amqplib from 'amqplib';
 import pg from 'pg';
 import { controlClient } from '../../src/application/control/index.js';
 import {
-    canonicalTimelineRead, canonicalTimelineWrite, etcdSegmentStore, segmentArchiveAmqp,
-    segmentAuthority, segmentJournalAmqp, segmentStateArchive
+    canonicalTimelineRead, canonicalTimelineWrite, etcdHistoricalJobs, etcdSegmentStore, lateObservationDispatch,
+    lateObservationSource, segmentArchiveAmqp, segmentAuthority, segmentHistoricalRuntime, segmentJournalAmqp, segmentStateArchive
 } from '../../src/application/segmentState/index.js';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { jsonDigest } from '../../src/infrastructure/replication/canonicalJSON.js';
 
 const url = process.env.SEGMENT_STATE_TEST_AMQP_URL;
 const root = `segments-${randomUUID()}`;
@@ -32,6 +35,78 @@ async function waitForPosition(position) {
     }
     assert.equal(await archive.position(targetId), position);
 }
+
+async function serve(routes) {
+    const server = createServer((request, response) => {
+        const match = routes.find(route => { return route.matches(request); });
+        if (match) {
+            return match.handle(request, response).catch(error => {
+                response.destroy(error);
+            });
+        }
+        response.writeHead(404).end();
+        return undefined;
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return { url: `http://127.0.0.1:${server.address().port}`, async close() { server.close(); await once(server, 'close'); } };
+}
+
+const edgeBase = { url: null };
+const centralBase = { url: null, available: false };
+
+function createHistoricalRuntimes({ edgeJobs, centralJobs, writer, segmentId }) {
+    const edgeToken = 'fixture-edge';
+    const centralToken = 'fixture-central';
+    const targetRuntime = { visibility() { return { state: 'writable' }; }, commit(command) { return authority.commit(command, { writer }); } };
+    const edge = segmentHistoricalRuntime({ role: 'edge', targetIds: [targetId], jobs: edgeJobs, token: edgeToken, targetRuntime,
+        async coverage() { return []; }, central: { baseUrl: 'http://fixture.invalid', token: centralToken, fetch(address, options) {
+            if (!centralBase.available) { return Promise.reject(new Error('Central connection unavailable')); }
+            return fetch(new URL(new URL(address).pathname, centralBase.url), options);
+        } } });
+    const central = segmentHistoricalRuntime({ role: 'central', targetIds: [targetId], jobs: centralJobs, token: centralToken,
+        edgeForTarget() { return { baseUrl: edgeBase.url, token: edgeToken }; },
+        async readContext() { return { ...await archive.context(targetId, { from: 0, to: 3000 }), coverage: [{ start: 0, end: 3000 }] }; },
+        async calculate(request, context) {
+            const [segment] = context.segments;
+            assert.equal(segment.segmentId, segmentId);
+            return { segments: [{ segmentId, expectedRevision: segment.revision, start: request.input.payload.timeMs,
+                end: segment.end, state: segment.state }] };
+        } });
+    return [edge, central];
+}
+
+async function historicalRoundTrip(writer, segmentId) {
+    const taskId = root;
+    const eventId = 'old-input';
+    const reference = `late:${jsonDigest([taskId, eventId])}`;
+    const edgeJobs = etcdHistoricalJobs(call, { prefix: `/${root}/history-edge` });
+    const centralJobs = etcdHistoricalJobs(call, { prefix: `/${root}/history-central` });
+    const [edge, central] = createHistoricalRuntimes({ edgeJobs, centralJobs, writer, segmentId });
+    const [edgeHttp, centralHttp] = await Promise.all([serve(edge.extraRoutes()), serve(central.extraRoutes())]);
+    edgeBase.url = edgeHttp.url;
+    centralBase.url = centralHttp.url;
+    const source = lateObservationSource(pool);
+    try {
+        await Promise.all([edge.start(), central.start()]);
+        await pool.query(`INSERT INTO classifier_late_input(task_id,event_id,channel,time_ms,value) VALUES($1,$2,'input',400,0.3)`, [taskId, eventId]);
+        const drain = lateObservationDispatch({ taskId, targetId, rulesVersion: 'fixture-v1', store, source, readTarget: authority.readTarget,
+            route: edge.route, contextFor() { return { range: { start: 400, end: 2500 }, requiredContext: { start: 0, end: 3000 } }; } });
+        assert.equal(await drain(), 1);
+        await edge.drain();
+        assert.equal((await edgeJobs.read(targetId, reference)).status, 'pending');
+        assert.deepEqual(await source.pending(taskId, 8), []);
+        centralBase.available = true;
+        await edge.drain();
+        await central.drain();
+        assert.equal((await centralJobs.read(targetId, reference)).status, 'committed');
+        assert.equal((await authority.readSegment(targetId, segmentId)).start, 400);
+    } finally {
+        await Promise.all([edge.stop(), central.stop()]);
+        await Promise.all([edgeHttp.close(), centralHttp.close()]);
+    }
+}
+
 
 try {
     const channel = await broker.createChannel();
@@ -86,6 +161,7 @@ try {
     assert.deepEqual(updated.properties, edit.properties);
     assert.equal(updated.start_time.getTime(), 500);
     assert.equal(updated.targetRevision, 4);
+    await historicalRoundTrip(successor, segmentId);
     process.stdout.write('canonical segment creation, markup, failover, duplicate/out-of-order delivery and stable archive ID passed\n');
 } finally {
     try { await Promise.all([sender.stop(), receiver.stop()]); }

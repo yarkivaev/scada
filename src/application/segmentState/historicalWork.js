@@ -74,7 +74,8 @@ function waiting(job) {
 function saveEvaluation(jobs, job, changes, revision) {
     if (changes === null) { return jobs.update(job, { status: 'unchanged' }); }
     const { request } = job;
-    const commandId = `history:${jsonDigest([request.targetId, request.commandId, revision])}`;
+    const sources = [...(changes.sourceRevisions ?? [])].sort((a, b) => { return a.targetId.localeCompare(b.targetId); });
+    const commandId = `history:${jsonDigest([request.targetId, request.commandId, revision, sources])}`;
     const proposal = segmentCommand({ ...changes, targetId: request.targetId, commandId, expectedRevision: revision });
     return jobs.update(job, { proposal });
 }
@@ -100,8 +101,9 @@ async function commitProposal(job, { jobs, submitProposal }, signal) {
         result = await submitProposal(job.proposal, { signal });
     } catch (error) {
         signal?.throwIfAborted();
-        if (!['STALE_TARGET', 'STALE_ENTITY'].includes(error?.code)) { throw error; }
-        const updated = await jobs.update(job, { proposal: null, minimumPosition: job.proposal.expectedRevision + 1 });
+        if (!['STALE_TARGET', 'STALE_ENTITY', 'STALE_DEPENDENCY'].includes(error?.code)) { throw error; }
+        const updated = await jobs.update(job, { proposal: null,
+            ...(error.code !== 'STALE_DEPENDENCY' && { minimumPosition: job.proposal.expectedRevision + 1 }) });
         return waiting(updated);
     }
     signal?.throwIfAborted();

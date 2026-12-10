@@ -11,9 +11,13 @@ export { default as segmentCommandStomp, segmentCommandProtocol } from '../../in
 export { default as legacyIdentity } from './legacyIdentity.js';
 export { centralHistoricalWork, edgeHistoricalWork } from './historicalWork.js';
 export { centralHistoricalWorker, edgeHistoricalWorker } from './historicalWorker.js';
+export { default as segmentHistoricalRuntime } from './segmentHistoricalRuntime.js';
 export { historicalAdmissionRoutes, historicalHttpClient, historicalProposalRoutes } from '../../infrastructure/http/edge/segmentHistoricalHttp.js';
 export { default as relaySegmentJournal } from './relaySegmentJournal.js';
 export { default as recoverArchiveGap } from './recoverArchiveGap.js';
 export { default as projectSegmentMarkup } from './projectSegmentMarkup.js';
 export { default as canonicalTimelineRead } from './canonicalTimelineRead.js';
 export { default as canonicalTimelineWrite } from './canonicalTimelineWrite.js';
+export { default as lateObservationDispatch } from './lateObservationDispatch.js';
+export { default as lateObservationSource } from '../../infrastructure/persistence/pg/lateObservationSource.js';
+export { default as historicalContext } from './historicalContext.js';

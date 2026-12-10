@@ -35,7 +35,8 @@ describe('fenced segment recipient on Postgres', function() {
                 'V0022__segment_state_archive_projection_error.sql',
                 'E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
                 'E0009__history_continuation.sql','E0019__segment_write_fence.sql',
-                'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql'
+                'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql',
+                'E0029__classifier_late_input.sql','E0033__canonical_late_observation_dispatch.sql'
             ];
             for (const file of migrations) {
                 // eslint-disable-next-line no-await-in-loop
@@ -44,6 +45,20 @@ describe('fenced segment recipient on Postgres', function() {
         }
     });
     after(async function() { await pool?.end(); await container?.stop(); });
+
+    it('keeps deferred Supervisor observations readable until admitted to canonical historical work', async function() {
+        const { default: lateObservationSource } = await import('../../src/infrastructure/persistence/pg/lateObservationSource.js');
+        const task = randomUUID();
+        const source = lateObservationSource(pool);
+        await pool.query(`INSERT INTO classifier_late_input(task_id,event_id,channel,time_ms,value)
+            VALUES ($1,'sample','channel',12345,0.2)`, [task]);
+        const pending = [{ eventId: 'sample', channel: 'channel', timeMs: 12345, value: 0.2 }];
+        assert.deepEqual(await source.pending(task, 32), pending);
+        assert.deepEqual(await source.pending(task, 32), pending);
+        await source.delivered(task, 'sample');
+        assert.deepEqual(await source.pending(task, 32), []);
+        assert.equal((await pool.query('SELECT event_id FROM classifier_late_input WHERE task_id=$1', [task])).rowCount, 1);
+    });
 
     it('reads active geometry, retired ancestry and markup at one canonical position', async function() {
         const { default: segmentStateArchive } = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
