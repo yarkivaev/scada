@@ -8,7 +8,7 @@ import io.yarkivaev.streamworker.OutputScope
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scada.processing.core.{Decision, MachineConfig, MachineId, Segments as CoreSegments, ReadingWorker}
-import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, SupervisorSinkCheckpoint}
+import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, EdgeCheckpointConfig, SupervisorSinkCheckpoint}
 import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
@@ -26,7 +26,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
     args match
       case "--capabilities" :: Nil => IO.println(io.circe.Json.obj("role" -> io.circe.Json.fromString("supervisor"),
         "historyProtocols" -> io.circe.Json.arr(profile.historyProtocols.map(io.circe.Json.fromString)*)).noSpaces).as(ExitCode.Success)
-      case "--check" :: path :: Nil => load(path).as(ExitCode.Success)
+      case "--check" :: path :: Nil => load(path).flatMap(config => IO(brokerCheckpoint(config))).as(ExitCode.Success)
       case "--check" :: _ => IO.raiseError(IllegalArgumentException("Usage: supervisor --check CONFIG"))
       case _ => load(args.headOption.getOrElse(defaultPath)).flatMap(live).as(ExitCode.Success)
 
@@ -38,9 +38,13 @@ final class ProcessingApplication(profile: RuntimeProfile):
       ).as(config)
 
   private def live(config: AppConfig): IO[Unit] =
-    config.brokerSegmentDestination.fold(legacyLive(config))(brokerLive(config, _))
+    IO(brokerCheckpoint(config)).flatMap: checkpoint =>
+      config.brokerSegmentDestination.fold(legacyLive(config))(brokerLive(config, _, checkpoint))
 
-  private def brokerLive(config: AppConfig, destination: String): IO[Unit] =
+  private def brokerCheckpoint(config: AppConfig): Option[EdgeCheckpointConfig] =
+    SupervisorCheckpointOptions.forBroker(config, sys.env)
+
+  private def brokerLive(config: AppConfig, destination: String, checkpoint: Option[EdgeCheckpointConfig]): IO[Unit] =
     (for
       state <- Resource.eval(Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty))
       owners <- Resource.eval(Ref.of[IO, Map[String, Long]](Map.empty))
@@ -56,7 +60,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
         val prefetch = ClassifyStreams.prefetch(config.machines.size)
         val tasks = config.machines.map: machine =>
           def report(error: Throwable) = Logger[IO].error(error)(s"Retrying processing for ${machine.id.raw}")
-          val task = lease(config.leaseUrl, machine.id.raw, true, track(owners), database =>
+          val work: Option[WorkerDatabase] => Stream[IO, Unit] = database =>
             val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
             profile.live(config, machine, aliases, segments, None, None, Some(scope), database).getOrElse:
               val queue = s"scada.classify.${machine.id.raw}"
@@ -70,16 +74,22 @@ final class ProcessingApplication(profile: RuntimeProfile):
                 database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
                   Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))
-              val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database,
-                upgradeBrokerCheckpoint = true, repairSealedHistory = true)
-              Stream.eval(opened).flatMap: classifier =>
-                val subscription = Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)
-                if database.isEmpty then ProcessingApplication.keepRunning(subscription, report, 2.seconds)
-                else
-                  val repairs = Stream.awakeEvery[IO](5.seconds).evalMap(_ =>
-                    classifier.repairSealed(publisher.applyRepair(machine.id.raw, _, _)).handleErrorWith(report))
-                  subscription.concurrently(repairs)
-          )
+              checkpoint match
+                case Some(edge) => Stream.resource(ClassifyStreams.openEdge(machine, ports, edge)).flatMap: (classifier, renewal) =>
+                  (Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)).concurrently(renewal)
+                case None =>
+                  val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database,
+                    upgradeBrokerCheckpoint = true, repairSealedHistory = true)
+                  Stream.eval(opened).flatMap: classifier =>
+                    val subscription = Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)
+                    if database.isEmpty then ProcessingApplication.keepRunning(subscription, report, 2.seconds)
+                    else
+                      val repairs = Stream.awakeEvery[IO](5.seconds).evalMap(_ =>
+                        classifier.repairSealed(publisher.applyRepair(machine.id.raw, _, _)).handleErrorWith(report))
+                      subscription.concurrently(repairs)
+          val task = checkpoint match
+            case Some(edge) => Stream.resource(track(owners)(machine.id.raw, Some(edge.generation))).flatMap(_ => work(None))
+            case None => lease(config.leaseUrl, machine.id.raw, true, track(owners), work)
           ProcessingApplication.keepRunning(task, report, 2.seconds)
         if !config.leaseHeld || tasks.isEmpty then IO.never
         else

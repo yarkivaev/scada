@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import amqp from 'amqplib';
+
+const machine = 'fixture-furnace';
+const input = `scada.classify.${machine}`;
+const output = 'scada.checkpoint-handoff.output';
+const decisions = 'scada.checkpoint-handoff.decisions';
+const route = 'fixture.power';
+const start = 1720000000000;
+const token = process.env.SCADA_EDGE_CHECKPOINT_TEST_TOKEN;
+const gateway = process.env.SCADA_EDGE_CHECKPOINT_TEST_URL;
+const target = process.env.SCADA_EDGE_CHECKPOINT_TEST_TARGET;
+const addresses = new URL(process.env.SEGMENT_STATE_TEST_AMQP_URL);
+const username = decodeURIComponent(addresses.username);
+const password = decodeURIComponent(addresses.password);
+
+async function until(check, message) {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        const result = await check();
+        if (result) { return result; }
+        // eslint-disable-next-line no-await-in-loop
+        await pause(200);
+    }
+    throw new Error(message);
+}
+
+async function appoint(generation) {
+    const response = await fetch(`${gateway}/fixture/owner`, { method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ generation }) });
+    assert.equal(response.status, 204);
+}
+
+function classifierConfig() {
+    return {
+        mqtt: { host: '127.0.0.1', port: 1883, 'client-id': 'supervisor-checkpoint-handoff' },
+        rabbitmq: { address: { host: '127.0.0.1', port: Number(process.env.SCADA_HISTORY_TEST_STOMP_PORT) },
+            vhost: '/', credentials: { login: username, passcode: password },
+            destinations: { 'user-decisions': `/amq/queue/${decisions}` } },
+        health: { port: 0 }, routing: { aliases: { [machine]: [{ topic: 'fixture/power', metric: 'power' }] } },
+        machines: [{ id: machine, window: 15, segments: [
+            { name: 'hot', condition: { above: { param: 'power', threshold: 10 } } },
+            { name: 'idle', condition: { below: { param: 'power', threshold: 10 } } }
+        ] }]
+    };
+}
+
+async function startWorker(config, generation) {
+    await appoint(generation);
+    const env = { ...process.env, CLASSIFY_GROUP: machine,
+        SUPERVISOR_SEGMENT_COMMAND_DESTINATION: `/amq/queue/${output}`,
+        SCADA_BROKER_CHECKPOINT_URL: gateway, SCADA_BROKER_CHECKPOINT_TOKEN: token,
+        SCADA_BROKER_CHECKPOINT_TARGET: target, SCADA_BROKER_CHECKPOINT_GENERATION: String(generation) };
+    delete env.SUPERVISOR_LEASE_URL;
+    delete env.SUPERVISOR_LEASE_URL_HELD;
+    const child = spawn('java', ['-Xmx384m', '-XX:ActiveProcessorCount=2', '-jar', resolve(process.argv[2]), config],
+        { env, stdio: ['ignore', 'inherit', 'inherit'] });
+    await once(child, 'spawn');
+    return child;
+}
+
+async function stopWorker(child, signal) {
+    if (child?.exitCode === null && child.signalCode === null) {
+        const done = once(child, 'exit');
+        child.kill(signal);
+        await done;
+    }
+}
+
+async function send(channel, id, time, value) {
+    channel.sendToQueue(input, Buffer.from(JSON.stringify({ eventId: id, ts: time, value })),
+        { persistent: true, messageId: id, headers: { 'scada-route': route } });
+    await channel.waitForConfirms();
+}
+
+async function collect(channel, match) {
+    return until(async () => {
+        const message = await channel.get(output);
+        if (!message) { return null; }
+        channel.ack(message);
+        const row = JSON.parse(message.content.toString());
+        return match(row) ? row : null;
+    }, 'Supervisor emitted no matching checkpoint handoff phase');
+}
+
+async function acknowledged(count) {
+    const url = `http://127.0.0.1:${process.env.EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT}/api/queues/%2F/${input}`;
+    const auth = Buffer.from(`${username}:${password}`).toString('base64');
+    const response = await fetch(url, { headers: { Authorization: `Basic ${auth}` } });
+    assert.ok(response.ok);
+    const queue = await response.json();
+    return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.message_stats?.ack >= count;
+}
+
+const scratch = await mkdtemp(join(tmpdir(), 'supervisor-handoff-'));
+const broker = await amqp.connect(addresses.href);
+const channel = await broker.createConfirmChannel();
+let first;
+let second;
+try {
+    await Promise.all([input, output, decisions].map(queue => {
+        return channel.assertQueue(queue, { durable: true, ...(queue === input && { arguments: { 'x-single-active-consumer': true } }) });
+    }));
+    const config = join(scratch, 'application.json');
+    await writeFile(config, JSON.stringify(classifierConfig()), { mode: 0o600 });
+    first = await startWorker(config, 3);
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Initial worker did not subscribe');
+    await send(channel, 'opening', start, 42);
+    const opened = await collect(channel, row => { return row.name === 'hot' && row.duration === 0; });
+    assert.equal(opened.start, start);
+    assert.equal(opened.processorOutput.generation, 3);
+    await until(() => { return acknowledged(1); }, 'The first Supervisor did not ACK its input');
+    await stopWorker(first, 'SIGKILL');
+    second = await startWorker(config, 4);
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Successor did not subscribe');
+    await send(channel, 'opening', start, 42);
+    await send(channel, 'closing', start + 4000, 0);
+    const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
+    assert.equal(closed.start, start);
+    assert.equal(closed.end, start + 4000);
+    assert.equal(closed.processorOutput.generation, 4);
+    await until(() => { return acknowledged(3); }, 'The successor did not ACK the replay and closure');
+    process.stdout.write('Supervisor generation 4 resumed generation 3’s acknowledged open phase from edge etcd\n');
+} finally {
+    await Promise.all([stopWorker(first, 'SIGKILL'), stopWorker(second, 'SIGKILL')]);
+    await broker.close();
+    await rm(scratch, { recursive: true, force: true });
+}

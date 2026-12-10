@@ -4,6 +4,9 @@ set -eu
 test "$(uname -s)" = Linux || { echo 'Run these fixtures on the Linux GitLab VM' >&2; exit 1; }
 
 etcd_container=
+checkpoint_control_container=
+checkpoint_gateway=
+checkpoint_gateway_address=
 postgres_container=
 rabbitmq_container=
 rabbitmq_plugins=
@@ -14,7 +17,9 @@ cleanup() {
     fi
     if [ -n "$rabbitmq_container" ]; then docker rm -f "$rabbitmq_container" >/dev/null || true; fi
     if [ -n "$rabbitmq_plugins" ]; then rm -f "$rabbitmq_plugins"; fi
-    for container in "$postgres_container" "$etcd_container"; do
+    if [ -n "$checkpoint_gateway" ]; then kill "$checkpoint_gateway" 2>/dev/null || true; fi
+    if [ -n "$checkpoint_gateway_address" ]; then rm -f "$checkpoint_gateway_address"; fi
+    for container in "$postgres_container" "$checkpoint_control_container" "$etcd_container"; do
         if [ -n "$container" ]; then docker stop -t 3 "$container" >/dev/null || true; fi
     done
 }
@@ -77,11 +82,26 @@ PGPORT="$(docker port "$postgres_container" 5432/tcp | cut -d: -f2)" PGDATABASE=
 SCADA_STREAM_WORKER_TEST_JDBC="jdbc:postgresql://$(docker port "$postgres_container" 5432/tcp)/scada_test"
 SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)
+checkpoint_control_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
+    --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379 --initial-cluster-token checkpoint-control-test)
+EDGE_CHECKPOINT_CONTROL_TEST_URL="http://$(docker port "$checkpoint_control_container" 2379/tcp)"
+SCADA_EDGE_CHECKPOINT_TEST_TOKEN=edge_checkpoint_fixture
+SCADA_EDGE_CHECKPOINT_TEST_TARGET=fixture/phase
+export EDGE_CHECKPOINT_CONTROL_TEST_URL SCADA_EDGE_CHECKPOINT_TEST_TOKEN SCADA_EDGE_CHECKPOINT_TEST_TARGET
+wait_for curl -fsS --max-time 2 "$EDGE_CHECKPOINT_CONTROL_TEST_URL/health"
+checkpoint_gateway_address=$(mktemp)
+node test/integration/edgeCheckpointServer.js > "$checkpoint_gateway_address" &
+checkpoint_gateway=$!
+wait_for test -s "$checkpoint_gateway_address"
+SCADA_EDGE_CHECKPOINT_TEST_URL=$(cat "$checkpoint_gateway_address")
+export SCADA_EDGE_CHECKPOINT_TEST_URL
 export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC SCADA_HISTORY_TEST_STOMP_PORT
 export SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
 cd stream-processing
 ./resolve-dependencies.sh
 sbt test assembly
+EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT="$management_port" \
+    node ../test/integration/supervisorCheckpointHandoff.js target/scala-3.5.2/scada-stream-processing.jar
 SCADA_SATURATION_LEASE_URL="postgresql://$PGUSER:$PGPASSWORD@$(docker port "$postgres_container" 5432/tcp)/scada_test" \
     python3 saturation_test.py --jar target/scala-3.5.2/scada-stream-processing.jar \
         --stomp-port "$SCADA_HISTORY_TEST_STOMP_PORT" --management-port "$management_port"

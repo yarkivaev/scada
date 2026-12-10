@@ -22,3 +22,5 @@ export { default as canonicalTimelineWrite } from './canonicalTimelineWrite.js';
 export { default as lateObservationDispatch } from './lateObservationDispatch.js';
 export { default as lateObservationSource } from '../../infrastructure/persistence/pg/lateObservationSource.js';
 export { default as historicalContext } from './historicalContext.js';
+export { default as workerCheckpointStore, openEdgeWorkerCheckpoint } from '../../infrastructure/persistence/etcd/workerCheckpoint.js';
+export { default as workerCheckpointRoutes } from '../../infrastructure/http/edge/workerCheckpointRoutes.js';
