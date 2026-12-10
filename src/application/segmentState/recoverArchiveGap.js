@@ -25,6 +25,17 @@ async function recoverPosition({ archive, readChange }, targetId, position, sign
     return { position: cursor, blocked: applied.blocked };
 }
 
+async function recoverSnapshot({ archive, snapshot }, missing, targetId, through, signal) {
+    if (!snapshot) { return missing; }
+    const minimumPosition = missing.missingPosition ?? missing.blocked.position;
+    const envelope = await snapshot.load(targetId, { minimumPosition, signal });
+    signal?.throwIfAborted();
+    if (!envelope) { return missing; }
+    const { position } = await archive.installSnapshot(envelope, { ...snapshot.trust, targetId, minimumPosition });
+    const verified = checkPosition(position, minimumPosition);
+    return { status: verified >= through ? 'caught-up' : 'more', position: verified };
+}
+
 /** Replay retained positions independently of broker publishing. An absent event requires snapshot recovery. */
 export default function recoverArchiveGap(ports) {
     const { archive } = ports;
@@ -41,8 +52,12 @@ export default function recoverArchiveGap(ports) {
             // eslint-disable-next-line no-await-in-loop
             const result = await recoverPosition(ports, targetId, next, signal);
             ({ position } = result);
-            if (result.blocked) { return { status: 'projection-blocked', position, blocked: result.blocked }; }
-            if (position < next) { return { status: 'snapshot-required', position, missingPosition: next }; }
+            if (result.blocked) {
+                return recoverSnapshot(ports, { status: 'projection-blocked', position, blocked: result.blocked }, targetId, through, signal);
+            }
+            if (position < next) {
+                return recoverSnapshot(ports, { status: 'snapshot-required', position, missingPosition: next }, targetId, through, signal);
+            }
         }
         return { status: position >= through ? 'caught-up' : 'more', position };
     };

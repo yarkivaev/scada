@@ -13,7 +13,7 @@ const segment = z.strictObject({segmentId:id,revision:position,start:integer,end
     state:z.string().min(1).max(160),predecessorIds:z.array(id).max(32),retired:z.boolean(),data:z.json().optional()})
     .refine(row => { return row.end === null || row.end > row.start; });
 const annotation = z.strictObject({annotationId:id,segmentId:id,revision:position,start:integer,end:integer,
-    value:z.string().max(160).nullable(),data:z.json().optional()}).refine(row => { return row.end > row.start; });
+    field:id.optional(),value:z.string().max(160).nullable(),data:z.json().optional()}).refine(row => { return row.end > row.start; });
 const complete = z.strictObject({version:z.literal(1),coverage:z.literal('full-target'),sourceId:id,targetId:id,position,
     segments:z.array(segment).max(maxSnapshotRows),markup:z.array(annotation).max(maxSnapshotRows)});
 const envelope = z.strictObject({payload:complete,signature:z.string().regex(/^[A-Za-z0-9_-]{86}$/u)});

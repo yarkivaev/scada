@@ -137,8 +137,8 @@ async function snapshotAfterRetention(markup) {
         await call('/v3/kv/txn',{compare:[],success:deleted,failure:[]});
         const recover = recoverArchiveGap({archive,readChange:store.readChange});
         assert.deepEqual(await recover(snapshotTarget,5),{status:'snapshot-required',position:1,missingPosition:2});
-        assert.deepEqual(await archive.installSnapshot(snapshot,{sourceId,targetId:snapshotTarget,publicKey,minimumPosition:4}),
-            {status:'installed',position:5});
+        const resume = recoverArchiveGap({archive,readChange:store.readChange,snapshot:{trust:{sourceId,publicKey},load() { return snapshot; }}});
+        assert.deepEqual(await resume(snapshotTarget,5),{status:'caught-up',position:5});
         assert.deepEqual(await archive.receive(delayed),{position:5,duplicate:true});
         assert.equal((await archive.readSegment(snapshotTarget,old)).retired,true);
         assert.equal((await archive.readSegment(snapshotTarget,successor)).end,3500);

@@ -117,13 +117,16 @@ function paintEmergency(_id, rows) {
 
 describe('canonical timeline identity', function() {
     it('publishes the catalog ID and revision rather than using the start as identity', async function() {
-        const row = { ...staleOff(), segmentId: 'catalog-id', revision: 3 };
+        const fieldAnnotations = [{ annotationId: 'field-existing', revision: 2, field: 'note', start: 1000, end: 2000, value: 'inspection' }];
+        const row = { ...staleOff(), segmentId: 'catalog-id', revision: 3, targetRevision: 9, fieldAnnotations };
         const scene = buildScene(false, { listed: [row] });
         const res = mockRes();
         await scene.api.handle(mockReq('', { method: 'GET', url: `/api/v1/machines/${scene.machineId}/segments` }), res);
         const [item] = JSON.parse(res.body).items;
         assert.equal(item.segmentId, 'catalog-id');
         assert.equal(item.revision, 3);
+        assert.equal(item.targetRevision, 9);
+        assert.deepEqual(item.fieldAnnotations, fieldAnnotations);
     });
 
     it('sends a canonical edit only to the configured write port and rejects a timestamp-only edit', async function() {
@@ -148,6 +151,26 @@ describe('canonical timeline identity', function() {
         assert.equal(rejected.statusCode, 400);
         assert.equal(commands.length, 1);
         assert.equal(scene.captured.length, 0, 'legacy timeline was written');
+    });
+
+    it('admits an authenticated field edit and maps an overlapping stale edit to a conflict', async function() {
+        const canonical = {
+            async rowById() { return staleOff(); },
+            async update(payload, audit) {
+                assert.equal(payload.annotationEdits[0].field, 'note');
+                assert.equal(audit.displayName, 'example-workstation');
+                throw Object.assign(new Error('Overlap'), { code: 'MARKUP_CONFLICT' });
+            }
+        };
+        const scene = buildScene(false, { canonical });
+        const request = { segmentId: 'catalog-id', expectedRevision: 3, targetRevision: 9, commandId: 'field',
+            annotationEdits: [{ field: 'note', start: 1000, end: 2000, value: 'inspection' }] };
+        const res = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify(request), {
+            method: 'PATCH', url: `/api/v1/machines/${scene.machineId}/segments`
+        }), res);
+        assert.equal(res.statusCode, 409);
+        assert.equal(JSON.parse(res.body).error.code, 'MARKUP_CONFLICT');
     });
 });
 
