@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { topologyConfiguration } from '../../../src/application/control/autonomousTopology.js';
 import { planTopology } from '../../../src/application/control/topologyLifecycle.js';
 
 const topology = (overrides = {}) => {return { exchanges: [], queues: [], bindings: [], parameters: [], policies: [], ...overrides }};
@@ -27,6 +28,25 @@ describe('autonomous broker topology planning', () => {
             const active = topology({ queues: [{ ...queues(queue), ...override }] });
             assert.equal(planTopology(topology(), active, { retirements: [retire], canRetire: () => {return true} }).operation, null);
         }
+    });
+
+    it('detaches only explicitly obsolete routes once the controller has fenced their retirement', () => {
+        const rule = { queue, archive: 'fixture.archive', replacements: [], obsoleteBindings: [link],
+            exclusiveQueueAccess: true, proofs: { access: { valid: 'access_ok', timestamp: 'access_at' } } };
+        const desired = topology();
+        const archive = queues(rule.archive);
+        const live = topology({ queues: [queues(queue, 1), archive], bindings: [link] });
+        const config = topologyConfiguration({ desired, desiredKey: '/fixture/desired', retirements: [rule] }, '/fixture/control', '/');
+        assert.equal(planTopology(desired, live, config).operation, null);
+        const allowed = { ...config, canRetire: () => { return true; } };
+        assert.deepEqual(planTopology(desired, live, allowed).operation, { action: 'unbind', resource: 'binding', item: link });
+
+        const drift = { ...live, bindings: [link, { ...link, routing_key: 'unexpected', properties_key: 'unexpected' }] };
+        assert.equal(planTopology(desired, drift, allowed).blockers[0].blocked, 'route-unverified');
+        assert.equal(planTopology(topology({ bindings: [link] }), live, allowed).blockers[0].blocked, 'route-unverified');
+        assert.throws(() => {
+            topologyConfiguration({ desired, desiredKey: '/fixture/desired', retirements: [{ ...rule, proofs: undefined }] }, '/fixture/control', '/');
+        }, /Invalid autonomous topology retirements/u);
     });
 
     it('prepares a durable archive before detaching a retired route, and transfers before deleting', () => {

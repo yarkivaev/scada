@@ -5,9 +5,10 @@ const exchange = 'scada.operations';
 
 /** Confirmed operation sync writes. No broker is required for a local-only operations port. */
 export default function operationAmqp(url, options = {}) {
+    const { predeclared, ...sinkOptions } = options ?? {};
     const sink = url ? amqpSink(url, {
-        ...options,
-        exchanges: [{ name: exchange, type: 'topic', options: { durable: true } }]
+        ...sinkOptions,
+        exchanges: predeclared === true ? [] : [{ name: exchange, type: 'topic', options: { durable: true } }]
     }) : null;
     return {
         active() { return Boolean(sink?.active()); },

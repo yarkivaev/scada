@@ -69,6 +69,17 @@ export SEGMENT_STATE_TEST_AMQP_URL
 wait_for node -e 'require("amqplib").connect(process.env.SEGMENT_STATE_TEST_AMQP_URL, { timeout: 1500 })
     .then(connection => connection.close()).catch(() => { process.exitCode = 1; })'
 wait_for docker exec --user rabbitmq "$rabbitmq_container" rabbitmq-diagnostics -q check_port_connectivity
+SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
+export SCADA_HISTORY_TEST_STOMP_PORT SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
+wait_for node --input-type=module -e '
+    import stompit from "stompit";
+    const env = process.env;
+    stompit.connect({ host: "127.0.0.1", port: Number(env.SCADA_HISTORY_TEST_STOMP_PORT), timeout: 2000,
+        connectHeaders: { host: "/", login: env.SCADA_HISTORY_TEST_STOMP_LOGIN, passcode: env.SCADA_HISTORY_TEST_STOMP_PASSCODE }
+    }, (error, client) => {
+        if (error) { process.exitCode = 1; return; }
+        client.disconnect();
+    });'
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
     V0020__segment_state_archive V0021__segment_state_archive_inbox V0022__segment_state_archive_projection_error \
     V0023__segment_state_archive_snapshot \
@@ -80,7 +91,6 @@ PGPORT="$(docker port "$postgres_container" 5432/tcp | cut -d: -f2)" PGDATABASE=
     PGUSER="$PGUSER" PGPASSWORD="$PGPASSWORD" \
     node test/integration/segmentStateE2e.js
 SCADA_STREAM_WORKER_TEST_JDBC="jdbc:postgresql://$(docker port "$postgres_container" 5432/tcp)/scada_test"
-SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)
 checkpoint_control_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
     --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379 --initial-cluster-token checkpoint-control-test)
@@ -95,8 +105,7 @@ checkpoint_gateway=$!
 wait_for test -s "$checkpoint_gateway_address"
 SCADA_EDGE_CHECKPOINT_TEST_URL=$(cat "$checkpoint_gateway_address")
 export SCADA_EDGE_CHECKPOINT_TEST_URL
-export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC SCADA_HISTORY_TEST_STOMP_PORT
-export SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
+export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC
 cd stream-processing
 ./resolve-dependencies.sh
 sbt test assembly
