@@ -4,11 +4,21 @@ const formats = ['exchanges', 'queues', 'bindings', 'parameters', 'policies'];
 const guarded = ['dispatching', 'uncertain'];
 const allowedComponents = ['shovel', 'federation-upstream', 'federation-upstream-set'];
 
+function validObsoleteBindings(rule) {
+    if (rule.obsoleteBindings === undefined) { return true; }
+    return rule.isolated !== true && Boolean(rule.proofs?.access) && Array.isArray(rule.obsoleteBindings)
+        && rule.obsoleteBindings.length > 0 && rule.obsoleteBindings.every((binding) => {
+            return binding?.destination_type === 'queue' && binding.destination === rule.queue
+                && typeof binding.source === 'string' && binding.source.length > 0 && typeof binding.routing_key === 'string';
+        });
+}
+
 function validRetirement(rule, desired, archives) {
     return typeof rule.queue === 'string' && rule.queue && typeof rule.archive === 'string' && rule.archive
         && !archives.has(rule.queue) && !desired.queues.some(({ name }) => { return name === rule.archive; })
         && rule.exclusiveQueueAccess === true && Array.isArray(rule.replacements)
-        && (rule.isolated === true || (rule.replacements.length > 0 && Boolean(rule.proofs?.access)));
+        && validObsoleteBindings(rule) && (rule.isolated === true
+            || ((rule.replacements.length > 0 || rule.obsoleteBindings?.length > 0) && Boolean(rule.proofs?.access)));
 }
 
 export function topologyConfiguration(config, prefix, vhost) {
