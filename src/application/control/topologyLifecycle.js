@@ -13,6 +13,8 @@ export function topologyDigest(data) {
     return createHash('sha256').update(JSON.stringify(canonical(data))).digest('hex');
 }
 
+export function parameterDigest({ component, name, value }) { return topologyDigest({ component, name, value }); }
+
 function equal(actual, expected) {
     return JSON.stringify(canonical(actual)) === JSON.stringify(canonical(expected));
 }
@@ -99,12 +101,25 @@ function retirement(desired, live, rule, canRetire) {
     return retireQueue(live, rule, current);
 }
 
-export function planTopology(desired, live, { retirements = [], canRetire = () => { return false; } } = {}) {
+function parameterRetirement(desired, live, rule, canRetire) {
+    const { component, name, digest } = rule;
+    function match(row) { return row.component === component && row.name === name; }
+    const current = live.parameters.find(match);
+    if (!current) { return {}; }
+    if (desired.parameters.some(match) || parameterDigest(current) !== digest || !canRetire(rule)) {
+        return { name, resource: 'parameter', blocked: 'parameter-retirement-unverified' };
+    }
+    return { operation: { action: 'delete-parameter', resource: 'parameter', item: { component, name }, digest } };
+}
+
+export function planTopology(desired, live, { retirements = [], canRetire = () => { return false; },
+    parameterRetirements = [], canRetireParameter = () => { return false; } } = {}) {
     const differences = resources.flatMap(([list, resource]) => { return changesFor(desired, live, list, resource); });
     const blockers = differences.filter(({ action }) => { return action === 'conflict'; });
     if (blockers.length) { return { operation: null, blockers }; }
     if (differences.length) { return { operation: differences[0], blockers: [] }; }
-    const actions = retirements.map((rule) => { return retirement(desired, live, rule, canRetire); });
+    const actions = [...retirements.map((rule) => { return retirement(desired, live, rule, canRetire); }),
+        ...parameterRetirements.map((rule) => { return parameterRetirement(desired, live, rule, canRetireParameter); })];
     const operation = actions.find((row) => { return row.operation; })?.operation ?? null;
     return { operation, blockers: actions.filter((row) => { return row.blocked; }) };
 }
