@@ -9,6 +9,7 @@ test-fast:
 		test/application/control/testQueueMonitor.js \
 		test/application/control/testTopologyLifecycle.js \
 		test/infrastructure/deploy/test_highAvailability.js \
+		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \
 		test/infrastructure/deploy/test_verifyCollectorCoverage.js \
 		test/infrastructure/deploy/test_edgeTelemetryApplication.js \
 		'test/infrastructure/ingest/codecs/test*.js' \

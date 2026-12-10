@@ -36,10 +36,10 @@ function requireShovelQueues(group, source, destination, mesh) {
     }
 }
 function ownerOf(row) {
-    return row?.pending ?? row?.active;
+    return row?.checkpointStore === 'edge-etcd' ? row.active : row?.pending ?? row?.active;
 }
 
-/** Task holders from the pending owner, else classify-record.active. */
+/** Task holders from the legacy pending owner or current checkpoint assignment. */
 export function holdersFrom(record) {
     return Object.fromEntries(Object.entries(record).flatMap(([group, row]) => {
         const owner = ownerOf(row);
@@ -62,7 +62,7 @@ function shovel(group, home, owner, brokers, { central, prefix }) {
 export function shovelsFor(record, brokers, central, rules) {
     return Object.entries(record).flatMap(([group, row]) => {
         const owner = ownerOf(row);
-        if (!owner) { return []; }
+        if (!owner || row?.checkpointStore === 'edge-etcd') { return []; }
         const placement = groupOf(group, rules);
         const home = placement.home ?? placement.preference[0];
         if (owner === home) { return []; }

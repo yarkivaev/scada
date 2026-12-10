@@ -14,9 +14,12 @@ import reconcileStoredChoice from '../../../application/control/reconcileStoredC
 import serveReconciliation from '../../management/serveReconciliation.js';
 import jsonAssignments from '../../../application/control/jsonAssignments.js';
 import { decide, groupAck, permit, prepared, writers } from './classifyGate.js';
+import { configure, stageChoice, stageOperation, stagePrepared, stageSteps } from './stagingClassifyCheckpoint.js';
 import { stamp, tagged } from './classifyWatermark.js';
 
 const leaseNames = ['SUPERVISOR_LEASE_URL', 'SUPERVISOR_LEASE_URL_HELD'];
+const recordKey = 'classify-record';
+const revisionKey = `assignments/${recordKey}`;
 
 /** Describe the environment and replica change for one classifier workload. */
 export function operation(body, step) {
@@ -43,24 +46,28 @@ export function noted(ack, pending, ackRev, recordRev) {
     return ack?.pending === pending && Number(ackRev) > Number(recordRev);
 }
 
-async function ready(ctx, deployments, rows, group) {
+async function ready(ctx, deployments, rows, group, record) {
     if (ctx.armed) { return ctx.armed(rows, group); }
     const found = await Promise.all(rows.map(async (row) => {
         const current = await deployments.get(row.name);
-        return current !== null && prepared(current, group);
+        if (!current) { return false; }
+        const step = ctx.staging && stageSteps(ctx.staging, ctx.env.CONTROL_NODE_ID, record);
+        return step ? stagePrepared(current, step) : prepared(current, group);
     }));
     return found.every(Boolean);
 }
 
 async function note(ctx, group, record, { deployments, rows, view }) {
     if (!record?.pending || record.pending !== ctx.env.CONTROL_NODE_ID) { return; }
-    const quiet = await ready(ctx, deployments, rows, group);
+    const quiet = await ready(ctx, deployments, rows, group, record);
     const key = `classify-ready~${ctx.env.CONTROL_NODE_ID}~${group}`;
     const ack = view.assignments[key];
     const ackRev = view.revisions[`assignments/${key}`];
-    const recordRev = view.revisions['assignments/classify-record'];
-    if (!quiet || noted(ack, record.pending, ackRev, recordRev)) { return; }
-    await jsonAssignments(ctx.call, ctx.prefix).write(key, { pending: record.pending });
+    const recordRev = view.revisions[revisionKey];
+    const generation = ctx.staging ? record.generation : undefined;
+    const alreadyNoted = noted(ack, record.pending, ackRev, recordRev) && ack.generation === generation;
+    if (!quiet || alreadyNoted) { return; }
+    await jsonAssignments(ctx.call, ctx.prefix).write(key, { pending: record.pending, ...(generation !== undefined && { generation }) });
 }
 
 function choice(ctx, previous, view) {
@@ -69,19 +76,25 @@ function choice(ctx, previous, view) {
     return Object.fromEntries(ctx.rules.groups.map((group) => {
         const current = previous[group.id] ?? {};
         const ack = groupAck(view.assignments, group.id, current.pending, view.revisions);
-        return [group.id, decide(current, group.preference, tagged(view.reports, view.assignments, group.id), now, {
-            ...timing, ack, revision: view.revisions['assignments/classify-record'], stores: group.stores, near: group.near
-        })];
+        const readiness = view.assignments[`classify-ready~${current.pending}~${group.id}`];
+        const next = decide(current, group.preference, tagged(view.reports, view.assignments, group.id), now, {
+            ...timing, ack: !ctx.staging || readiness?.generation === current.generation ? ack : null,
+            revision: view.revisions[revisionKey], stores: group.stores, near: group.near
+        });
+        return [group.id, ctx.staging ? stageChoice(ctx.staging, current, next) : next];
     }));
 }
 
 async function enforce(ctx, record, view) {
-    const planned = writers(ctx.env.CONTROL_NODE_ID, ctx.local, record);
+    if (ctx.staging && (await ctx.read()).revisions[revisionKey] !== view.revisions[revisionKey]) { return; }
+    const node = ctx.env.CONTROL_NODE_ID;
+    const staged = ctx.staging && stageSteps(ctx.staging, node, record[ctx.staging.groupId]);
+    const planned = ctx.staging ? [staged].filter(Boolean) : writers(node, ctx.local, record);
     const deployments = reconcileDeployments({
         namespace: ctx.namespace,
         onPatch(step, patch) { process.stderr.write(`classify gate: ${step.name} ${patch.path}\n`); }
     });
-    const apply = ctx.patch ?? ((step) => { return deployments.apply(step, operation); });
+    const apply = ctx.patch ?? ((step) => { return deployments.apply(step, ctx.staging ? stageOperation : operation); });
     await planned.reduce(async (prior, step) => { await prior; await apply(step); }, Promise.resolve());
     await Object.entries(ctx.local).reduce(async (done, [group, rows]) => {
         await done;
@@ -90,16 +103,18 @@ async function enforce(ctx, record, view) {
 }
 
 /** Read reports, publish one stored choice, and apply only that record. */
-export async function cycle(box, ctx) {
+export async function cycle(box, context) {
+    const ctx = { ...context, staging: configure(context.rules, context.namespace) };
     await stamp(ctx);
-    const key = 'classify-record';
     const assignments = jsonAssignments(ctx.call, ctx.prefix);
-    const { record, view } = await reconcileStoredChoice({
-        key,
+    const result = await reconcileStoredChoice({
+        key: recordKey,
         read() { return ctx.read(); },
         choose(previous, snapshot) { return choice(ctx, previous, snapshot); },
-        compareAndSet(revision, next) { return assignments.compareAndSet(key, revision, next); }
+        compareAndSet(revision, next) { return assignments.compareAndSet(recordKey, revision, next); }
     });
+    const view = ctx.staging ? await ctx.read() : result.view;
+    const record = ctx.staging ? view.assignments[recordKey] ?? {} : result.record;
     box.record = record;
     box.ready = true;
     if (ctx.federate) { await ctx.federate(record); }

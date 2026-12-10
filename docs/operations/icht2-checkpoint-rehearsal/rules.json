@@ -1,0 +1,22 @@
+{
+  "namespace": "scada-icht2-rehearsal",
+  "managedAdapter": "supervisor-classify",
+  "checkpointRehearsal": {
+    "targetId": "icht2/rehearsal/checkpoint",
+    "image": "SET_EXACT_CANDIDATE_SUPERVISOR_IMAGE_DIGEST"
+  },
+  "groups": [
+    {
+      "id": "icht2",
+      "preference": ["edge-icht-2-rehearsal", "edge-icht-2-standby-rehearsal"]
+    }
+  ],
+  "local": {
+    "edge-icht-2-rehearsal": {
+      "icht2": [{"name": "icht2-supervisor-rehearsal"}]
+    },
+    "edge-icht-2-standby-rehearsal": {
+      "icht2": [{"name": "icht2-supervisor-rehearsal"}]
+    }
+  }
+}
