@@ -4,6 +4,8 @@
 test-fast:
 	npm run lint
 	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
+		'test/application/segmentState/test*.js' \
+		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/application/control/testQueueMonitor.js \
 		test/application/control/testTopologyLifecycle.js \
 		test/infrastructure/deploy/test_highAvailability.js \
@@ -12,6 +14,8 @@ test-fast:
 		'test/infrastructure/ingest/codecs/test*.js' \
 		test/infrastructure/ingest/sinks/test_alertSink.js \
 		test/infrastructure/ingest/sinks/test_userDecisionSink.js \
+		test/infrastructure/persistence/pg/test_phaseReplicaCoverage.js \
+		test/infrastructure/persistence/pg/test_segmentStateArchive.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'
 
 # Run in a clean checkout on the GitLab VM with the project test dependencies installed.

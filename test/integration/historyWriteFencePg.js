@@ -26,8 +26,11 @@ describe('fenced segment recipient on Postgres', function() {
         pool = new pg.Pool({ connectionString: url });
         if (container) {
             const migrations = [
-                'V0001__baseline.sql','V0008__segments_updated_at.sql','V0013__contiguous_phase_inbox.sql',
-                'V0015__segment_write_receipts.sql','V0016__timeline_replica_positions.sql','E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
+                'V0001__baseline.sql','V0002__sink_extension_tables.sql','V0005__user_decisions_operator.sql',
+                'V0008__segments_updated_at.sql','V0013__contiguous_phase_inbox.sql',
+                'V0015__segment_write_receipts.sql','V0016__timeline_replica_positions.sql','V0019__timeline_replica_coverage.sql',
+                'V0020__segment_state_archive.sql',
+                'E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
                 'E0009__history_continuation.sql','E0019__segment_write_fence.sql',
                 'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql'
             ];
@@ -38,6 +41,52 @@ describe('fenced segment recipient on Postgres', function() {
         }
     });
     after(async function() { await pool?.end(); await container?.stop(); });
+
+    it('serializes canonical archive replays and retains annotations and retired segment identities', async function() {
+        const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(pool);
+        const targetId = randomUUID();
+        const segmentId = randomUUID();
+        const annotationId = randomUUID();
+        const segment = {segmentId,revision:1,start:3000,end:9000,state:'stopped',predecessorIds:[],retired:false};
+        const initial = {targetId,commandId:'create',position:1,segments:[segment],markup:[]};
+        const reason = {annotationId,segmentId,revision:1,start:3000,end:7000,value:'inspection'};
+        const annotate = {targetId,commandId:'annotate',position:2,segments:[],markup:[reason]};
+        assert.equal(await archive.position(targetId),0);
+        await assert.rejects(archive.apply(annotate),{code:'ARCHIVE_POSITION_GAP'});
+        assert.deepEqual((await Promise.all([archive.apply(initial),archive.apply(initial)])).sort(),[false,true]);
+        assert.equal(await archive.apply(annotate),true);
+        const moved = {...segment,revision:2,start:1000};
+        await archive.apply({targetId,commandId:'move',position:3,segments:[moved],markup:[]});
+        assert.deepEqual(await archive.listSegments(targetId,{from:500,to:1000}),[]);
+        assert.deepEqual(await archive.listSegments(targetId,{from:8999,to:10000}),[moved]);
+        const retired = {...moved,revision:3,retired:true};
+        await archive.apply({targetId,commandId:'retire',position:4,segments:[retired],markup:[]});
+        assert.equal(await archive.position(targetId),4);
+        assert.deepEqual(await archive.listSegments(targetId,{from:1000,to:9000}),[]);
+        assert.deepEqual(await archive.readSegment(targetId,segmentId),retired);
+        assert.equal(await archive.apply(initial),false);
+        await assert.rejects(archive.apply({...initial,segments:[{...segment,start:2000}]}),{code:'ARCHIVE_EVENT_CONFLICT'});
+        const markup = await pool.query('SELECT document FROM segment_state_archive_markup WHERE target_id=$1',[targetId]);
+        assert.deepEqual(markup.rows,[{document:reason}]);
+        const journal = await pool.query('SELECT event FROM segment_state_archive_journal WHERE target_id=$1 AND position=1',[targetId]);
+        assert.deepEqual(journal.rows,[{event:initial}]);
+    });
+
+    it('rolls back the canonical archive journal and cursor if an entity projection fails', async function() {
+        const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(pool);
+        const targetId = randomUUID();
+        const segmentId = randomUUID();
+        const invalid = {targetId,position:1,commandId:'create',segments:[],
+            markup:[{annotationId:randomUUID(),revision:1,segmentId,start:3000,end:6000,value:'orphan'}]};
+        await assert.rejects(archive.apply(invalid),{code:'23503'});
+        assert.equal(await archive.position(targetId),0);
+        const segment = {segmentId,revision:1,start:3000,end:null,state:'stopped',predecessorIds:[],retired:false};
+        assert.equal(await archive.apply({...invalid,segments:[segment],markup:[]}),true);
+        assert.deepEqual(await archive.listSegments(targetId,{from:6000,to:9000}),[segment]);
+        assert.equal(await archive.readSegment(randomUUID(),segmentId),null);
+    });
 
     it('commits queued outputs after a lease handover and rejects a superseded generation', async function() {
         const machine = randomUUID();
@@ -122,18 +171,25 @@ describe('fenced segment recipient on Postgres', function() {
         await writer.accept(decodeSegmentBody({machine,type:'phase-correction',expected:[old],pieces:[moved],
             processorOutput:{outputId:'after-move'}}));
         await deliverHistoryReplica(pool,item => { after.push(JSON.parse(item.body)); });
+        assert.deepEqual(before[0].phaseCoverage,[[3000,9000]]);
         assert.equal(after[0].type,'timeline-correction');
+        assert.deepEqual(after[0].phaseCoverage,[[1000,9000]]);
         assert.equal(after[0].timelineChanges.filter(change => { return change.row === null; }).length,1);
         const schema = `move_${randomUUID().replaceAll('-','')}`;
         await pool.query(`CREATE SCHEMA ${schema};
             CREATE TABLE ${schema}.segments (LIKE public.segments INCLUDING ALL);
             CREATE TABLE ${schema}.timeline_replica_positions (LIKE public.timeline_replica_positions INCLUDING ALL);
+            CREATE TABLE ${schema}.timeline_replica_coverage (LIKE public.timeline_replica_coverage INCLUDING ALL);
+            CREATE TABLE ${schema}.user_decisions (LIKE public.user_decisions INCLUDING ALL);
             CREATE TABLE ${schema}.segment_write_receipts (LIKE public.segment_write_receipts INCLUDING ALL)`);
         const archive = new pg.Pool({connectionString:url,options:`-c search_path=${schema}`});
         try {
             const replica = segmentRecipient(url,archive,{acceptReplicaSegments:true}).dispatch;
             await replica.accept(decodeSegmentBody(after[0]));
             await replica.accept(decodeSegmentBody(before[0]));
+            const {phaseCoverage,...legacy} = before[0];
+            assert.ok(phaseCoverage);
+            assert.equal((await replica.accept(decodeSegmentBody({...legacy,committedOutputId:'old-legacy-copy'}))).applied,false);
             await replica.accept(decodeSegmentBody(after[0]));
             const {rows} = await archive.query('SELECT start_time,end_time FROM segments WHERE machine=$1',[machine]);
             assert.deepEqual(rows.map(row => { return [row.start_time.getTime(),row.end_time.getTime()]; }),[[1000,9000]]);
@@ -162,6 +218,59 @@ describe('fenced segment recipient on Postgres', function() {
             assert.deepEqual(rows.map(record => { return record.start_time.getTime(); }),
                 expected.map(record => { return record.start; }));
         }));
+    });
+
+    it('keeps newer closed coverage, preserves archive exteriors and audits displaced operator annotations', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{acceptReplicaSegments:true});
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,tags,properties)
+            VALUES ($1,'phase','stopped',to_timestamp(1),to_timestamp(12),11,$2,$3)`,
+        [machine,'["archive-reason"]','{"operator_note":"retain"}']);
+        const send = (from,to,name,position) => {
+            const startTime = new Date(from).toISOString();
+            return dispatch.accept(decodeSegmentBody({machine,type:'timeline-correction',phaseCoverage:[[from,to]],
+                committedOutputId:`closed-coverage-${position}`,timelineChanges:[{
+                    origin:'01234567-89ab-cdef-0123-456789abcdef',position:String(position),kind:'phase',startTime,
+                    row:{machine,kind:'phase',name,start_time:startTime,end_time:new Date(to).toISOString(),
+                        updated_at:startTime,duration:(to-from)/1000}
+                }]}));
+        };
+        assert.equal((await send(6000,9000,'running',20)).applied,true);
+        assert.equal((await send(2000,10000,'maintenance',10)).applied,true);
+        assert.equal((await send(7000,8000,'stale',5)).applied,false);
+        assert.equal((await send(6000,9000,'running',20)).applied,true);
+        const {rows} = await pool.query(
+            'SELECT name,start_time,end_time,tags FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(rows.map(row => {
+            return [row.name,row.start_time.getTime(),row.end_time.getTime(),JSON.parse(row.tags)];
+        }),[['stopped',1000,2000,['archive-reason']],['maintenance',2000,6000,null],['running',6000,9000,null],
+            ['maintenance',9000,10000,null],['stopped',10000,12000,['archive-reason']]]);
+        const audit = await pool.query('SELECT payload FROM user_decisions WHERE machine=$1 ORDER BY start_time',[machine]);
+        const displaced = audit.rows.map(row => { return JSON.parse(row.payload); }).filter(event => {
+            return event.phase.start === '1970-01-01T00:00:01.000Z' && event.phase.end === '1970-01-01T00:00:12.000Z';
+        });
+        assert.equal(displaced.length,1);
+        assert.deepEqual(displaced[0].annotation.tags,['archive-reason']);
+        assert.deepEqual(displaced[0].annotation.properties,{operator_note:'retain'});
+    });
+
+    it('applies older closed coverage only before a newer open replica phase', async function() {
+        const machine = randomUUID();
+        const {dispatch} = segmentRecipient(url,pool,{acceptReplicaSegments:true});
+        const send = (from,to,name,position) => {
+            const startTime = new Date(from).toISOString();
+            const row = {machine,kind:'phase',name,start_time:startTime,end_time:new Date(to).toISOString(),
+                updated_at:startTime,duration:(to-from)/1000};
+            return dispatch.accept(decodeSegmentBody({machine,type:'segment',committedOutputId:`open-order-${position}`,
+                ...(from < to && {phaseCoverage:[[from,to]]}),
+                timelineChange:{origin:'01234567-89ab-cdef-0123-456789abcdef',position:String(position),kind:'phase',startTime,row}}));
+        };
+        assert.equal((await send(6000,6000,'running',20)).applied,true);
+        assert.equal((await send(2000,10000,'stopped',10)).applied,true);
+        const {rows} = await pool.query(
+            'SELECT name,start_time,end_time,duration FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(rows.map(row => { return [row.name,row.start_time.getTime(),row.end_time.getTime(),row.duration]; }),
+            [['stopped',2000,6000,4],['running',6000,6000,0]]);
     });
 
     it('records sealed replay conflicts without changing annotated geometry', async function() {
@@ -287,6 +396,8 @@ describe('fenced segment recipient on Postgres', function() {
         await pool.query(`CREATE SCHEMA ${archiveSchema};
             CREATE TABLE ${archiveSchema}.segments (LIKE public.segments INCLUDING ALL);
             CREATE TABLE ${archiveSchema}.timeline_replica_positions (LIKE public.timeline_replica_positions INCLUDING ALL);
+            CREATE TABLE ${archiveSchema}.timeline_replica_coverage (LIKE public.timeline_replica_coverage INCLUDING ALL);
+            CREATE TABLE ${archiveSchema}.user_decisions (LIKE public.user_decisions INCLUDING ALL);
             CREATE TABLE ${archiveSchema}.segment_write_receipts (LIKE public.segment_write_receipts INCLUDING ALL)`);
         const archive = new pg.Pool({ connectionString:url,options:`-c search_path=${archiveSchema}` });
         try {

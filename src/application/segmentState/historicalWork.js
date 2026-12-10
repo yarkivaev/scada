@@ -1,0 +1,118 @@
+import { z } from 'zod';
+import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
+import segmentCommand, { commandError } from './segmentCommand.js';
+
+const id = z.string().min(1).max(240);
+const position = z.number().int().nonnegative();
+const interval = z.strictObject({ start: z.number().int(), end: z.number().int() }).refine(({ start, end }) => {
+    return start < end;
+});
+const coverage = z.array(interval);
+const historicalRequest = z.strictObject({
+    targetId: id,
+    commandId: id,
+    range: interval,
+    requiredContext: interval,
+    requiredPosition: position,
+    rulesVersion: id,
+    input: z.union([z.strictObject({ payload: z.json() }), z.strictObject({ reference: id })])
+}).refine(({ range, requiredContext }) => {
+    return range.start >= requiredContext.start && range.end <= requiredContext.end;
+});
+
+function missingContext(required, covered) {
+    const sorted = coverage.parse(covered).sort((a, b) => { return a.start - b.start; });
+    const missing = [];
+    let cursor = required.start;
+    for (const { start, end } of sorted) {
+        if (start >= required.end) { break; }
+        if (start > cursor) { missing.push({ start: cursor, end: start }); }
+        cursor = Math.max(cursor, end);
+    }
+    if (cursor < required.end) { missing.push({ start: cursor, end: required.end }); }
+    return missing;
+}
+
+async function readJob(jobs, { targetId, commandId }) {
+    const job = await jobs.read(id.parse(targetId), id.parse(commandId));
+    if (!job) { throw commandError('HISTORICAL_JOB_UNKNOWN', 'Historical work has no durable request'); }
+    return job;
+}
+
+/**
+ * Route after checking coverage of all required edge inputs. Register persists
+ * the first route decision before returning and deduplicates the same input by
+ * target and command IDs. The send port resolves after central durably admits
+ * the request. The edge worker reads pending jobs after a restart.
+ */
+export function edgeHistoricalWork({ jobs, send }) {
+    return {
+        route(value, edgeCoverage) {
+            const request = historicalRequest.parse(value);
+            const route = missingContext(request.requiredContext, edgeCoverage).length ? 'central' : 'local';
+            return jobs.register(request, route);
+        },
+        async deliver(reference) {
+            const job = await readJob(jobs, reference);
+            if (job.route !== 'central' || job.status !== 'pending') { return job; }
+            await send(job.request);
+            return jobs.update(job, { status: 'delivered' });
+        }
+    };
+}
+
+function waiting(job) {
+    return job.status === 'pending' ? { ...job, status: 'waiting-for-replica' } : job;
+}
+
+async function prepareProposal(job, { jobs, readContext, calculate }) {
+    const { request } = job;
+    const context = await readContext(request);
+    const revision = position.parse(context.position);
+    if (revision < Math.max(request.requiredPosition, job.minimumPosition ?? 0)) { return waiting(job); }
+    const missing = missingContext(request.requiredContext, context.coverage);
+    if (missing.length) { return jobs.update(job, { status: 'insufficient-data', result: { missing } }); }
+    const changes = await calculate(request, context);
+    const commandId = `history:${jsonDigest([request.targetId, request.commandId, revision])}`;
+    const proposal = segmentCommand({ ...changes, targetId: request.targetId, commandId, expectedRevision: revision });
+    return jobs.update(job, { proposal });
+}
+
+async function commitProposal(job, { jobs, submitProposal }) {
+    let result;
+    try {
+        result = await submitProposal(job.proposal);
+    } catch (error) {
+        if (!['STALE_TARGET', 'STALE_ENTITY'].includes(error?.code)) { throw error; }
+        const updated = await jobs.update(job, { proposal: null, minimumPosition: job.proposal.expectedRevision + 1 });
+        return waiting(updated);
+    }
+    return jobs.update(job, { status: 'committed', result });
+}
+
+/**
+ * Central stores requests and proposals; the submitProposal transport sends
+ * commands to the edge authority. The readContext port returns one coherent
+ * replica snapshot. Its coverage reports all mandatory archived inputs and
+ * definitively missing intervals at that position.
+ *
+ * Job ports atomically register by request key and compare-and-set updates
+ * using the job returned by register/read. A lost compare returns the newer
+ * job. This keeps one outstanding proposal even across worker races, outages
+ * and restarts. Retrying it after an unknown commit outcome reuses its ID.
+ */
+export function centralHistoricalWork(ports) {
+    const { jobs } = ports;
+    return {
+        admit(value) {
+            return jobs.register(historicalRequest.parse(value), 'central');
+        },
+        async run(reference) {
+            let job = await readJob(jobs, reference);
+            if (job.status !== 'pending') { return job; }
+            if (!job.proposal) { job = await prepareProposal(job, ports); }
+            if (job.status !== 'pending' || !job.proposal) { return job; }
+            return commitProposal(job, ports);
+        }
+    };
+}

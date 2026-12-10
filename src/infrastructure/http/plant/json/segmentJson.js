@@ -16,6 +16,9 @@ export default function segmentJson(row, clock) {
         end: live ? clock().toISOString() : row.end_time.toISOString(),
         duration: row.duration
     };
+    if (row.segmentId) {
+        Object.assign(mapped, { segmentId: row.segmentId, revision: row.revision });
+    }
     if (row.kind) {
         mapped.kind = row.kind;
     }

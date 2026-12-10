@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import { projectCoveredPhases, subtractCoveredRanges } from '../../../../src/infrastructure/persistence/pg/phaseReplicaCoverage.js';
+
+function phase(start,end,name,{tags = null,properties = null,duration = (end-start)/1000} = {}) {
+    return {name,start_time:new Date(start).toISOString(),end_time:new Date(end).toISOString(),duration,tags,properties,
+        options:null,resolved:true,consumed:true};
+}
+
+function geometry(rows) {
+    return rows.map(row => { return [row.name,Date.parse(row.start_time),Date.parse(row.end_time),row.duration,row.tags]; });
+}
+
+describe('phase replica coverage', function() {
+    it('keeps archive exteriors, operator cuts and the open suffix around a proven gap', function() {
+        const prior = [phase(1000,4000,'stopped',{tags:'["first"]'}),
+            phase(4000,12000,'stopped',{tags:'["second"]',properties:'{"split_of":1000}',duration:0})];
+        const incoming = [phase(3000,5000,'stopped'),phase(7000,10000,'running')];
+        const projected = projectCoveredPhases(prior,incoming,[[3000,10000]],new Set());
+        assert.deepEqual(geometry(projected),[
+            ['stopped',1000,4000,3,'["first"]'],['stopped',4000,5000,1,'["second"]'],
+            ['running',7000,10000,3,null],['stopped',10000,12000,0,'["second"]']
+        ]);
+        assert.deepEqual(JSON.parse(projected[1].properties),{split_of:1000});
+    });
+
+    it('takes new computed properties while keeping the archive annotation when one stop moves', function() {
+        const prior = [phase(3000,6000,'stopped',{properties:'{"signal":"old","operator_note":"keep"}'})];
+        const incoming = [phase(2000,9000,'stopped',{properties:'{"signal":"new"}'})];
+        const projected = projectCoveredPhases(prior,incoming,[[2000,9000]],new Set(['signal']));
+        assert.deepEqual(geometry(projected),[['stopped',2000,9000,7,null]]);
+        assert.deepEqual(JSON.parse(projected[0].properties),{signal:'new',operator_note:'keep'});
+    });
+
+    it('retains an explicit archive tag clear when replaying a previously tagged phase', function() {
+        const prior = [phase(2000,9000,'stopped',{tags:'[]'})];
+        const incoming = [phase(2000,9000,'stopped',{tags:'["previous-reason"]'})];
+        assert.deepEqual(geometry(projectCoveredPhases(prior,incoming,[[2000,9000]],new Set())),
+            [['stopped',2000,9000,7,'[]']]);
+    });
+
+    it('subtracts newer confirmed ranges without discarding the rest of an older correction', function() {
+        assert.deepEqual(subtractCoveredRanges([[1000,10000],[12000,14000]],[[3000,7000],[5000,8000],[10000,13000]]),
+            [[1000,3000],[8000,10000],[13000,14000]]);
+    });
+});

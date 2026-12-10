@@ -55,6 +55,7 @@ function buildScene(requireOperator, extras) {
     };
     const history = alerts(alert, acknowledgedAlert);
     const timeline = {
+        ...(extra.canonical && { canonical: extra.canonical }),
         list: async (options) => {
             captured.listed = options;
             return extra.listed || [];
@@ -113,6 +114,42 @@ function paintEmergency(_id, rows) {
         return { ...row, options: ['repair_emergency'] };
     });
 }
+
+describe('canonical timeline identity', function() {
+    it('publishes the catalog ID and revision rather than using the start as identity', async function() {
+        const row = { ...staleOff(), segmentId: 'catalog-id', revision: 3 };
+        const scene = buildScene(false, { listed: [row] });
+        const res = mockRes();
+        await scene.api.handle(mockReq('', { method: 'GET', url: `/api/v1/machines/${scene.machineId}/segments` }), res);
+        const [item] = JSON.parse(res.body).items;
+        assert.equal(item.segmentId, 'catalog-id');
+        assert.equal(item.revision, 3);
+    });
+
+    it('sends a canonical edit only to the configured write port and rejects a timestamp-only edit', async function() {
+        const commands = [];
+        const canonical = {
+            async rowById(id) {
+                assert.equal(id, 'catalog-id');
+                return staleOff();
+            },
+            async update(payload, audit) { commands.push({ payload, audit }); return { status: 'updated' }; }
+        };
+        const scene = buildScene(false, { canonical });
+        const address = { method: 'PATCH', url: `/api/v1/machines/${scene.machineId}/segments` };
+        const payload = { segmentId: 'catalog-id', expectedRevision: 3, commandId: 'edit', tags: ['repair'] };
+        const res = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify(payload), address), res);
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(commands[0].payload, payload);
+        assert.equal(commands[0].audit.displayName, 'example-workstation');
+        const rejected = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify({ start: '2026-01-01T00:00:00.000Z', tags: ['repair'] }), address), rejected);
+        assert.equal(rejected.statusCode, 400);
+        assert.equal(commands.length, 1);
+        assert.equal(scene.captured.length, 0, 'legacy timeline was written');
+    });
+});
 
 describe('timelineRoute operator audit', function() {
     it('passes the displayed phase interval through lookup and operator retag', async function() {

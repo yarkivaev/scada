@@ -52,6 +52,7 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         await pool.query(await readFile(new URL('../../db/migrations/E0019__segment_write_fence.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0021__history_replica_outbox.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/V0016__timeline_replica_positions.sql', import.meta.url), 'utf8'));
+        await pool.query(await readFile(new URL('../../db/migrations/V0019__timeline_replica_coverage.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0023__timeline_replica_changes.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0025__history_processor_properties.sql', import.meta.url), 'utf8'));
     });

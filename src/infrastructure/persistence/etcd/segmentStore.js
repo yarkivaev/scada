@@ -1,0 +1,123 @@
+import { randomUUID } from 'node:crypto';
+import { commandError } from '../../../application/segmentState/segmentCommand.js';
+
+const emptyHead = Object.freeze({ revision: 0, checkpoint: null });
+
+function encoded(value) { return Buffer.from(value).toString('base64'); }
+function decode(row) { return row ? JSON.parse(Buffer.from(row.value, 'base64').toString()) : null; }
+function keyPart(value) {
+    if (typeof value !== 'string' || !value || value.length > 240) { throw new TypeError('Invalid segment state key'); }
+    return encodeURIComponent(value);
+}
+function range(key) { return { request_range: { key: encoded(key) } }; }
+function put(key, value, lease) {
+    return { request_put: { key: encoded(key), value: encoded(JSON.stringify(value)), ...(lease && { lease }) } };
+}
+function missing(key) { return { key: encoded(key), target: 'VERSION', result: 'EQUAL', version: '0' }; }
+function version(key, revision) {
+    return revision ? { key: encoded(key), target: 'MOD', result: 'EQUAL', mod_revision: revision } : missing(key);
+}
+function fence(key, token) {
+    if (typeof token?.session !== 'string' || !token.session || !/^\d+$/u.test(token.lease)) {
+        throw commandError('WRITER_REQUIRED', 'A current lease and writer session are required');
+    }
+    const address = encoded(key);
+    return [
+        { key: address, target: 'LEASE', result: 'EQUAL', lease: token.lease },
+        { key: address, target: 'VALUE', result: 'EQUAL', value: encoded(JSON.stringify(token.session)) }
+    ];
+}
+function journal(root, position) {
+    if (!Number.isSafeInteger(position) || position < 1) { throw new TypeError('Invalid segment state position'); }
+    return `${root}/journal/${String(position).padStart(16, '0')}`;
+}
+function receipt(root, id) { return `${root}/receipts/${keyPart(id)}`; }
+function segment(root, id) { return `${root}/segments/${keyPart(id)}`; }
+function annotation(root, id) { return `${root}/annotations/${keyPart(id)}`; }
+function referenced(command) {
+    return [...new Set([...command.segments, ...command.retire, ...command.markup].map(row => { return row.segmentId; }).filter(Boolean))];
+}
+function rowsFromTxn(response, count) {
+    if (response.succeeded !== true || response.responses?.length !== count) { throw new Error('Invalid etcd read transaction result'); }
+    return response.responses.map(row => {
+        if (!row.response_range) { throw new Error('etcd read transaction did not return a range'); }
+        return row.response_range.kvs?.[0] ?? null;
+    });
+}
+
+async function readView(call, root, command) {
+    const segmentIds = referenced(command);
+    const annotationIds = command.markup.flatMap(row => { return row.annotationId ? [row.annotationId] : []; });
+    const keys = [`${root}/head`, receipt(root, command.commandId), ...segmentIds.map(id => { return segment(root, id); }),
+        ...annotationIds.map(id => { return annotation(root, id); })];
+    const result = await call('/v3/kv/txn', { compare: [], success: keys.map(range), failure: [] });
+    const [head, stored, ...rows] = rowsFromTxn(result, keys.length);
+    return {
+        head: decode(head) ?? emptyHead, version: head?.mod_revision, receipt: decode(stored),
+        segments: new Map(segmentIds.map((id, index) => { return [id, decode(rows[index])]; })),
+        markup: new Map(annotationIds.map((id, index) => { return [id, decode(rows[segmentIds.length + index])]; }))
+    };
+}
+
+async function advancePublished(call, root, position) {
+    const key = `${root}/published`;
+    const { kvs } = await call('/v3/kv/range', range(key).request_range);
+    const row = kvs?.[0];
+    const previous = decode(row) ?? 0;
+    if (previous >= position) { return true; }
+    if (previous !== position - 1) { return false; }
+    const event = await call('/v3/kv/range', range(journal(root, position)).request_range);
+    if (!event.kvs?.length) { return false; }
+    const result = await call('/v3/kv/txn', { compare: [version(key, row?.mod_revision)],
+        success: [put(key, position)], failure: [] });
+    return result.succeeded === true;
+}
+
+export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15 } = {}) {
+    if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl <= 0) {
+        throw new TypeError('Invalid segment state store options');
+    }
+    const markupKey = `${prefix}/markup-writer`;
+    function target(id) { return `${prefix}/targets/${keyPart(id)}`; }
+    async function get(key) {
+        const result = await call('/v3/kv/range', range(key).request_range);
+        return decode(result.kvs?.[0]);
+    }
+    async function claim(key) {
+        const { ID: lease } = await call('/v3/lease/grant', { TTL: String(ttl) });
+        const session = randomUUID();
+        const result = await call('/v3/kv/txn', { compare: [missing(key)], success: [put(key, session, lease)], failure: [] });
+        if (result.succeeded === true) { return { session, lease }; }
+        await call('/v3/lease/revoke', { ID: lease });
+        return null;
+    }
+    async function commit({ command, tokens, view, head, event, receipt: saved }) {
+        const root = target(command.targetId);
+        const headKey = `${root}/head`;
+        const receiptKey = receipt(root, command.commandId);
+        const compare = [
+            ...fence(`${root}/writer`, tokens.writer), ...(command.markup.length ? fence(markupKey, tokens.markup) : []),
+            version(headKey, view.version), missing(receiptKey)
+        ];
+        const success = [
+            put(headKey, head), put(receiptKey, saved), put(journal(root, head.revision), event),
+            ...event.segments.map(row => { return put(segment(root, row.segmentId), row); }),
+            ...event.markup.map(row => { return put(annotation(root, row.annotationId), row); })
+        ];
+        const result = await call('/v3/kv/txn', { compare, success, failure: [] });
+        return result.succeeded === true;
+    }
+    return {
+        claimTarget(id) { return claim(`${target(id)}/writer`); },
+        claimMarkup() { return claim(markupKey); },
+        release(token) { return call('/v3/lease/revoke', { ID: token.lease }); },
+        async readTarget(id) { return await get(`${target(id)}/head`) ?? emptyHead; },
+        readSegment(id, key) { return get(segment(target(id), key)); },
+        readChange(id, position) { return get(journal(target(id), position)); },
+        async publishedPosition(id) { return await get(`${target(id)}/published`) ?? 0; },
+        advancePublished(id, position) { return advancePublished(call, target(id), position); },
+        readReceipt(id, commandId) { return get(receipt(target(id), commandId)); },
+        readForCommit(command) { return readView(call, target(command.targetId), command); },
+        commit
+    };
+}

@@ -34,6 +34,15 @@ function blockedTag(standing, painted, parsed) {
     });
 }
 
+async function rejectTagsForRow(row, parsed, machineId, res, decorate) {
+    const painted = await decorate(machineId, proposedRows(row, parsed));
+    if (!blockedTag(row.tags, painted, parsed)) {
+        return false;
+    }
+    errorResponse('BAD_REQUEST', `Tag is not in segment options for ${machineId}`, 400).send(res);
+    return true;
+}
+
 async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
     if (typeof timeline.rowAt !== 'function') {
         return false;
@@ -42,12 +51,63 @@ async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
     if (!row) {
         return false;
     }
-    const painted = await decorate(machineId, proposedRows(row, parsed));
-    if (!blockedTag(row.tags, painted, parsed)) {
-        return false;
+    return rejectTagsForRow(row, parsed, machineId, res, decorate);
+}
+
+function canonicalInput(parsed) {
+    const { segmentId, expectedRevision, commandId } = parsed;
+    return typeof segmentId === 'string' && segmentId.length > 0 && segmentId.length <= 240
+        && typeof commandId === 'string' && commandId.length > 0 && commandId.length <= 240
+        && Number.isSafeInteger(expectedRevision) && expectedRevision > 0;
+}
+
+async function sendCanonical(canonical, parsed, { machineId, gate, res, decorate }) {
+    if (!canonical) {
+        errorResponse('SERVICE_UNAVAILABLE', 'Canonical timeline is unavailable', 503).send(res);
+        return;
     }
-    errorResponse('BAD_REQUEST', `Tag is not in segment options for ${machineId}`, 400).send(res);
-    return true;
+    if (!canonicalInput(parsed)) {
+        errorResponse('BAD_REQUEST', 'Segment ID, expected revision and command ID are required', 400).send(res);
+        return;
+    }
+    const row = await canonical.rowById(parsed.segmentId);
+    if (!row) {
+        errorResponse('NOT_FOUND', 'Segment ID was not found', 404).send(res);
+        return;
+    }
+    if (await rejectTagsForRow(row, parsed, machineId, res, decorate)) { return; }
+    const audit = await gate.resolve(parsed);
+    jsonResponse(await canonical.update(parsed, audit)).send(res);
+}
+
+function sendCanonicalError(res, err) {
+    if (['CONFLICT', 'STALE_ENTITY', 'STALE_TARGET', 'COMMAND_ID_REUSED'].includes(err.code)) {
+        errorResponse(err.code, err.message, 409).send(res);
+        return true;
+    }
+    if (['MARKUP_LEADER_REQUIRED', 'WRITER_REQUIRED'].includes(err.code)) {
+        errorResponse(err.code, err.message, 503).send(res);
+        return true;
+    }
+    return false;
+}
+
+async function handleSegmentWrite(timeline, parsed, context) {
+    if (timeline.canonical || Object.hasOwn(parsed, 'segmentId')) {
+        await sendCanonical(timeline.canonical, parsed, context);
+        return;
+    }
+    const { machineId, gate, res, decorate } = context;
+    const reference = readPhaseReference(parsed.phase);
+    if (await rejectUnknownTags(timeline, {...parsed,reference}, machineId, res, decorate)) { return; }
+    await handleOperatorWrite(gate, parsed, async (audit) => {
+        if (Array.isArray(parsed.splits)) {
+            await timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
+            return;
+        }
+        await timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit, reference);
+    });
+    jsonResponse({ status: 'updated' }).send(res);
 }
 
 async function respondToRequest(gate, timeline, requestId, req, res) {
@@ -109,20 +169,9 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
             try {
                 const raw = await readBody(req);
                 const parsed = JSON.parse(raw);
-                const reference = readPhaseReference(parsed.phase);
-                if (await rejectUnknownTags(result.machine.timeline, {...parsed,reference}, params.machineId, res, decorate)) {
-                    return;
-                }
-                await handleOperatorWrite(gate, parsed, async (audit) => {
-                    if (Array.isArray(parsed.splits)) {
-                        await result.machine.timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
-                        return;
-                    }
-                    await result.machine.timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit, reference);
-                });
-                jsonResponse({ status: 'updated' }).send(res);
+                await handleSegmentWrite(result.machine.timeline, parsed, { machineId: params.machineId, gate, res, decorate });
             } catch (err) {
-                if (gate.sendError(res, err)) {
+                if (gate.sendError(res, err) || sendCanonicalError(res, err)) {
                     return;
                 }
                 sendRouteError(res, err);
@@ -156,6 +205,10 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 return;
             }
             try {
+                if (result.machine.timeline.canonical) {
+                    errorResponse('BAD_REQUEST', 'Use the segment ID to update a canonical segment', 400).send(res);
+                    return;
+                }
                 await respondToRequest(gate, result.machine.timeline, params.requestId, req, res);
             } catch (err) {
                 if (gate.sendError(res, err)) {
