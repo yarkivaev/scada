@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import io.circe.Json
 import io.circe.parser.parse
 import io.circe.syntax.*
-import io.yarkivaev.streamworker.OutputScope
+import io.yarkivaev.streamworker.{OutputId, OutputScope}
 import scada.processing.infra.stomp.{StompFrame, StompSender}
 
 /** Publishes processor commands to the durable timeline input. */
@@ -13,7 +13,8 @@ final class BrokerTimelinePublisher(
     sender: StompSender,
     destination: String,
     generation: String => IO[Option[Long]],
-    scope: OutputScope
+    scope: OutputScope,
+    certify: (Option[OutputId], String, Json) => IO[Unit] = (_, _, _) => IO.unit
 ) extends StompSender:
 
   def send(frame: StompFrame): IO[Unit] =
@@ -37,9 +38,11 @@ final class BrokerTimelinePublisher(
     val command = payload.mapObject(_.remove("processorOutput"))
     for
       owner <- generation(machine)
-      outputId <- repairId.fold(scope.current.map(TimelineWriter.identity(_, command)))(IO.pure)
+      output <- scope.current
+      outputId = repairId.getOrElse(TimelineWriter.identity(output, command))
       receipt <- IO.randomUUID
       metadata = List("outputId" -> outputId.asJson) ++ owner.toList.map(value => "generation" -> value.asJson)
       body = command.mapObject(_.add("processorOutput", Json.obj(metadata*)))
+      _ <- certify(output, outputId, body)
       message = StompFrame.send(destination, "", body.noSpaces)
     yield message.copy(headers = message.headers.updated("receipt", receipt.toString))

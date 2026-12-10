@@ -87,6 +87,13 @@ final class EdgeCheckpointStore[S: Encoder: Decoder, O: Encoder: Decoder](config
   def release(task: TaskIdentity, ownership: Long): IO[Unit] =
     post("release", task, ownership).flatMap(reply => IO.fromEither(reply.hcursor.get[Boolean]("released")).void)
 
+  def certify(output: OutputId, outputId: String, event: Json): IO[Unit] =
+    post("evidence", output.task, config.generation,
+      "outputId" -> Json.fromString(outputId), "position" -> Json.fromLong(output.position),
+      "index" -> Json.fromInt(output.index), "event" -> event).flatMap: reply =>
+        IO.raiseUnless(reply.hcursor.get[Boolean]("certified").contains(true))(
+          IllegalStateException("Edge checkpoint service did not confirm the publication identity"))
+
   private def safe(value: Long): Boolean = value >= 0L && value <= maxSafeInteger
 
   private def checked(checkpoint: Checkpoint[S, O]): Boolean =

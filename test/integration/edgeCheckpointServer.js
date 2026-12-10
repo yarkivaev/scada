@@ -13,7 +13,8 @@ const assignmentKey = Buffer.from('/fixture/checkpoint/assignment').toString('ba
 const workerTask = { machineId: 'fixture-furnace', source: 'amqp-classify', runId: 'live' };
 
 const store = await openEdgeWorkerCheckpoint({ controlCall, stateCall, controlKey: '/fixture/checkpoint/control',
-    prefix: '/fixture/checkpoint/state', producer: { targetId, task: workerTask, producerTargetId: 'fixture/producer' },
+    prefix: '/fixture/checkpoint/state', producer: { targetId, task: workerTask, producerTargetId: 'fixture/producer',
+        evidencePrefix: '/fixture/checkpoint/outputs' },
     async assigned(identity) {
         const { kvs } = await controlCall('/v3/kv/range', { key: assignmentKey });
         const owner = kvs?.[0] ? JSON.parse(Buffer.from(kvs[0].value, 'base64').toString()) : null;

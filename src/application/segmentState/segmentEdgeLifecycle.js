@@ -7,6 +7,7 @@ function commandTarget(authority, targetId, writerFor) {
     return {
         readTarget() { return authority.readTarget(targetId); },
         readSegment(segmentId) { return authority.readSegment(targetId,segmentId); },
+        readReceipt(commandId) { return authority.readReceipt(targetId,commandId); },
         async commit(command) {
             if (command?.targetId !== targetId || command.markup?.length) {
                 throw commandError('COMMAND_TARGET_NOT_ASSIGNED','The legacy input may submit phase commands for its assigned target only');

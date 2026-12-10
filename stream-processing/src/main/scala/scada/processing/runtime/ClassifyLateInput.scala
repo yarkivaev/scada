@@ -17,13 +17,14 @@ private[runtime] object ClassifyLateInput:
     insert.updateMany(observations.map(point => (machine, point.eventId, point.channel, point.time, point.value)))
       .transact(db.transactor).void
 
-  def forward(sender: StompSender, machine: String, observations: Vector[Observation]): IO[Unit] =
+  def forward(sender: StompSender, machine: String, observations: Vector[Observation], predeclared: Boolean = false): IO[Unit] =
+    val prefix = if predeclared then "/amq/queue" else "/queue"
     observations.grouped(64).toVector.traverse_ { batch =>
       batch.traverse(point => IO.randomUUID.map: receipt =>
         val body = Json.obj("machine" -> Json.fromString(machine), "eventId" -> Json.fromString(point.eventId),
           "channel" -> Json.fromString(point.channel), "timeMs" -> Json.fromLong(point.time),
           "value" -> Json.fromDoubleOrNull(point.value))
-        val frame = StompFrame.send(s"/queue/scada.classify.late.$machine", "", body.noSpaces)
+        val frame = StompFrame.send(s"$prefix/scada.classify.late.$machine", "", body.noSpaces)
         frame.copy(headers = frame.headers.updated("receipt", receipt.toString))
       ).flatMap(sender.sendAll)
     }

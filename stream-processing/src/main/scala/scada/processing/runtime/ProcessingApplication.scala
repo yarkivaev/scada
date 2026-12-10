@@ -4,11 +4,12 @@ import io.yarkivaev.segmentation.{Reading, Segmentation, TagDef, TaggedSegment, 
 import cats.effect.{ExitCode, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
-import io.yarkivaev.streamworker.OutputScope
+import io.circe.Json
+import io.yarkivaev.streamworker.{OutputId, OutputScope}
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scada.processing.core.{Decision, MachineConfig, MachineId, Segments as CoreSegments, ReadingWorker}
-import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, EdgeCheckpointConfig, SupervisorSinkCheckpoint}
+import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, EdgeCheckpointConfig, EdgeCheckpointStore, SupervisorSinkCheckpoint}
 import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
@@ -44,6 +45,14 @@ final class ProcessingApplication(profile: RuntimeProfile):
   private def brokerCheckpoint(config: AppConfig): Option[EdgeCheckpointConfig] =
     SupervisorCheckpointOptions.forBroker(config, sys.env)
 
+  private def certifyPublication(checkpoint: Option[EdgeCheckpointConfig]): (Option[OutputId], String, Json) => IO[Unit] =
+    checkpoint match
+      case None => (_, _, _) => IO.unit
+      case Some(edge) =>
+        val certificate = new EdgeCheckpointStore[Json, Json](edge)
+        (output, id, body) => IO.fromOption(output)(IllegalStateException("Checkpoint output identity required"))
+          .flatMap(position => certificate.certify(position, id, body))
+
   private def brokerLive(config: AppConfig, destination: String, checkpoint: Option[EdgeCheckpointConfig]): IO[Unit] =
     (for
       state <- Resource.eval(Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty))
@@ -54,7 +63,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
         destinations = config.connectivity.rabbitmq.destinations.copy(segments = Some(destination))))
     yield (state, owners, scope, publish.get)).use: (state, owners, scope, sender) =>
       val base = StateSegments[IO](state, profile.statePolicy)
-      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope)
+      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope, certifyPublication(checkpoint))
       val output = StompSegments(base, publisher, destination, policy = profile.wirePolicy)
       profile.decorate(config, output).flatMap: segments =>
         val prefetch = ClassifyStreams.prefetch(config.machines.size)
@@ -71,7 +80,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
                   if envelope.exists(Set("split-family", "phase-correction")) then row else HistoryBus.message(machine.id, row)
                 publisher.applyMessages(machine.id.raw, messages)
               }, outputScope = Some(scope), defer = observations =>
-                database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations))(
+                database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations, predeclared = checkpoint.isDefined))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
                   Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))
               checkpoint match
@@ -93,7 +102,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
           ProcessingApplication.keepRunning(task, report, 2.seconds)
         if !config.leaseHeld || tasks.isEmpty then IO.never
         else
-          val decisions = decisionStream(config, segments, owners, resilient = true)
+          val decisions = checkpoint.fold(decisionStream(config, segments, owners, resilient = true))(_ => Stream.empty.covary[IO])
           Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisions).compile.drain
 
   private def legacyLive(config: AppConfig): IO[Unit] =

@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import amqp from 'amqplib';
+import { controlClient } from '../../src/application/control/index.js';
+import { etcdSegmentStore, segmentAuthority } from '../../src/application/segmentState/index.js';
 
 const machine = 'fixture-furnace';
 const input = `scada.classify.${machine}`;
@@ -19,6 +21,10 @@ const target = process.env.SCADA_EDGE_CHECKPOINT_TEST_TARGET;
 const addresses = new URL(process.env.SEGMENT_STATE_TEST_AMQP_URL);
 const username = decodeURIComponent(addresses.username);
 const password = decodeURIComponent(addresses.password);
+const phaseTarget = 'fixture/native-phase';
+const stateCall = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
+const store = etcdSegmentStore(stateCall, { prefix: '/fixture/checkpoint/state', ttl: 120 });
+const authority = segmentAuthority(store);
 
 async function until(check, message) {
     for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -98,11 +104,27 @@ async function acknowledged(count) {
     return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.message_stats?.ack >= count;
 }
 
+async function applyPublished(row, writer, position, segmentId) {
+    const { outputId, generation } = row.processorOutput;
+    const key = Buffer.from(`/fixture/checkpoint/outputs/${outputId}`).toString('base64');
+    const { kvs: [record] } = await stateCall('/v3/kv/range', { key });
+    const evidence = JSON.parse(Buffer.from(record.value, 'base64').toString());
+    assert.equal(evidence.generation, generation);
+    const segment = { start: row.start, end: row.duration === 0 ? null : row.end, state: row.name,
+        ...(segmentId && { segmentId, expectedRevision: 1 }) };
+    const command = { targetId: phaseTarget, commandId: `processor:${outputId}`, expectedRevision: position,
+        sourceRevisions: [evidence.producerRevision], segments: [segment] };
+    const receipt = await authority.commit(command, { writer });
+    assert.deepEqual(await authority.commit(command, { writer }), receipt);
+    return receipt.segmentIds[0];
+}
+
 const scratch = await mkdtemp(join(tmpdir(), 'supervisor-handoff-'));
 const broker = await amqp.connect(addresses.href);
 const channel = await broker.createConfirmChannel();
 let first;
 let second;
+let writer;
 try {
     await Promise.all([input, output, decisions].map(queue => {
         return channel.assertQueue(queue, { durable: true, ...(queue === input && { arguments: { 'x-single-active-consumer': true } }) });
@@ -115,6 +137,8 @@ try {
     const opened = await collect(channel, row => { return row.name === 'hot' && row.duration === 0; });
     assert.equal(opened.start, start);
     assert.equal(opened.processorOutput.generation, 3);
+    writer = await store.claimTarget(phaseTarget);
+    const segmentId = await applyPublished(opened, writer, 0);
     await until(() => { return acknowledged(1); }, 'The first Supervisor did not ACK its input');
     await stopWorker(first, 'SIGKILL');
     second = await startWorker(config, 4);
@@ -126,9 +150,13 @@ try {
     assert.equal(closed.end, start + 4000);
     assert.equal(closed.processorOutput.generation, 4);
     await until(() => { return acknowledged(3); }, 'The successor did not ACK the replay and closure');
+    assert.equal(await applyPublished(closed, writer, 1, segmentId), segmentId);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 2);
+    assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
     process.stdout.write('Supervisor generation 4 resumed generation 3’s acknowledged open phase from edge etcd\n');
 } finally {
     await Promise.all([stopWorker(first, 'SIGKILL'), stopWorker(second, 'SIGKILL')]);
+    if (writer) { await store.release(writer); }
     await broker.close();
     await rm(scratch, { recursive: true, force: true });
 }
