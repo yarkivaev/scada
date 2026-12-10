@@ -154,7 +154,7 @@ try {
     const audit = { id: 51, displayName: 'Example operator', decidedAt: new Date(3000) };
     const receipt = await edits.update(edit, audit);
     assert.deepEqual(await edits.replay(edit, { ...audit, decidedAt: new Date(3500) }), receipt);
-    assert.equal(await sender.drain(targetId), 1);
+    assert.equal(await sender.drain(targetId), 4);
     await waitForPosition(4);
     const updated = await timeline.rowById(segmentId);
     assert.deepEqual(updated.tags, ['inspection']);
@@ -162,6 +162,11 @@ try {
     assert.equal(updated.start_time.getTime(), 500);
     assert.equal(updated.targetRevision, 4);
     await historicalRoundTrip(successor, segmentId);
+    assert.equal(await sender.drain(targetId), 5);
+    await waitForPosition(5);
+    const revised = await timeline.rowById(segmentId);
+    assert.equal(revised.start_time.getTime(), 400);
+    assert.equal(revised.markup[0].value, 'inspection');
     process.stdout.write('canonical segment creation, markup, failover, duplicate/out-of-order delivery and stable archive ID passed\n');
 } finally {
     try { await Promise.all([sender.stop(), receiver.stop()]); }
