@@ -59,12 +59,11 @@ rabbitmq_container=$(docker create -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 127
 docker cp "$rabbitmq_plugins" "$rabbitmq_container:/etc/rabbitmq/enabled_plugins"
 docker start "$rabbitmq_container" >/dev/null
 wait_for docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U "$PGUSER" -d scada_test
-wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q check_running
-wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q check_port_connectivity
 SEGMENT_STATE_TEST_AMQP_URL="amqp://$SCADA_HISTORY_TEST_STOMP_LOGIN:$SCADA_HISTORY_TEST_STOMP_PASSCODE@$(docker port "$rabbitmq_container" 5672/tcp)"
 export SEGMENT_STATE_TEST_AMQP_URL
 wait_for node -e 'require("amqplib").connect(process.env.SEGMENT_STATE_TEST_AMQP_URL, { timeout: 1500 })
     .then(connection => connection.close()).catch(() => { process.exitCode = 1; })'
+wait_for docker exec --user rabbitmq "$rabbitmq_container" rabbitmq-diagnostics -q check_port_connectivity
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
     V0020__segment_state_archive V0021__segment_state_archive_inbox V0022__segment_state_archive_projection_error \
     E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input \
