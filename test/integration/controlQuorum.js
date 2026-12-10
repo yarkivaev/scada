@@ -9,6 +9,18 @@ const names = [0, 1, 2].map((index) => { return `${network}-${index}`; });
 const cluster = names.map((name) => { return `${name}=http://${name}:2380`; }).join(',');
 const image = process.env.SCADA_TEST_ETCD_IMAGE || 'gcr.io/etcd-development/etcd:v3.5.17';
 const started = [];
+async function waitForMajority(read, message) {
+    const deadline = Date.now() + 30000;
+    let cause;
+    do {
+        // eslint-disable-next-line no-await-in-loop
+        try { return await read(); } catch (error) { cause = error; }
+        // eslint-disable-next-line no-await-in-loop
+        await pause(300);
+    } while (Date.now() < deadline);
+    throw new Error(message, { cause });
+}
+let stage = 'starting three members';
 try {
     docker('network', 'create', network);
     for (const name of names) {
@@ -24,21 +36,17 @@ try {
     const authority = segmentAuthority(segmentStore);
     const targetId = 'kiln/phase';
     const catalog = { version: '1', nodes: [], tasks: [] };
-    let ready = false;
-    for (let attempt = 0; attempt < 30 && !ready; attempt += 1) {
-        // eslint-disable-next-line no-await-in-loop
-        try { await store.publish(catalog); ready = true; } catch {
-            // eslint-disable-next-line no-await-in-loop
-            await pause(300);
-        }
-    }
-    assert.equal(ready, true, 'three-member quorum starts');
+    await waitForMajority(() => { return store.read(); }, 'three-member quorum did not become readable');
+    await store.publish(catalog);
+    stage = 'acquiring initial segment and markup leases';
     const writer = await segmentStore.claimTarget(targetId);
     const markup = await segmentStore.claimMarkup();
     const creation = { targetId, commandId: 'open', expectedRevision: 0, segments: [{ start: 1000, end: null, state: 'off' }] };
     const receipt = await authority.commit(creation, { writer });
     const [segmentId] = receipt.segmentIds;
+    stage = 'transferring the writer after stopping one member';
     docker('stop', '-t', '1', names[0]);
+    await waitForMajority(() => { return store.read(); }, 'remaining majority did not elect a leader');
     await store.publish({ ...catalog, version: '2' });
     await segmentStore.release(writer);
     const successor = await segmentStore.claimTarget(targetId);
@@ -49,19 +57,14 @@ try {
     await authority.commit(correction, { writer: successor });
     const note = { targetId, commandId: 'reason', expectedRevision: 2,
         markup: [{ segmentId, expectedSegmentRevision: 2, start: 1000, end: 2000, value: 'maintenance' }] };
+    stage = 'rejecting writes without a majority';
     docker('stop', '-t', '1', names[1]);
     await assert.rejects(store.publish({ ...catalog, version: '3' }));
     await assert.rejects(authority.commit(note, { writer: successor, markup }));
+    stage = 'restoring a majority and checking unmodified state';
     docker('start', names[1]);
-    let recovered = false;
-    for (let attempt = 0; attempt < 30 && !recovered; attempt += 1) {
-        // eslint-disable-next-line no-await-in-loop
-        try { await store.publish({ ...catalog, version: '4' }); recovered = true; } catch {
-            // eslint-disable-next-line no-await-in-loop
-            await pause(300);
-        }
-    }
-    assert.equal(recovered, true, 'majority restored');
+    await waitForMajority(() => { return store.read(); }, 'restarted member did not restore majority');
+    await store.publish({ ...catalog, version: '4' });
     assert.equal((await store.read()).catalog.version, '4');
     assert.equal((await authority.readSegment(targetId, segmentId)).start, 500);
     assert.equal((await authority.readTarget(targetId)).revision, 2);
@@ -69,6 +72,8 @@ try {
     assert.equal(annotationIds.length, 1);
     assert.equal((await authority.readChange(targetId, 3)).markup[0].segmentId, segmentId);
     process.stdout.write('three-member etcd: one failure tolerable, majority loss rejects writes, recovery succeeds\n');
+} catch (error) {
+    throw new Error(`Three-member etcd fixture failed while ${stage}`, { cause: error });
 } finally {
     for (const name of started) { try { docker('rm', '-f', name); } catch {
         // Best-effort cleanup of local test containers.
