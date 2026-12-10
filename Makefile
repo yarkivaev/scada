@@ -12,6 +12,7 @@ test-fast:
 		'test/infrastructure/ingest/codecs/test*.js' \
 		test/infrastructure/ingest/sinks/test_alertSink.js \
 		test/infrastructure/ingest/sinks/test_userDecisionSink.js \
+		test/infrastructure/sync/test_operationAmqp.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'
 
 # Run in a clean checkout on the GitLab VM with the project test dependencies installed.
