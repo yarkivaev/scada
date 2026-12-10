@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
 import openIsolatedSegmentState from '../../../application/segmentState/openIsolatedSegmentState.js';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
+import { buildWorkerCheckpointEvidence, evidenceFields, evidencePath } from './workerCheckpointEvidence.js';
 
 export const workerCheckpointLimit = 512 * 1024;
 
-const operations = ['claim', 'load', 'commit', 'renew', 'release'];
+export const workerCheckpointActions = ['claim', 'load', 'commit', 'renew', 'release', 'evidence'];
 
 function validId(value) { return typeof value === 'string' && value.trim().length > 0 && value.length <= 240; }
 function encode(value) { return Buffer.from(value).toString('base64'); }
@@ -42,12 +43,13 @@ function checkCheckpoint(checkpoint, revision) {
 
 export function parseWorkerCheckpoint(action, input) {
     const { targetId, task, generation, sessionId, expectedRevision, checkpoint } = input ?? {};
-    if (!operations.includes(action) || !validId(targetId) || !validTask(task) || !validId(sessionId)
+    if (!workerCheckpointActions.includes(action) || !validId(targetId) || !validTask(task) || !validId(sessionId)
         || !Number.isSafeInteger(generation) || generation < 1) {
         throw commandError('BAD_REQUEST', 'Invalid worker checkpoint identity');
     }
     if (action === 'claim' || action === 'commit') { checkCheckpoint(checkpoint, inputRevision(action, expectedRevision)); }
-    return { targetId, task: normalTask(task), generation, sessionId, expectedRevision, checkpoint };
+    return { targetId, task: normalTask(task), generation, sessionId, expectedRevision, checkpoint,
+        ...(action === 'evidence' && evidenceFields(input)) };
 }
 
 function stale() { return commandError('STALE_OWNERSHIP', 'Worker checkpoint ownership is no longer current'); }
@@ -68,16 +70,17 @@ function addresses(prefix, identity, producer) {
     if (producer && (identity.targetId !== producer.targetId || taskKey !== jsonDigest(normalTask(producer.task)))) { throw stale(); }
     const root = `${prefix}/worker-checkpoints/${encodeURIComponent(identity.targetId)}/${taskKey}`;
     return { owner: `${root}/owner`, generation: `${root}/generation`, checkpoint: `${root}/checkpoint`,
-        producer: producerKey(prefix, producer) };
+        producer: producerKey(prefix, producer), producerTargetId: producer?.producerTargetId,
+        evidence: identity.outputId && producer && `${evidencePath(producer)}/${identity.outputId}` };
 }
 
 async function view(call, keys, withProducer = false) {
-    const addressesToRead = [keys.owner, keys.generation, keys.checkpoint, ...(withProducer && keys.producer ? [keys.producer] : [])];
+    const addressesToRead = [keys.owner, keys.generation, keys.checkpoint, ...(withProducer && keys.producer ? [keys.producer] : []), ...(keys.evidence ? [keys.evidence] : [])];
     const result = await call('/v3/kv/txn', { compare: [], success: addressesToRead.map(range), failure: [] });
     if (result.succeeded !== true || result.responses?.length !== addressesToRead.length
         || result.responses.some(row => { return !row.response_range; })) { throw new Error('Invalid etcd worker checkpoint view'); }
-    const [owner, generation, checkpoint, producer] = result.responses.map(row => { return row.response_range.kvs?.[0]; });
-    return { owner, generation, checkpoint, producer };
+    const [owner, generation, checkpoint, producer, proof] = result.responses.map(row => { return row.response_range.kvs?.[0]; });
+    return { owner, generation, checkpoint, producer, proof };
 }
 
 async function compareWrite(call, compare, success) {
@@ -115,6 +118,8 @@ async function leaseWrite(call, ttl, keys, grant) {
     const { ID: lease } = await call('/v3/lease/grant', { TTL: String(ttl) });
     if (typeof lease !== 'string' || !/^[1-9][0-9]*$/u.test(lease)) { throw new Error('Invalid etcd lease result'); }
     if (await compareWrite(call, grant.compare, [...grant.success, put(keys.owner, grant.owner, lease)])) { return true; }
+    const { kvs } = await call('/v3/kv/range', range(keys.owner).request_range);
+    if (kvs?.[0]?.lease === lease && kvs[0].value === encode(JSON.stringify(grant.owner))) { return true; }
     await call('/v3/lease/revoke', { ID: lease });
     return false;
 }
@@ -178,15 +183,31 @@ async function commit(call, keys, identity) {
     return await verifyCommitRace(call, keys, identity, owner, receipt);
 }
 
+async function certify(call, keys, identity) {
+    if (!keys.evidence) { throw commandError('BAD_REQUEST', 'No Supervisor evidence scope is configured'); }
+    const rows = await view(call, keys, true);
+    const owner = active(rows, identity);
+    const proof = buildWorkerCheckpointEvidence({ identity, witness: decode(rows.producer), stored: decode(rows.checkpoint)?.checkpoint,
+        prior: decode(rows.proof), producerTargetId: keys.producerTargetId });
+    const compare = [sameValue(keys.owner, rows.owner), version(keys.checkpoint, rows.checkpoint),
+        version(keys.producer, rows.producer), version(keys.evidence, rows.proof)];
+    if (await compareWrite(call, compare, [put(keys.evidence, proof)])) { return { certified: true }; }
+    const next = await view(call, keys, true);
+    if (active(next, identity).epoch !== owner.epoch || next.producer?.mod_revision !== rows.producer.mod_revision) { throw stale(); }
+    if (jsonDigest(decode(next.proof)) !== jsonDigest(proof)) { throw conflict(); }
+    return { certified: true };
+}
+
 export default function workerCheckpointStore(call, { assigned, prefix = '/scada/segment-state', ttl = 30, producer } = {}) {
     if (typeof call !== 'function' || typeof assigned !== 'function' || typeof prefix !== 'string'
         || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl < 1) {
         throw new TypeError('Invalid edge worker checkpoint store options');
     }
     producerKey(prefix, producer);
+    evidencePath(producer);
     const writers = { claim, renew };
-    const readers = { load, commit, release };
-    return Object.fromEntries(operations.map(action => {
+    const readers = { load, commit, release, evidence: certify };
+    return Object.fromEntries(workerCheckpointActions.map(action => {
         return [action, async input => {
             const identity = parseWorkerCheckpoint(action, input);
             const keys = addresses(prefix, identity, producer);

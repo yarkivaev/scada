@@ -1,10 +1,9 @@
 import { errorResponse, jsonResponse, route } from '@yarkivaev/simple-server';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
-import { parseWorkerCheckpoint } from '../../persistence/etcd/workerCheckpoint.js';
+import { parseWorkerCheckpoint, workerCheckpointActions } from '../../persistence/etcd/workerCheckpoint.js';
 import { hasAccess, sendForbidden } from './stateAccess.js';
 
 const limit = 544 * 1024;
-const actions = ['claim', 'load', 'commit', 'renew', 'release'];
 
 function sendError(response, error) {
     switch (error?.code) {
@@ -49,9 +48,9 @@ function scopedAction(action, { assigned, store, token }) {
 export default function workerCheckpointRoutes({ store, targetIds, token }) {
     if (typeof token !== 'string' || !token || /\s/u.test(token) || !Array.isArray(targetIds) || !targetIds.length
         || targetIds.some(id => { return typeof id !== 'string' || !id.trim() || id.length > 240; })
-        || actions.some(action => { return typeof store?.[action] !== 'function'; })) {
+        || workerCheckpointActions.some(action => { return typeof store?.[action] !== 'function'; })) {
         throw new TypeError('Worker checkpoint routes require an authority, token, and assigned target IDs');
     }
     const assigned = new Set(targetIds);
-    return actions.map(action => { return scopedAction(action, { assigned, store, token }); });
+    return workerCheckpointActions.map(action => { return scopedAction(action, { assigned, store, token }); });
 }
