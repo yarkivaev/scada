@@ -30,12 +30,12 @@ async function healthy(port) {
     try { return (await fetch(`http://127.0.0.1:${port}/ready`, { signal: AbortSignal.timeout(1000) })).status === 200; }
     catch { return false; }
 }
-function processFor(fixture) {
+function processFor(fixture, overrides = {}) {
     const child = spawn(process.execPath, [entry], { env: { ...process.env,
         STOMP_URL: fixture.stompUrl, STOMP_LOGIN: 'streams', STOMP_PASSCODE: 'streams', STOMP_HOST: '/',
         POSTGRES_URL: fixture.pgUrl, POSTGRES_ADMIN_URL: fixture.pgUrl, SINK_DB_PROFILE: 'central',
         STATE_HTTP_PORT: String(fixture.port), SINK_PIPELINES: 'true', COLLECTOR_MODE: 'embedded',
-        FLUSH_INTERVAL: '1', STOMP_ACCEPT_TIMEOUT_MS: '500', STOMP_PREFETCH: '128', RETENTION_ENABLED: 'false', ...fixture.env
+        FLUSH_INTERVAL: '1', STOMP_ACCEPT_TIMEOUT_MS: '500', STOMP_PREFETCH: '128', RETENTION_ENABLED: 'false', ...fixture.env, ...overrides
     }, stdio: ['ignore', 'pipe', 'pipe'] });
     fixture.output = '';
     for (const stream of [child.stdout, child.stderr]) { stream.on('data', chunk => { fixture.output = (fixture.output + chunk.toString()).slice(-16000); }); }
@@ -234,7 +234,7 @@ describe('supervisor sink durable recovery integration', function() {
                 CREATE TRIGGER capture_segment_write BEFORE INSERT ON segments FOR EACH ROW EXECUTE FUNCTION capture_segment_write()`);
             Object.assign(fixture, { env: { SEGMENTS_TX_ENABLED: 'true', SEGMENTS_TX_MAX_MESSAGES: '128', SEGMENTS_TX_MAX_WAIT_MS: '200',
                 SEGMENTS_TX_MAX_BYTES: '1048576', SEGMENTS_TX_COMPLETED_SEGMENTS: '0',
-                SEGMENTS_TX_CONCURRENCY: '2', SEGMENTS_TX_TIMEOUT_MS: '500', SEGMENTS_DEAD_LETTER_ENABLED: 'true' } });
+                SEGMENTS_TX_CONCURRENCY: '2', SEGMENTS_TX_TIMEOUT_MS: '10000', SEGMENTS_DEAD_LETTER_ENABLED: 'true' } });
             processFor(fixture);await until(() => {return healthy(fixture.port)}, 60000);
         });
 
@@ -362,13 +362,24 @@ describe('supervisor sink durable recovery integration', function() {
             assert.equal(fixture.child.exitCode, null, fixture.output);
         });
         it('fences a hung batch, keeps its frame in RabbitMQ and replays after replacement', async () => {
-            await fixture.pool.query('UPDATE test_ingest_delay SET ms=2000');
-            const machine = 'transaction-timeout';const old = fixture.child;publish(row(machine, 1700400000000));
-            await until(() => {return old.exitCode !== null}, 10000);assert.notEqual(old.exitCode, 0);
-            await until(async () => {
-                const queue = await fixture.channel.checkQueue('scada.segments.ingest');return queue.consumerCount === 0 && queue.messageCount === 1;
-            });
-            await delay(2200);await fixture.pool.query('UPDATE test_ingest_delay SET ms=0');
+            await until(empty);
+            await stopChild(fixture.child);
+            const old = processFor(fixture, { SEGMENTS_TX_TIMEOUT_MS: '500' });
+            await until(() => { return healthy(fixture.port); }, 60000);
+            const machine = 'transaction-timeout';
+            try {
+                await fixture.pool.query('UPDATE test_ingest_delay SET ms=2000');
+                publish(row(machine, 1700400000000));
+                await until(() => { return old.exitCode !== null; }, 10000);
+                assert.notEqual(old.exitCode, 0);
+                await until(async () => {
+                    const queue = await fixture.channel.checkQueue('scada.segments.ingest');
+                    return queue.consumerCount === 0 && queue.messageCount === 1;
+                });
+                await delay(2200);
+            } finally {
+                await fixture.pool.query('UPDATE test_ingest_delay SET ms=0');
+            }
             processFor(fixture);await until(() => {return healthy(fixture.port)}, 60000);
             await until(async () => {
                 const result = await fixture.pool.query('SELECT count(*)::int total FROM segments WHERE machine=$1', [machine]);

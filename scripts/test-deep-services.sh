@@ -45,18 +45,27 @@ rabbitmq_container=$(docker run -d --rm -p 127.0.0.1::61613 -p 127.0.0.1::15672 
     -e "RABBITMQ_DEFAULT_USER=$SCADA_HISTORY_TEST_STOMP_LOGIN" \
     -e "RABBITMQ_DEFAULT_PASS=$SCADA_HISTORY_TEST_STOMP_PASSCODE" rabbitmq:3.13-management-alpine)
 wait_for docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U "$PGUSER" -d scada_test
-wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q ping
+wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q check_running
 docker exec "$rabbitmq_container" rabbitmq-plugins enable rabbitmq_stomp
+SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
+export SCADA_HISTORY_TEST_STOMP_PORT SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
+wait_for node --input-type=module -e '
+    import stompit from "stompit";
+    const env = process.env;
+    stompit.connect({ host: "127.0.0.1", port: Number(env.SCADA_HISTORY_TEST_STOMP_PORT), timeout: 2000,
+        connectHeaders: { host: "/", login: env.SCADA_HISTORY_TEST_STOMP_LOGIN, passcode: env.SCADA_HISTORY_TEST_STOMP_PASSCODE }
+    }, (error, client) => {
+        if (error) { process.exitCode = 1; return; }
+        client.disconnect();
+    });'
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
     E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input \
     E0031__classifier_observation_journal; do
     docker exec -i "$postgres_container" psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d scada_test < "db/migrations/$migration.sql"
 done
 SCADA_STREAM_WORKER_TEST_JDBC="jdbc:postgresql://$(docker port "$postgres_container" 5432/tcp)/scada_test"
-SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)
-export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC SCADA_HISTORY_TEST_STOMP_PORT
-export SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
+export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC
 cd stream-processing
 ./resolve-dependencies.sh
 sbt test assembly

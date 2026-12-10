@@ -69,8 +69,10 @@ function retireQueue(live, { queue, archive }, current) {
     return { operation: { action: 'delete-empty', resource: 'queue', name: queue } };
 }
 
-function replacementRoutes(desired, live, rule) {
+function retirementRoutes(desired, live, rule) {
     const replacements = rule.replacements ?? [];
+    const obsolete = new Set((rule.obsoleteBindings ?? []).map(bindingKey));
+    if (desired.bindings.some((binding) => { return obsolete.has(bindingKey(binding)); })) { return false; }
     const inbound = live.bindings.filter(({ source, destination_type: type, destination }) => {
         return source && type === 'queue' && destination === rule.queue;
     });
@@ -78,7 +80,7 @@ function replacementRoutes(desired, live, rule) {
         return binding.destination !== rule.queue && desired.bindings.some((item) => { return bindingKey(item) === bindingKey(binding); })
             && live.bindings.some((item) => { return bindingKey(item) === bindingKey(binding); });
     }) && inbound.every((binding) => {
-        return replacements.some((replacement) => {
+        return obsolete.has(bindingKey(binding)) || replacements.some((replacement) => {
             return bindingKey({ ...binding, destination: replacement.destination }) === bindingKey(replacement);
         });
     });
@@ -93,7 +95,7 @@ function retirement(desired, live, rule, canRetire) {
     if (current.consumers !== 0 || current.messages_unacknowledged !== 0 || !countKnown(current.messages_ready)) {
         return { queue, blocked: 'active-or-unknown' };
     }
-    if (!replacementRoutes(desired, live, rule) || !canRetire(rule, live)) { return { queue, blocked: 'route-unverified' }; }
+    if (!retirementRoutes(desired, live, rule) || !canRetire(rule, live)) { return { queue, blocked: 'route-unverified' }; }
     return retireQueue(live, rule, current);
 }
 
