@@ -4,10 +4,22 @@ set -eu
 test "$(uname -s)" = Linux || { echo 'Run these fixtures on the Linux GitLab VM' >&2; exit 1; }
 
 etcd_container=
+checkpoint_control_container=
+checkpoint_gateway=
+checkpoint_gateway_address=
 postgres_container=
 rabbitmq_container=
+rabbitmq_plugins=
 cleanup() {
-    for container in "$rabbitmq_container" "$postgres_container" "$etcd_container"; do
+    status=$?
+    if [ "$status" -ne 0 ] && [ -n "$rabbitmq_container" ]; then
+        docker logs --tail 100 "$rabbitmq_container" >&2 || true
+    fi
+    if [ -n "$rabbitmq_container" ]; then docker rm -f "$rabbitmq_container" >/dev/null || true; fi
+    if [ -n "$rabbitmq_plugins" ]; then rm -f "$rabbitmq_plugins"; fi
+    if [ -n "$checkpoint_gateway" ]; then kill "$checkpoint_gateway" 2>/dev/null || true; fi
+    if [ -n "$checkpoint_gateway_address" ]; then rm -f "$checkpoint_gateway_address"; fi
+    for container in "$postgres_container" "$checkpoint_control_container" "$etcd_container"; do
         if [ -n "$container" ]; then docker stop -t 3 "$container" >/dev/null || true; fi
     done
 }
@@ -26,8 +38,10 @@ wait_for() {
     done
 }
 
-etcd_container=$(docker run -d --rm -p 127.0.0.1::2379 gcr.io/etcd-development/etcd:v3.5.17 \
-    /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 \
+SCADA_TEST_ETCD_IMAGE=${SCADA_TEST_ETCD_IMAGE:-gcr.io/etcd-development/etcd:v3.5.17}
+export SCADA_TEST_ETCD_IMAGE
+etcd_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
+    --listen-client-urls http://0.0.0.0:2379 \
     --advertise-client-urls http://127.0.0.1:2379)
 ETCD_TEST_URL="http://$(docker port "$etcd_container" 2379/tcp)"
 export ETCD_TEST_URL
@@ -41,12 +55,20 @@ SCADA_HISTORY_TEST_STOMP_LOGIN=history_test
 SCADA_HISTORY_TEST_STOMP_PASSCODE=history_test
 postgres_container=$(docker run -d --rm -p 127.0.0.1::5432 -e "POSTGRES_USER=$PGUSER" \
     -e "POSTGRES_PASSWORD=$PGPASSWORD" -e POSTGRES_DB=scada_test postgres:16)
-rabbitmq_container=$(docker run -d --rm -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
+rabbitmq_plugins=$(mktemp)
+printf '%s\n' '[rabbitmq_management,rabbitmq_stomp].' > "$rabbitmq_plugins"
+chmod 644 "$rabbitmq_plugins"
+rabbitmq_container=$(docker create -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
     -e "RABBITMQ_DEFAULT_USER=$SCADA_HISTORY_TEST_STOMP_LOGIN" \
     -e "RABBITMQ_DEFAULT_PASS=$SCADA_HISTORY_TEST_STOMP_PASSCODE" rabbitmq:3.13-management-alpine)
+docker cp "$rabbitmq_plugins" "$rabbitmq_container:/etc/rabbitmq/enabled_plugins"
+docker start "$rabbitmq_container" >/dev/null
 wait_for docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U "$PGUSER" -d scada_test
-wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q check_running
-docker exec "$rabbitmq_container" rabbitmq-plugins enable rabbitmq_stomp
+SEGMENT_STATE_TEST_AMQP_URL="amqp://$SCADA_HISTORY_TEST_STOMP_LOGIN:$SCADA_HISTORY_TEST_STOMP_PASSCODE@$(docker port "$rabbitmq_container" 5672/tcp)"
+export SEGMENT_STATE_TEST_AMQP_URL
+wait_for node -e 'require("amqplib").connect(process.env.SEGMENT_STATE_TEST_AMQP_URL, { timeout: 1500 })
+    .then(connection => connection.close()).catch(() => { process.exitCode = 1; })'
+wait_for docker exec --user rabbitmq "$rabbitmq_container" rabbitmq-diagnostics -q check_port_connectivity
 SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 export SCADA_HISTORY_TEST_STOMP_PORT SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
 wait_for node --input-type=module -e '
@@ -59,16 +81,36 @@ wait_for node --input-type=module -e '
         client.disconnect();
     });'
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
+    V0020__segment_state_archive V0021__segment_state_archive_inbox V0022__segment_state_archive_projection_error \
+    V0023__segment_state_archive_snapshot \
     E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input \
-    E0031__classifier_observation_journal; do
+    E0031__classifier_observation_journal E0033__canonical_late_observation_dispatch; do
     docker exec -i "$postgres_container" psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d scada_test < "db/migrations/$migration.sql"
 done
+PGPORT="$(docker port "$postgres_container" 5432/tcp | cut -d: -f2)" PGDATABASE=scada_test PGHOST=127.0.0.1 \
+    PGUSER="$PGUSER" PGPASSWORD="$PGPASSWORD" \
+    node test/integration/segmentStateE2e.js
 SCADA_STREAM_WORKER_TEST_JDBC="jdbc:postgresql://$(docker port "$postgres_container" 5432/tcp)/scada_test"
 management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)
+checkpoint_control_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
+    --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379 --initial-cluster-token checkpoint-control-test)
+EDGE_CHECKPOINT_CONTROL_TEST_URL="http://$(docker port "$checkpoint_control_container" 2379/tcp)"
+SCADA_EDGE_CHECKPOINT_TEST_TOKEN=edge_checkpoint_fixture
+SCADA_EDGE_CHECKPOINT_TEST_TARGET=fixture/phase
+export EDGE_CHECKPOINT_CONTROL_TEST_URL SCADA_EDGE_CHECKPOINT_TEST_TOKEN SCADA_EDGE_CHECKPOINT_TEST_TARGET
+wait_for curl -fsS --max-time 2 "$EDGE_CHECKPOINT_CONTROL_TEST_URL/health"
+checkpoint_gateway_address=$(mktemp)
+node test/integration/edgeCheckpointServer.js > "$checkpoint_gateway_address" &
+checkpoint_gateway=$!
+wait_for test -s "$checkpoint_gateway_address"
+SCADA_EDGE_CHECKPOINT_TEST_URL=$(cat "$checkpoint_gateway_address")
+export SCADA_EDGE_CHECKPOINT_TEST_URL
 export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC
 cd stream-processing
 ./resolve-dependencies.sh
 sbt test assembly
+EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT="$management_port" \
+    node ../test/integration/supervisorCheckpointHandoff.js target/scala-3.5.2/scada-stream-processing.jar
 SCADA_SATURATION_LEASE_URL="postgresql://$PGUSER:$PGPASSWORD@$(docker port "$postgres_container" 5432/tcp)/scada_test" \
     python3 saturation_test.py --jar target/scala-3.5.2/scada-stream-processing.jar \
         --stomp-port "$SCADA_HISTORY_TEST_STOMP_PORT" --management-port "$management_port"

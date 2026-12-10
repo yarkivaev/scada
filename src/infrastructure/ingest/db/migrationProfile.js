@@ -37,7 +37,8 @@ const privilegedOnly = new Set([
     'E0026__history_processor_properties_grants.sql',
     'E0028__processor_output_generation.sql',
     'E0030__classifier_late_input_grants.sql',
-    'E0032__classifier_observation_journal_grants.sql'
+    'E0032__classifier_observation_journal_grants.sql',
+    'E0033__canonical_late_observation_dispatch.sql'
 ]);
 
 /**

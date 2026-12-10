@@ -3,6 +3,7 @@ import machineInPlant from '../../../../application/machineInPlant.js';
 import allowedSegmentTags from '../allowedSegmentTags.js';
 import { segmentItems } from '../json/segmentJson.js';
 import timelineOperator from '../timelineOperator.js';
+import sendCanonical, { sendCanonicalError } from './canonicalTimelineUpdate.js';
 import { errorResponse, jsonResponse, readBody, route, sendRouteError } from '@yarkivaev/simple-server';
 
 async function handleOperatorWrite(gate, parsed, write) {
@@ -34,6 +35,15 @@ function blockedTag(standing, painted, parsed) {
     });
 }
 
+async function rejectTagsForRow(row, parsed, machineId, res, decorate) {
+    const painted = await decorate(machineId, proposedRows(row, parsed));
+    if (!blockedTag(row.tags, painted, parsed)) {
+        return false;
+    }
+    errorResponse('BAD_REQUEST', `Tag is not in segment options for ${machineId}`, 400).send(res);
+    return true;
+}
+
 async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
     if (typeof timeline.rowAt !== 'function') {
         return false;
@@ -42,12 +52,28 @@ async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
     if (!row) {
         return false;
     }
-    const painted = await decorate(machineId, proposedRows(row, parsed));
-    if (!blockedTag(row.tags, painted, parsed)) {
-        return false;
+    return rejectTagsForRow(row, parsed, machineId, res, decorate);
+}
+
+async function handleSegmentWrite(timeline, parsed, context) {
+    if (timeline.canonical || Object.hasOwn(parsed, 'segmentId')) {
+        const { gate, res, machineId, decorate } = context;
+        await sendCanonical(timeline.canonical, parsed, { gate, res, rejectTags(row) {
+            return rejectTagsForRow(row, parsed, machineId, res, decorate);
+        } });
+        return;
     }
-    errorResponse('BAD_REQUEST', `Tag is not in segment options for ${machineId}`, 400).send(res);
-    return true;
+    const { machineId, gate, res, decorate } = context;
+    const reference = readPhaseReference(parsed.phase);
+    if (await rejectUnknownTags(timeline, {...parsed,reference}, machineId, res, decorate)) { return; }
+    await handleOperatorWrite(gate, parsed, async (audit) => {
+        if (Array.isArray(parsed.splits)) {
+            await timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
+            return;
+        }
+        await timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit, reference);
+    });
+    jsonResponse({ status: 'updated' }).send(res);
 }
 
 async function respondToRequest(gate, timeline, requestId, req, res) {
@@ -109,20 +135,9 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
             try {
                 const raw = await readBody(req);
                 const parsed = JSON.parse(raw);
-                const reference = readPhaseReference(parsed.phase);
-                if (await rejectUnknownTags(result.machine.timeline, {...parsed,reference}, params.machineId, res, decorate)) {
-                    return;
-                }
-                await handleOperatorWrite(gate, parsed, async (audit) => {
-                    if (Array.isArray(parsed.splits)) {
-                        await result.machine.timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
-                        return;
-                    }
-                    await result.machine.timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit, reference);
-                });
-                jsonResponse({ status: 'updated' }).send(res);
+                await handleSegmentWrite(result.machine.timeline, parsed, { machineId: params.machineId, gate, res, decorate });
             } catch (err) {
-                if (gate.sendError(res, err)) {
+                if (gate.sendError(res, err) || sendCanonicalError(res, err)) {
                     return;
                 }
                 sendRouteError(res, err);
@@ -156,6 +171,10 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 return;
             }
             try {
+                if (result.machine.timeline.canonical) {
+                    errorResponse('BAD_REQUEST', 'Use the segment ID to update a canonical segment', 400).send(res);
+                    return;
+                }
                 await respondToRequest(gate, result.machine.timeline, params.requestId, req, res);
             } catch (err) {
                 if (gate.sendError(res, err)) {

@@ -1,28 +1,41 @@
-.PHONY: test-fast test-deep
+.PHONY: test-fast test-deep test-deep-node test-deep-persistence test-deep-tools test-deep-services
 
 # Keep local checks independent of the container-backed persistence and broker fixtures.
 test-fast:
 	npm run lint
 	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
+		'test/application/segmentState/test*.js' \
+		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/application/control/testQueueMonitor.js \
 		test/application/control/testTopologyLifecycle.js \
 		test/infrastructure/deploy/test_highAvailability.js \
+		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \
 		test/infrastructure/deploy/test_verifyCollectorCoverage.js \
 		test/infrastructure/deploy/test_edgeTelemetryApplication.js \
 		'test/infrastructure/ingest/codecs/test*.js' \
 		test/infrastructure/ingest/sinks/test_alertSink.js \
 		test/infrastructure/ingest/sinks/test_userDecisionSink.js \
+		test/infrastructure/persistence/pg/test_phaseReplicaCoverage.js \
+		test/infrastructure/persistence/pg/test_segmentStateArchive.js \
 		test/infrastructure/sync/test_operationAmqp.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'
 
 # Run in a clean checkout on the GitLab VM with the project test dependencies installed.
 test-deep:
 	@test "$$(uname -s)" = Linux || { echo 'Run test-deep on the Linux GitLab VM' >&2; exit 1; }
-	$(MAKE) test-fast
+	$(MAKE) -k test-fast test-deep-node test-deep-persistence test-deep-tools test-deep-services
+
+test-deep-node:
 	env -u CONTIGUOUS_TEST_PG_URL npm test
+
+test-deep-persistence:
 	env -u HISTORY_TEST_POSTGRES_URL -u SCADA_WRITE_FENCE_TEST_DATABASE_URL \
 		./node_modules/.bin/mocha --exit 'test/integration/*Container.js' \
 		test/integration/historyWriteFencePg.js test/integration/historyOutbox.js
+
+test-deep-tools:
 	PYTHONPATH=src/infrastructure/deploy/ci python3 -m unittest discover -s test/infrastructure/deploy/ci -p 'test_*.py'
 	python3 -m unittest discover -s test/kiosk -p 'test_*.py'
+
+test-deep-services:
 	sh scripts/test-deep-services.sh

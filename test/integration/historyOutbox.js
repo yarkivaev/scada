@@ -32,10 +32,12 @@ describe('historical replication outbox', function () {
 
     async function migrate(connectionPool) {
         for (const file of [
-            'V0001__baseline.sql', 'V0008__segments_updated_at.sql', 'V0013__contiguous_phase_inbox.sql',
+            'V0001__baseline.sql', 'V0002__sink_extension_tables.sql', 'V0005__user_decisions_operator.sql',
+            'V0008__segments_updated_at.sql', 'V0013__contiguous_phase_inbox.sql',
             'V0015__segment_write_receipts.sql', 'E0001__edge_metrics.sql', 'E0006__historical_telemetry.sql',
             'E0009__history_continuation.sql', 'E0019__segment_write_fence.sql', 'E0021__history_replica_outbox.sql',
-            'V0016__timeline_replica_positions.sql', 'E0023__timeline_replica_changes.sql', 'E0028__processor_output_generation.sql'
+            'V0016__timeline_replica_positions.sql', 'V0019__timeline_replica_coverage.sql',
+            'E0023__timeline_replica_changes.sql', 'E0028__processor_output_generation.sql'
         ]) {
             // eslint-disable-next-line no-await-in-loop
             await connectionPool.query(await readFile(new URL(`../../db/migrations/${file}`, import.meta.url), 'utf8'));
@@ -156,6 +158,7 @@ describe('historical replication outbox', function () {
         const change = JSON.parse(frame.content);
         assert.equal(change.epoch, 7);
         assert(change.timelineChange?.origin);
+        assert.deepEqual(change.phaseCoverage,[[start,end]]);
         const replica = segmentRecipient(dbUrl, replicaPool, { acceptReplicaSegments: true });
         assert.equal((await replica.dispatch.accept(decodeSegmentBody(change))).applied, true);
         assert.deepEqual((await replicaPool.query(selectPhase, [machine])).rows, [expected]);

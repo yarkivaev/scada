@@ -1,7 +1,7 @@
 package scada.processing.runtime
 
 import io.yarkivaev.segmentation.{HistorySegment, HistoryState, ObservedSegmentation}
-import cats.effect.IO
+import cats.effect.{IO, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import fs2.Stream
@@ -14,6 +14,7 @@ import scala.concurrent.duration.*
 import io.yarkivaev.streamworker.postgres.PgCheckpointStore
 import io.yarkivaev.streamworker.{Checkpoint, CheckpointStore, Delivery, OutputScope, ProcessingError, Processor, ProcessorVersion, StepResult, StreamWorker, TaskIdentity}
 import scada.processing.core.MachineConfig
+import scada.processing.infra.checkpoint.{EdgeCheckpointConfig, EdgeCheckpointStore}
 
 /**
  * Machine AMQP classification with independent event-time cursors.
@@ -282,18 +283,38 @@ object ClassifyStreams:
 
   def start(machine: MachineConfig, seed: Vector[Json], announce: (Vector[Json], Boolean) => IO[Unit]): IO[ClassifyStreams] =
     open(machine, seed, ClassifyPorts(_ => IO.unit, announce))
+
+  private def rulesOf(machine: MachineConfig): String =
+    HistoryClient.fingerprint(Json.arr(Json.fromInt(machine.window), Json.fromString(machine.segments.toString)))
+
+  private def initial(machine: MachineConfig, task: TaskIdentity, seed: Vector[Json], rules: Option[String]): Checkpoint[StreamState, Command] =
+    val pool = HistoryPool(LocalStreams.empty(machine.window.toLong * 2000, 10000), Map.empty)
+    Checkpoint(task, version, 0L, None, StreamState(pool, Map.empty, seed, rules = rules), Vector.empty)
+
+  def openEdge(machine: MachineConfig, ports: ClassifyPorts, edge: EdgeCheckpointConfig): Resource[IO, (ClassifyStreams, Stream[IO, Unit])] =
+    val rules = rulesOf(machine)
+    val task = TaskIdentity(machine.id.raw, "amqp-classify", "live")
+    val durable = new EdgeCheckpointStore[StreamState, Command](edge)
+    val owner = edge.generation
+    val checkpoint = initial(machine, task, Vector.empty, Some(rules))
+    for
+      restored <- Resource.make(durable.claim(owner, checkpoint))(_ => durable.release(task, owner).handleErrorWith(_ => IO.unit))
+      _ <- Resource.eval(IO.raiseUnless(restored.state.rules.contains(rules))(
+        IllegalStateException("Assigned classifier rules differ from the edge checkpoint")))
+      lock <- Resource.eval(Semaphore[IO](1))
+    yield (new ClassifyStreams(machine, durable, task, ports, None, lock, owner, None),
+      Stream.awakeEvery[IO](5.seconds).evalMap(_ => durable.renew(task, owner)))
+
   def open(machine: MachineConfig, seed: Vector[Json], ports: ClassifyPorts,
       watermark: Option[Long] = None, database: Option[WorkerDatabase] = None,
       upgradeBrokerCheckpoint: Boolean = false, repairSealedHistory: Boolean = false): IO[ClassifyStreams] =
-    val pool = HistoryPool(LocalStreams.empty(machine.window.toLong * 2000, 10000), Map.empty)
     val owner = database.fold(1L)(_.generation)
     val run = database.fold(IO.randomUUID.map(_.toString))(_ => IO.pure("live"))
-    val rules = HistoryClient.fingerprint(Json.arr(Json.fromInt(machine.window), Json.fromString(machine.segments.toString)))
+    val rules = rulesOf(machine)
     for
       id <- run
       task = TaskIdentity(machine.id.raw, "amqp-classify", id)
-      snapshot = Checkpoint[StreamState, Command](task, version, 0L, None,
-        StreamState(pool, Map.empty, seed, rules = Option.when(upgradeBrokerCheckpoint)(rules)), Vector.empty)
+      snapshot = initial(machine, task, seed, Option.when(upgradeBrokerCheckpoint)(rules))
       store <- database match
         case Some(db) =>
           val durable = PgCheckpointStore[StreamState, Command](db.transactor)

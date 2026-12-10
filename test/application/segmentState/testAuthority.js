@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { segmentAuthority, etcdSegmentStore } from '../../../src/application/segmentState/index.js';
+import memoryEtcd from '../../helpers/memoryEtcd.js';
+
+const targetId = 'kiln/phase';
+const stop = { start: 1000, end: 2000, state: 'off' };
+
+function change(commandId, expectedRevision, segments = [], rest = {}) {
+    return { targetId, commandId, expectedRevision, segments, ...rest };
+}
+
+async function setup() {
+    const etcd = memoryEtcd();
+    const store = etcdSegmentStore(etcd.call);
+    const authority = segmentAuthority(store);
+    const writer = await store.claimTarget(targetId);
+    return { etcd, store, authority, writer };
+}
+
+describe('segment state authority', () => {
+    it('keeps the catalog ID on a boundary correction and replays a receipt after handoff', async () => {
+        const { etcd, store, authority, writer } = await setup();
+        const add = change('add', 0, [stop], { checkpoint: { input: 12 } });
+        const { segmentIds: [segmentId] } = await authority.commit(add, { writer });
+        const shift = change('shift', 1, [{ ...stop, segmentId, expectedRevision: 1, start: 500 }]);
+        const updated = await authority.commit(shift, { writer });
+        assert.deepEqual(updated.segmentIds, [segmentId]);
+        etcd.revoke(writer.lease);
+        const successor = await store.claimTarget(targetId);
+        assert.notEqual(successor.session, writer.session);
+        assert.deepEqual(await authority.commit(shift, { writer: successor }), updated);
+        assert.deepEqual(await authority.readTarget(targetId), { revision: 2, checkpoint: { input: 12 } });
+        assert.deepEqual(await authority.readSegment(targetId, segmentId), { ...stop, start: 500, segmentId, revision: 2, predecessorIds: [], retired: false });
+        assert.deepEqual((await authority.readChange(targetId, 2)).segments.map(row => { return row.segmentId; }), [segmentId]);
+    });
+
+    it('rejects a former leader if its lease is revoked during a commit', async () => {
+        const { etcd, authority, writer } = await setup();
+        etcd.atCommit(() => { etcd.revoke(writer.lease); });
+        await assert.rejects(authority.commit(change('add', 0, [stop]), { writer }), { code: 'CONFLICT' });
+        assert.equal((await authority.readTarget(targetId)).revision, 0);
+        assert.equal(await authority.readChange(targetId, 1), null);
+    });
+
+    it('renews the current leader without allowing an old lease to commit or release the new lease', async () => {
+        const { store, authority, writer } = await setup();
+        assert.equal(await store.claimTarget(targetId), null);
+        const renewed = await store.renewTarget(targetId, writer);
+        assert.equal(renewed.session, writer.session);
+        assert.notEqual(renewed.lease, writer.lease);
+        await store.release(writer);
+        await assert.rejects(authority.commit(change('add', 0, [stop]), { writer }), { code: 'CONFLICT' });
+        assert.equal((await authority.commit(change('add', 0, [stop]), { writer: renewed })).position, 1);
+        assert.equal(await store.renewTarget(targetId, writer), null);
+    });
+
+    it('rejects a stale window even if the competing change uses a different segment', async () => {
+        const { authority, writer } = await setup();
+        await authority.commit(change('new', 0, [stop]), { writer });
+        await assert.rejects(authority.commit(change('stale', 0, [{ ...stop, start: 3000, end: 4000 }]), { writer }), { code: 'STALE_TARGET' });
+        assert.equal((await authority.readTarget(targetId)).revision, 1);
+    });
+
+    it('rejects a cycle built on a phase-target revision that changed before commit', async () => {
+        const { store, authority, writer } = await setup();
+        const cycleTarget = 'kiln/cycle';
+        const cycleWriter = await store.claimTarget(cycleTarget);
+        await authority.commit(change('phase', 0, [stop]), { writer });
+        const proposal = { targetId: cycleTarget, commandId: 'cycle', expectedRevision: 0,
+            sourceRevisions: [{ targetId, expectedRevision: 1 }], segments: [{ ...stop, state: 'cycle' }] };
+        await authority.commit(change('progress', 1, [], { checkpoint: { input: 22 } }), { writer });
+        await assert.rejects(authority.commit(proposal, { writer: cycleWriter }), { code: 'STALE_DEPENDENCY' });
+        assert.equal((await authority.readTarget(cycleTarget)).revision, 0);
+        const valid = { ...proposal, sourceRevisions: [{ targetId, expectedRevision: 2 }] };
+        assert.equal((await authority.commit(valid, { writer: cycleWriter })).position, 1);
+    });
+
+    it('retains a dedicated lead for markup, checked atomically with the target writer', async () => {
+        const { etcd, store, authority, writer } = await setup();
+        const { segmentIds: [segmentId] } = await authority.commit(change('new', 0, [stop]), { writer });
+        const markup = await store.claimMarkup();
+        const note = change('reason', 1, [], { markup: [{ segmentId, expectedSegmentRevision: 1, start: 1250, end: 1500, value: 'maintenance' }] });
+        await assert.rejects(authority.commit(note, { writer }), { code: 'MARKUP_LEADER_REQUIRED' });
+        etcd.atCommit(() => { etcd.revoke(markup.lease); });
+        await assert.rejects(authority.commit(note, { writer, markup }), { code: 'CONFLICT' });
+        const replacement = await store.claimMarkup();
+        const accepted = await authority.commit(note, { writer, markup: replacement });
+        assert.equal(accepted.annotationIds.length, 1);
+        assert.equal((await authority.readChange(targetId, 2)).markup[0].segmentId, segmentId);
+    });
+
+    it('atomically retires a source and creates two new descendants', async () => {
+        const { authority, writer } = await setup();
+        const { segmentIds: [source] } = await authority.commit(change('new', 0, [stop]), { writer });
+        const first = { ...stop, end: 1500, predecessorIds: [source] };
+        const second = { ...stop, start: 1500, predecessorIds: [source] };
+        const result = await authority.commit(change('split', 1, [first, second], { retire: [{ segmentId: source, expectedRevision: 1 }] }), { writer });
+        assert.equal(new Set([...result.segmentIds, source]).size, 3);
+        assert.equal((await authority.readSegment(targetId, source)).retired, true);
+        const event = await authority.readChange(targetId, 2);
+        assert.deepEqual(event.segments.find(row => { return row.segmentId === result.segmentIds[0]; }).predecessorIds, [source]);
+        assert.equal(event.segments.length, 3);
+    });
+
+    it('requires a replacement ID when a correction changes a phase state', async () => {
+        const { authority, writer } = await setup();
+        const { segmentIds: [source] } = await authority.commit(change('new', 0, [stop]), { writer });
+        const on = { ...stop, state: 'on' };
+        await assert.rejects(authority.commit(change('wrong', 1, [{ ...on, segmentId: source, expectedRevision: 1 }]),
+            { writer }), { code: 'SEGMENT_STATE_REPLACED' });
+        const valid = change('replace', 1, [{ ...on, predecessorIds: [source] }], { retire: [{ segmentId: source, expectedRevision: 1 }] });
+        const result = await authority.commit(valid, { writer });
+        assert.notEqual(result.segmentIds[0], source);
+        assert.equal((await authority.readSegment(targetId, source)).retired, true);
+    });
+
+    it('rejects reuse of a command ID with conflicting content', async () => {
+        const { authority, writer } = await setup();
+        await authority.commit(change('duplicate', 0, [stop]), { writer });
+        await assert.rejects(authority.commit(change('duplicate', 0, [{ ...stop, state: 'on' }]), { writer }), { code: 'COMMAND_ID_REUSED' });
+    });
+});

@@ -26,7 +26,8 @@ async function provision(call) {
     await call('/v3/auth/enable', {});
 }
 try {
-    docker('run', '-d', '--name', container, '-p', '127.0.0.1::2379', 'gcr.io/etcd-development/etcd:v3.5.17', '/usr/local/bin/etcd',
+    const image = process.env.SCADA_TEST_ETCD_IMAGE || 'gcr.io/etcd-development/etcd:v3.5.17';
+    docker('run', '-d', '--name', container, '-p', '127.0.0.1::2379', '--entrypoint', '/usr/local/bin/etcd', image,
         '--listen-client-urls', 'http://0.0.0.0:2379', '--advertise-client-urls', 'http://127.0.0.1:2379');
     const endpoints = [`http://${docker('port', container, '2379/tcp')}`];
     const anonymous = controlClient({ endpoints, timeoutMs: 1000 });

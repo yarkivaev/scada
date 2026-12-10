@@ -1,6 +1,6 @@
 import { notifyPhaseChange } from '../../persistence/pg/phaseChanges.js';
 import phaseCorrection, { lockPhaseCorrection, phaseCorrectionConflict, recoveredPhaseCorrection } from '../../persistence/pg/phaseCorrection.js';
-import applyTimelineReplica from '../../persistence/pg/timelineReplica.js';
+import applyReplicaTimeline from './applyReplicaTimeline.js';
 import { compactHistoryReplicaCorrection, enableHistoryReplicaCapture, historyReplicaProtocol } from '../../persistence/pg/historyReplicaOutbox.js';
 import { continuePhaseAnchor, phaseAnchorValid } from './contiguousPhases.js';
 import { decodeSegmentBody } from '../codecs/segmentCodec.js';
@@ -61,25 +61,10 @@ async function applyLive(dispatch, record, client, {phaseAnchors,computedPropert
     },Promise.resolve());
 }
 
-async function applyReplicaSet(client, record, settings) {
-    await lockPhaseCorrection(client);
-    const applied = await record.timelineChanges.reduce(async (prior,change) => {
-        const changed = await prior;
-        return await applyTimelineReplica(client,record.machine,change) || changed;
-    },Promise.resolve(false));
-    const anchor = settings.phaseAnchors?.get(record.machine);
-    if (anchor && !await phaseAnchorValid(client,record.machine,anchor)) { throw phaseCorrectionConflict(); }
-    if (applied) { await notifyPhaseChange(client,record.machine); }
-    return applied;
-}
-
 async function applyReplicaChange(dispatch, record, client, settings) {
-    if (record.timelineChange) {
-        const applied = await applyTimelineReplica(client,record.machine,record.timelineChange);
-        if (applied && record.timelineChange.row === null) { await notifyPhaseChange(client,record.machine); }
-        return applied;
+    if (record.timelineChange || record.timelineChanges) {
+        return applyReplicaTimeline(client,record,settings);
     }
-    if (record.timelineChanges) { return applyReplicaSet(client,record,settings); }
     await applyLive(dispatch, record, client, settings);
     return true;
 }
@@ -131,8 +116,11 @@ async function applyProcessor(dispatch,record,client,settings) {
     const recovery = await captureProcessorOutput(client,record,settings,() => {
         return record.recoveredJoin || record.recoveredTail ? applyRecovered(dispatch,record,client,settings) : applyLive(dispatch,record,client,settings);
     });
-    if (recovery && settings.processorReplica) {
-        await compactHistoryReplicaCorrection(client,recovery,record.processorOutput.outputId);
+    if (settings.processorReplica) {
+        const observed = record.type === 'segment' && record.kind === 'phase' && record.duration > 0 &&
+            !record.recoveredJoin && !record.recoveredTail;
+        const covered = recovery ?? (observed && {machine:record.machine,expected:[],pieces:[record],observedSingle:true});
+        if (covered) { await compactHistoryReplicaCorrection(client,covered,record.processorOutput.outputId); }
     }
     if (record.type === 'phase-correction') {
         if (settings.processorReplica) { await compactHistoryReplicaCorrection(client,record,record.processorOutput.outputId); }
@@ -198,7 +186,8 @@ export default function fencedSegments(pool, dispatch, settings) {
             accept,
             async acceptMany(records,client) {
                 if (!records.some(protectedRecord)) { return dispatch.acceptMany(records,client); }
-                if (client && records.some(record => { return record.type === 'phase-correction' || record.type === 'timeline-correction' || record.recoveredJoin || record.recoveredTail; })) {
+                if (client && records.some(record => { return record.phaseCoverage || record.type === 'phase-correction' ||
+                    record.type === 'timeline-correction' || record.recoveredJoin || record.recoveredTail; })) {
                     const machines = [...new Set(records.map(record => { return record.machine; }))].sort();
                     // Take the table lock before a write in the packet to avoid competing lock upgrades.
                     await machines.reduce((previous,machine) => {

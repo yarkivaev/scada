@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import amqp from 'amqplib';
+import { controlClient } from '../../src/application/control/index.js';
+import { etcdSegmentStore, segmentAuthority } from '../../src/application/segmentState/index.js';
+
+const machine = 'fixture-furnace';
+const input = `scada.classify.${machine}`;
+const output = 'scada.checkpoint-handoff.output';
+const decisions = 'scada.checkpoint-handoff.decisions';
+const route = 'fixture.power';
+const start = 1720000000000;
+const token = process.env.SCADA_EDGE_CHECKPOINT_TEST_TOKEN;
+const gateway = process.env.SCADA_EDGE_CHECKPOINT_TEST_URL;
+const target = process.env.SCADA_EDGE_CHECKPOINT_TEST_TARGET;
+const addresses = new URL(process.env.SEGMENT_STATE_TEST_AMQP_URL);
+const username = decodeURIComponent(addresses.username);
+const password = decodeURIComponent(addresses.password);
+const phaseTarget = 'fixture/native-phase';
+const stateCall = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
+const store = etcdSegmentStore(stateCall, { prefix: '/fixture/checkpoint/state', ttl: 120 });
+const authority = segmentAuthority(store);
+
+async function until(check, message) {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        const result = await check();
+        if (result) { return result; }
+        // eslint-disable-next-line no-await-in-loop
+        await pause(200);
+    }
+    throw new Error(message);
+}
+
+async function appoint(generation) {
+    const response = await fetch(`${gateway}/fixture/owner`, { method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ generation }) });
+    assert.equal(response.status, 204);
+}
+
+function classifierConfig() {
+    return {
+        mqtt: { host: '127.0.0.1', port: 1883, 'client-id': 'supervisor-checkpoint-handoff' },
+        rabbitmq: { address: { host: '127.0.0.1', port: Number(process.env.SCADA_HISTORY_TEST_STOMP_PORT) },
+            vhost: '/', credentials: { login: username, passcode: password },
+            destinations: { 'user-decisions': `/amq/queue/${decisions}` } },
+        health: { port: 0 }, routing: { aliases: { [machine]: [{ topic: 'fixture/power', metric: 'power' }] } },
+        machines: [{ id: machine, window: 15, segments: [
+            { name: 'hot', condition: { above: { param: 'power', threshold: 10 } } },
+            { name: 'idle', condition: { below: { param: 'power', threshold: 10 } } }
+        ] }]
+    };
+}
+
+async function startWorker(config, generation) {
+    await appoint(generation);
+    const env = { ...process.env, CLASSIFY_GROUP: machine,
+        SUPERVISOR_SEGMENT_COMMAND_DESTINATION: `/amq/queue/${output}`,
+        SCADA_BROKER_CHECKPOINT_URL: gateway, SCADA_BROKER_CHECKPOINT_TOKEN: token,
+        SCADA_BROKER_CHECKPOINT_TARGET: target, SCADA_BROKER_CHECKPOINT_GENERATION: String(generation) };
+    delete env.SUPERVISOR_LEASE_URL;
+    delete env.SUPERVISOR_LEASE_URL_HELD;
+    const child = spawn('java', ['-Xmx384m', '-XX:ActiveProcessorCount=2', '-jar', resolve(process.argv[2]), config],
+        { env, stdio: ['ignore', 'inherit', 'inherit'] });
+    await once(child, 'spawn');
+    return child;
+}
+
+async function stopWorker(child, signal) {
+    if (child?.exitCode === null && child.signalCode === null) {
+        const done = once(child, 'exit');
+        child.kill(signal);
+        await done;
+    }
+}
+
+async function send(channel, id, time, value) {
+    channel.sendToQueue(input, Buffer.from(JSON.stringify({ eventId: id, ts: time, value })),
+        { persistent: true, messageId: id, headers: { 'scada-route': route } });
+    await channel.waitForConfirms();
+}
+
+async function collect(channel, match) {
+    const observed = [];
+    try {
+        return await until(async () => {
+            const message = await channel.get(output);
+            if (!message) { return null; }
+            channel.ack(message);
+            const row = JSON.parse(message.content.toString());
+            observed.push({ type: row.type, name: row.name, start: row.start, end: row.end,
+                generation: row.processorOutput?.generation, pieces: row.pieces?.length });
+            return match(row) ? row : null;
+        }, 'Supervisor emitted no matching checkpoint handoff phase');
+    } catch (error) {
+        throw new Error(`Supervisor output observed while waiting: ${JSON.stringify(observed)}`, { cause: error });
+    }
+}
+
+async function acknowledged(count) {
+    const url = `http://127.0.0.1:${process.env.EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT}/api/queues/%2F/${input}`;
+    const auth = Buffer.from(`${username}:${password}`).toString('base64');
+    const response = await fetch(url, { headers: { Authorization: `Basic ${auth}` } });
+    assert.ok(response.ok);
+    const queue = await response.json();
+    return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.message_stats?.ack >= count;
+}
+
+async function publishedEvidence(row) {
+    const { outputId, generation } = row.processorOutput;
+    const key = Buffer.from(`/fixture/checkpoint/outputs/${outputId}`).toString('base64');
+    const { kvs: [record] } = await stateCall('/v3/kv/range', { key });
+    const evidence = JSON.parse(Buffer.from(record.value, 'base64').toString());
+    assert.equal(evidence.generation, generation);
+    return evidence;
+}
+
+async function applyPublished(row, writer, position, segmentId) {
+    const evidence = await publishedEvidence(row);
+    const segment = { start: row.start, end: row.duration === 0 ? null : row.end, state: row.name,
+        ...(segmentId && { segmentId, expectedRevision: 1 }) };
+    const command = { targetId: phaseTarget, commandId: `processor:${row.processorOutput.outputId}`, expectedRevision: position,
+        sourceRevisions: [evidence.producerRevision], segments: [segment] };
+    const receipt = await authority.commit(command, { writer });
+    assert.deepEqual(await authority.commit(command, { writer }), receipt);
+    return receipt.segmentIds[0];
+}
+
+const scratch = await mkdtemp(join(tmpdir(), 'supervisor-handoff-'));
+const broker = await amqp.connect(addresses.href);
+const channel = await broker.createConfirmChannel();
+let first;
+let second;
+let writer;
+try {
+    await Promise.all([input, output, decisions].map(queue => {
+        return channel.assertQueue(queue, { durable: true, ...(queue === input && { arguments: { 'x-single-active-consumer': true } }) });
+    }));
+    const config = join(scratch, 'application.json');
+    await writeFile(config, JSON.stringify(classifierConfig()), { mode: 0o600 });
+    first = await startWorker(config, 3);
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Initial worker did not subscribe');
+    await send(channel, 'opening', start, 42);
+    const opened = await collect(channel, row => { return row.name === 'hot' && row.duration === 0; });
+    assert.equal(opened.start, start);
+    assert.equal(opened.processorOutput.generation, 3);
+    writer = await store.claimTarget(phaseTarget);
+    const segmentId = await applyPublished(opened, writer, 0);
+    await send(channel, 'still-open', start + 2000, 43);
+    await until(() => { return acknowledged(2); }, 'The first Supervisor did not ACK the open phase observations');
+    await stopWorker(first, 'SIGKILL');
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 0; }, 'Stopped worker is still subscribed');
+    second = await startWorker(config, 4);
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Successor did not subscribe');
+    await send(channel, 'opening', start, 42);
+    await send(channel, 'continued', start + 3000, 44);
+    await until(() => { return acknowledged(4); }, 'The successor did not ACK the replay and continuation');
+    const continued = await collect(channel, row => {
+        return row.name === 'hot' && row.duration === 0 && row.processorOutput?.generation === 4;
+    });
+    assert.equal(continued.start, start);
+    await send(channel, 'closing', start + 4000, 0);
+    await send(channel, 'idle', start + 5000, 0);
+    await until(() => { return acknowledged(6); }, 'The successor did not ACK the transition to idle');
+    const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
+    assert.equal(closed.start, start);
+    assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000, 'closure falls between the last hot and first idle sample');
+    assert.equal(closed.processorOutput.generation, 4);
+    assert.equal(await applyPublished(closed, writer, 1, segmentId), segmentId);
+    const idle = await collect(channel, row => { return row.name === 'idle' && row.duration === 0; });
+    assert.equal(idle.start, start + 4000);
+    assert.deepEqual((await publishedEvidence(idle)).predecessor, { state: 'hot', start, end: closed.end });
+    const idleId = await applyPublished(idle, writer, 2);
+    assert.notEqual(idleId, segmentId);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 3);
+    assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
+    process.stdout.write('Supervisor generation 4 resumed generation 3’s acknowledged open phase from edge etcd\n');
+} finally {
+    await Promise.all([stopWorker(first, 'SIGKILL'), stopWorker(second, 'SIGKILL')]);
+    if (writer) { await store.release(writer); }
+    await broker.close();
+    await rm(scratch, { recursive: true, force: true });
+}
