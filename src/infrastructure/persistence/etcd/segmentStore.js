@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
+import segmentTargetSnapshot from './segmentTargetSnapshot.js';
 
 const emptyHead = Object.freeze({ revision: 0, checkpoint: null });
 
@@ -151,6 +152,7 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         renewMarkup(token) { return elect(call, markupKey, ttl, token); },
         release(token) { return call('/v3/lease/revoke', { ID: token.lease }); },
         async readTarget(id) { return await get(`${target(id)}/head`) ?? emptyHead; },
+        readSnapshot(id,{limit}) { return segmentTargetSnapshot(call,target(id),limit); },
         readSegment(id, key) { return get(segment(target(id), key)); },
         readChange(id, position) { return get(journal(target(id), position)); },
         async publishedPosition(id) { return await get(`${target(id)}/published`) ?? 0; },

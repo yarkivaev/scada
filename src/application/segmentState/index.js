@@ -15,6 +15,7 @@ export { default as segmentHistoricalRuntime } from './segmentHistoricalRuntime.
 export { historicalAdmissionRoutes, historicalHttpClient, historicalProposalRoutes } from '../../infrastructure/http/edge/segmentHistoricalHttp.js';
 export { default as relaySegmentJournal } from './relaySegmentJournal.js';
 export { default as recoverArchiveGap } from './recoverArchiveGap.js';
+export { exportSegmentSnapshot, verifySegmentSnapshot } from './segmentSnapshot.js';
 export { default as projectSegmentMarkup } from './projectSegmentMarkup.js';
 export { default as canonicalTimelineRead } from './canonicalTimelineRead.js';
 export { default as canonicalTimelineWrite } from './canonicalTimelineWrite.js';

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import amqplib from 'amqplib';
 import pg from 'pg';
 import { controlClient } from '../../src/application/control/index.js';
 import {
-    canonicalTimelineRead, canonicalTimelineWrite, etcdHistoricalJobs, etcdSegmentStore, lateObservationDispatch,
-    lateObservationSource, segmentArchiveAmqp, segmentAuthority, segmentHistoricalRuntime, segmentJournalAmqp, segmentStateArchive
+    canonicalTimelineRead, canonicalTimelineWrite, etcdHistoricalJobs, etcdSegmentStore, exportSegmentSnapshot, lateObservationDispatch,
+    lateObservationSource, recoverArchiveGap, segmentArchiveAmqp, segmentAuthority, segmentHistoricalRuntime, segmentJournalAmqp, segmentStateArchive
 } from '../../src/application/segmentState/index.js';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -107,6 +107,46 @@ async function historicalRoundTrip(writer, segmentId) {
     }
 }
 
+async function snapshotAfterRetention(markup) {
+    const snapshotTarget = 'kiln/snapshot';
+    const writer = await store.claimTarget(snapshotTarget);
+    const {publicKey,privateKey} = generateKeyPairSync('ed25519');
+    const sourceId = 'isolated-edge-quorum';
+    function apply(commandId,expectedRevision,changes) {
+        return authority.commit({targetId:snapshotTarget,commandId,expectedRevision,...changes},{writer,markup});
+    }
+    try {
+        const {segmentIds:[old]} = await apply('initial',0,{segments:[{start:1000,end:3000,state:'off'}]});
+        await archive.receive(await store.readChange(snapshotTarget,1));
+        const {annotationIds:[annotationId]} = await apply('reason',1,{markup:[{
+            segmentId:old,expectedSegmentRevision:1,start:1200,end:2000,value:'maintenance'
+        }]});
+        await apply('remove-reason',2,{markup:[{
+            annotationId,expectedRevision:1,segmentId:old,expectedSegmentRevision:1,start:1200,end:2000,value:null
+        }]});
+        const {segmentIds:[successor]} = await apply('replace',3,{retire:[{segmentId:old,expectedRevision:1}],
+            segments:[{start:700,end:null,state:'off',predecessorIds:[old]}]});
+        const snapshot = await exportSegmentSnapshot({store,sourceId,privateKey})(snapshotTarget);
+        await apply('close',4,{segments:[{segmentId:successor,expectedRevision:1,start:700,end:3500,state:'off'}]});
+        await archive.receive(await store.readChange(snapshotTarget,5));
+        const delayed = await store.readChange(snapshotTarget,3);
+        const journal = `/${root}/targets/${encodeURIComponent(snapshotTarget)}/journal/`;
+        const deleted = [2,3,4].map(position => {
+            return {request_delete_range:{key:Buffer.from(`${journal}${String(position).padStart(16,'0')}`).toString('base64')}};
+        });
+        await call('/v3/kv/txn',{compare:[],success:deleted,failure:[]});
+        const recover = recoverArchiveGap({archive,readChange:store.readChange});
+        assert.deepEqual(await recover(snapshotTarget,5),{status:'snapshot-required',position:1,missingPosition:2});
+        assert.deepEqual(await archive.installSnapshot(snapshot,{sourceId,targetId:snapshotTarget,publicKey,minimumPosition:4}),
+            {status:'installed',position:5});
+        assert.deepEqual(await archive.receive(delayed),{position:5,duplicate:true});
+        assert.equal((await archive.readSegment(snapshotTarget,old)).retired,true);
+        assert.equal((await archive.readSegment(snapshotTarget,successor)).end,3500);
+        const {rows} = await pool.query('SELECT document FROM segment_state_archive_markup WHERE target_id=$1',[snapshotTarget]);
+        assert.equal(rows[0].document.annotationId,annotationId);
+        assert.equal(rows[0].document.value,null);
+    } finally { await store.release(writer); }
+}
 
 try {
     const channel = await broker.createChannel();
@@ -167,6 +207,7 @@ try {
     const revised = await timeline.rowById(segmentId);
     assert.equal(revised.start_time.getTime(), 400);
     assert.equal(revised.markup[0].value, 'inspection');
+    await snapshotAfterRetention(markup);
     process.stdout.write('canonical segment creation, markup, failover, duplicate/out-of-order delivery and stable archive ID passed\n');
 } finally {
     try { await Promise.all([sender.stop(), receiver.stop()]); }

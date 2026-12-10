@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { GenericContainer, Wait } from 'testcontainers';
@@ -33,6 +33,7 @@ describe('fenced segment recipient on Postgres', function() {
                 'V0015__segment_write_receipts.sql','V0016__timeline_replica_positions.sql','V0019__timeline_replica_coverage.sql',
                 'V0020__segment_state_archive.sql','V0021__segment_state_archive_inbox.sql',
                 'V0022__segment_state_archive_projection_error.sql',
+                'V0023__segment_state_archive_snapshot.sql',
                 'E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
                 'E0009__history_continuation.sql','E0019__segment_write_fence.sql',
                 'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql',
@@ -151,6 +152,37 @@ describe('fenced segment recipient on Postgres', function() {
         await assert.rejects(restarted.receive({...third,position:4}),{code:'ARCHIVE_EVENT_CONFLICT'});
         const pending = await pool.query('SELECT position FROM segment_state_archive_inbox WHERE target_id=$1',[targetId]);
         assert.deepEqual(pending.rows,[]);
+    });
+
+    it('installs a certified complete target over missing journal positions and applies the retained successor',async function() {
+        const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const {exportSegmentSnapshot} = await import('../../src/application/segmentState/segmentSnapshot.js');
+        const archive = segmentStateArchive(pool);
+        const {privateKey,publicKey} = generateKeyPairSync('ed25519');
+        const targetId = randomUUID();
+        const sourceId = 'trusted-edge';
+        const archived = {segmentId:randomUUID(),revision:1,start:1000,end:3000,state:'off',retired:false,predecessorIds:[]};
+        const saved = {...archived,revision:2,retired:true};
+        const next = {segmentId:randomUUID(),revision:1,start:2000,end:null,state:'off',retired:false,predecessorIds:[saved.segmentId]};
+        const deletion = {annotationId:randomUUID(),segmentId:saved.segmentId,revision:2,start:1000,end:2000,value:null};
+        const first = {targetId,position:1,commandId:'before-gap',segments:[archived],markup:[]};
+        const following = {targetId,position:6,commandId:'after-snapshot',segments:[{...next,revision:2,end:4000}],markup:[]};
+        await archive.receive(first);
+        assert.deepEqual(await archive.receive(following),{position:1,duplicate:false});
+        const store = {readSnapshot() { return {position:5,segments:[saved,next],markup:[deletion]}; }};
+        const snapshot = await exportSegmentSnapshot({store,sourceId,privateKey})(targetId);
+        assert.deepEqual(await archive.installSnapshot(snapshot,{targetId,sourceId,publicKey,minimumPosition:4}),{status:'installed',position:6});
+        assert.deepEqual(await archive.installSnapshot(snapshot,{targetId,sourceId,publicKey,minimumPosition:4}),{status:'stale',position:6});
+        assert.deepEqual(await archive.readSegment(targetId,archived.segmentId),saved);
+        assert.deepEqual(await archive.readSegment(targetId,next.segmentId),following.segments[0]);
+        const notes = await pool.query('SELECT document FROM segment_state_archive_markup WHERE target_id=$1',[targetId]);
+        assert.deepEqual(notes.rows,[{document:deletion}]);
+        assert.deepEqual(await archive.receive({...first,position:3,commandId:'retained-replay'}),{position:6,duplicate:true});
+        await assert.rejects(archive.receive({...first,commandId:'changed-known-receipt'}),{code:'ARCHIVE_EVENT_CONFLICT'});
+        const incomplete = {readSnapshot() { return {position:7,segments:[],markup:[]}; }};
+        const lost = await exportSegmentSnapshot({store:incomplete,sourceId,privateKey})(targetId);
+        await assert.rejects(archive.installSnapshot(lost,{targetId,sourceId,publicKey,minimumPosition:7}),{code:'SNAPSHOT_IDENTITY_LOST'});
+        assert.equal(await archive.position(targetId),6);
     });
 
     it('commits the valid archive prefix and durably blocks on an impossible buffered projection', async function() {

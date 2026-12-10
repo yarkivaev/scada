@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
 import segmentArchiveTimeline from './segmentArchiveTimeline.js';
+import segmentArchiveSnapshot from './segmentArchiveSnapshot.js';
+import segmentArchiveTransaction, { lockArchiveTarget } from './segmentArchiveTransaction.js';
 
 const id = z.string().min(1);
 const timestamp = z.number().int();
@@ -20,18 +22,10 @@ function archiveError(code,message) {
     return Object.assign(new Error(message),{code});
 }
 
-async function lockCursor(client,targetId) {
-    await client.query(`INSERT INTO segment_state_archive_cursors(target_id,position) VALUES($1,0)
-        ON CONFLICT (target_id) DO NOTHING`,[targetId]);
-    const {rows:[cursor]} = await client.query(`SELECT position FROM segment_state_archive_cursors
-        WHERE target_id=$1 FOR UPDATE`,[targetId]);
-    return Number(cursor.position);
-}
-
-async function verifyReplay(client,{targetId,position},fingerprint) {
+async function verifyReplay(client,{targetId,position},fingerprint,snapshotPosition) {
     const {rows:[prior]} = await client.query(`SELECT fingerprint FROM segment_state_archive_journal
         WHERE target_id=$1 AND position=$2`,[targetId,position]);
-    if (prior?.fingerprint !== fingerprint) {
+    if ((prior || position > snapshotPosition) && prior?.fingerprint !== fingerprint) {
         throw archiveError('ARCHIVE_EVENT_CONFLICT','Canonical event differs from the stored journal entry');
     }
 }
@@ -130,9 +124,9 @@ async function projectDeliveries(client,event,fingerprint,buffered) {
 
 async function acceptDelivery(client,event,fingerprint,strict) {
     const {targetId,position} = event;
-    const current = await lockCursor(client,targetId);
+    const {position:current,snapshotPosition} = await lockArchiveTarget(client,targetId);
     if (position <= current) {
-        await verifyReplay(client,event,fingerprint);
+        await verifyReplay(client,event,fingerprint,snapshotPosition);
         return {position:current,duplicate:true,applied:false};
     }
     if (strict && position !== current + 1) {
@@ -145,20 +139,10 @@ async function acceptDelivery(client,event,fingerprint,strict) {
     return {...progress,duplicate,applied:progress.position >= position};
 }
 
-async function recordDelivery(pool,input,strict) {
+function recordDelivery(pool,input,strict) {
     const event = committedEvent.parse(input);
     const fingerprint = jsonDigest(event);
-    const client = await pool.connect();
-    let connectionError;
-    try {
-        await client.query('BEGIN');
-        const result = await acceptDelivery(client,event,fingerprint,strict);
-        await client.query('COMMIT');
-        return result;
-    } catch (error) {
-        await client.query('ROLLBACK').catch(rollbackError => { connectionError = rollbackError; });
-        throw error;
-    } finally { client.release(connectionError); }
+    return segmentArchiveTransaction(pool,client => { return acceptDelivery(client,event,fingerprint,strict); });
 }
 
 async function readContext(pool,targetId,{from,to}) {
@@ -188,6 +172,9 @@ export default function segmentStateArchive(pool) {
         async receive(input) {
             const {position,duplicate,blocked} = await recordDelivery(pool,input,false);
             return {position,duplicate,...(blocked && {blocked})};
+        },
+        installSnapshot(input,trust) {
+            return segmentArchiveSnapshot(pool,input,trust,{writeSegments,writeMarkup,projectDeliveries});
         },
         async readSegment(targetId,segmentId) {
             const {rows:[segment]} = await pool.query(`SELECT document FROM segment_state_archive_segments

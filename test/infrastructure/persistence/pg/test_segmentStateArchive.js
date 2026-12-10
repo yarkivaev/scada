@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 
-function archiveConnection({position = 0,journal = null,buffered = [],projectionError} = {}) {
+function archiveConnection({position = 0,snapshotPosition = 0,journal = null,buffered = [],projectionError} = {}) {
     const queries = [];
     const query = async (sql, parameters) => {
         queries.push({sql,parameters});
-        if (sql.startsWith('SELECT position')) { return {rows:[{position:String(position)}]}; }
+        if (sql.startsWith('SELECT position')) { return {rows:[{position:String(position),snapshot_position:String(snapshotPosition)}]}; }
         if (sql.startsWith('SELECT fingerprint')) { return {rows:journal ? [{fingerprint:journal}] : []}; }
         if (sql.startsWith('SELECT event,fingerprint')) { return {rows:buffered}; }
         if (sql.startsWith('INSERT INTO segment_state_archive_markup') && projectionError) { throw projectionError; }
@@ -88,5 +89,27 @@ describe('canonical PostgreSQL segment archive', function() {
         await assert.rejects(segmentStateArchive(pool).receive(first),thrown => { return thrown === error; });
         assert.equal(queries.some(({sql}) => { return sql.startsWith('UPDATE segment_state_archive_inbox'); }),false);
         assert.equal(queries.at(-1).sql,'ROLLBACK');
+    });
+
+    it('only acknowledges unknown prior journal positions covered by a trusted installed snapshot',async function() {
+        const {default:segmentStateArchive} = await import('../../../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(archiveConnection({position:7,snapshotPosition:6}).pool);
+        const event = {targetId:'line-1',position:6,commandId:'old',segments:[],markup:[]};
+        assert.deepEqual(await archive.receive(event),{position:7,duplicate:true});
+        await assert.rejects(archive.receive({...event,position:7}),{code:'ARCHIVE_EVENT_CONFLICT'});
+    });
+
+    it('checks the expected source key before opening an archive write transaction',async function() {
+        const {default:segmentStateArchive} = await import('../../../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const {exportSegmentSnapshot} = await import('../../../../src/application/segmentState/segmentSnapshot.js');
+        const {privateKey} = generateKeyPairSync('ed25519');
+        const {publicKey} = generateKeyPairSync('ed25519');
+        const capture = exportSegmentSnapshot({sourceId:'site-1',privateKey,store:{readSnapshot() {
+            return {position:6,segments:[],markup:[]};
+        }}});
+        const snapshot = await capture('line-1');
+        const archive = segmentStateArchive({connect() { assert.fail('an untrusted snapshot never opens an archive transaction'); }});
+        await assert.rejects(archive.installSnapshot(snapshot,{sourceId:'site-1',targetId:'line-1',publicKey,minimumPosition:5}),
+            {code:'SNAPSHOT_UNTRUSTED'});
     });
 });
