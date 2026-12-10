@@ -48,7 +48,7 @@ wait_for docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U "$PGUSER" 
 wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q ping
 docker exec "$rabbitmq_container" rabbitmq-plugins enable rabbitmq_stomp
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
-    V0020__segment_state_archive V0021__segment_state_archive_inbox \
+    V0020__segment_state_archive V0021__segment_state_archive_inbox V0022__segment_state_archive_projection_error \
     E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input \
     E0031__classifier_observation_journal; do
     docker exec -i "$postgres_container" psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d scada_test < "db/migrations/$migration.sql"

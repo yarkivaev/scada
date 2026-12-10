@@ -73,4 +73,17 @@ describe('canonical archive gap recovery', () => {
         }});
         assert.deepEqual(await recover(targetId, 42), { status: 'caught-up', position: 42 });
     });
+
+    it('reports a blocked projection at the durable cursor without replaying past it', async () => {
+        const blocked = { position: 41, code: 'PROJECTION_REFERENCE' };
+        const archive = {
+            async position() { return 40; },
+            async receive(event) {
+                assert.equal(event.position, 41);
+                return { position: 40, blocked };
+            }
+        };
+        const recover = recoverArchiveGap({ archive, async readChange(id, position) { return { targetId: id, position }; } });
+        assert.deepEqual(await recover(targetId, 42), { status: 'projection-blocked', position: 40, blocked });
+    });
 });

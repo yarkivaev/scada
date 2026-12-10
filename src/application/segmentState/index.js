@@ -1,4 +1,5 @@
 export { default as segmentAuthority } from './segmentAuthority.js';
+export { default as targetLeadership } from './targetLeadership.js';
 export { default as openIsolatedSegmentState } from './openIsolatedSegmentState.js';
 export { default as etcdSegmentStore } from '../../infrastructure/persistence/etcd/segmentStore.js';
 export { default as etcdHistoricalJobs } from '../../infrastructure/persistence/etcd/historicalJobs.js';
@@ -9,5 +10,7 @@ export { default as segmentCommandStomp, segmentCommandProtocol } from '../../in
 export { default as legacyIdentity } from './legacyIdentity.js';
 export { centralHistoricalWork, edgeHistoricalWork } from './historicalWork.js';
 export { centralHistoricalWorker, edgeHistoricalWorker } from './historicalWorker.js';
+export { historicalAdmissionRoutes, historicalHttpClient, historicalProposalRoutes } from '../../infrastructure/http/edge/segmentHistoricalHttp.js';
 export { default as relaySegmentJournal } from './relaySegmentJournal.js';
 export { default as recoverArchiveGap } from './recoverArchiveGap.js';
+export { default as projectSegmentMarkup } from './projectSegmentMarkup.js';

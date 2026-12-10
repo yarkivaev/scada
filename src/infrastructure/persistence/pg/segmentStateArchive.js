@@ -41,13 +41,13 @@ async function storeDelivery(client,event,fingerprint) {
         SELECT $1,$2,$3,$4,$5::jsonb WHERE NOT EXISTS (
             SELECT FROM segment_state_archive_journal WHERE target_id=$1 AND command_id=$3
         ) ON CONFLICT DO NOTHING`,[targetId,position,commandId,fingerprint,JSON.stringify(event)]);
-    if (rowCount === 1) { return false; }
-    const {rows:[pending]} = await client.query(`SELECT fingerprint FROM segment_state_archive_inbox
+    if (rowCount === 1) { return null; }
+    const {rows:[pending]} = await client.query(`SELECT fingerprint,projection_error FROM segment_state_archive_inbox
         WHERE target_id=$1 AND position=$2`,[targetId,position]);
     if (pending?.fingerprint !== fingerprint) {
         throw archiveError('ARCHIVE_EVENT_CONFLICT','Canonical delivery conflicts with an accepted event');
     }
-    return true;
+    return pending;
 }
 
 async function journalEvent(client,event,fingerprint) {
@@ -77,27 +77,54 @@ async function writeMarkup(client,targetId,markup) {
 }
 
 async function applyEvent(client,event,fingerprint) {
-    const {targetId,position,segments,markup} = event;
+    const {targetId,segments,markup} = event;
     await journalEvent(client,event,fingerprint);
     await writeSegments(client,targetId,segments);
     await writeMarkup(client,targetId,markup);
-    return position;
 }
 
-async function projectDeliveries(client,event,fingerprint) {
+function projectionDiagnostic(error) {
+    if (error.code === '23503' && error.table === 'segment_state_archive_markup') { return 'ARCHIVE_MARKUP_SEGMENT_MISSING'; }
+    if (error.code === '23514' && error.table === 'segment_state_archive_segments') { return 'ARCHIVE_SEGMENT_RANGE_INVALID'; }
+    return null;
+}
+
+async function projectBufferedDelivery(client,{event,fingerprint,projection_error:existingDiagnostic}) {
+    if (existingDiagnostic) { return existingDiagnostic; }
+    await client.query('SAVEPOINT buffered_archive_delivery');
+    let diagnostic = null;
+    try { await applyEvent(client,event,fingerprint); }
+    catch (error) {
+        diagnostic = projectionDiagnostic(error);
+        if (!diagnostic) { throw error; }
+        await client.query('ROLLBACK TO SAVEPOINT buffered_archive_delivery');
+        await client.query('UPDATE segment_state_archive_inbox SET projection_error=$3 WHERE target_id=$1 AND position=$2',
+            [event.targetId,event.position,diagnostic]);
+    }
+    await client.query('RELEASE SAVEPOINT buffered_archive_delivery');
+    return diagnostic;
+}
+
+async function projectDeliveries(client,event,fingerprint,buffered) {
     const {targetId,position} = event;
+    const firstError = buffered && await projectBufferedDelivery(client,{event,...buffered});
+    if (firstError) { return {position:position-1,blocked:{position,code:firstError}}; }
+    if (!buffered) { await applyEvent(client,event,fingerprint); }
     // After the first missing position, every later position exceeds its consecutive ordinal.
-    const {rows} = await client.query(`SELECT event,fingerprint FROM (
-        SELECT position,event,fingerprint,row_number() OVER (ORDER BY position) AS ordinal
+    const {rows} = await client.query(`SELECT event,fingerprint,projection_error FROM (
+        SELECT position,event,fingerprint,projection_error,row_number() OVER (ORDER BY position) AS ordinal
         FROM segment_state_archive_inbox WHERE target_id=$1 AND position > $2
     ) pending WHERE position=$2::bigint + ordinal ORDER BY position`,[targetId,position]);
-    const applied = await rows.reduce(async (prior,delivery) => {
-        await prior;
-        return applyEvent(client,delivery.event,delivery.fingerprint);
-    },applyEvent(client,event,fingerprint));
-    await client.query('UPDATE segment_state_archive_cursors SET position=$2 WHERE target_id=$1',[targetId,applied]);
-    await client.query('DELETE FROM segment_state_archive_inbox WHERE target_id=$1 AND position <= $2',[targetId,applied]);
-    return applied;
+    const progress = await rows.reduce(async (prior,delivery) => {
+        const state = await prior;
+        if (state.blocked) { return state; }
+        const code = await projectBufferedDelivery(client,delivery);
+        const next = delivery.event.position;
+        return code ? {...state,blocked:{position:next,code}} : {position:next};
+    },Promise.resolve({position}));
+    await client.query('UPDATE segment_state_archive_cursors SET position=$2 WHERE target_id=$1',[targetId,progress.position]);
+    await client.query('DELETE FROM segment_state_archive_inbox WHERE target_id=$1 AND position <= $2',[targetId,progress.position]);
+    return progress;
 }
 
 async function acceptDelivery(client,event,fingerprint,strict) {
@@ -110,9 +137,11 @@ async function acceptDelivery(client,event,fingerprint,strict) {
     if (strict && position !== current + 1) {
         throw archiveError('ARCHIVE_POSITION_GAP',`Expected canonical position ${current + 1}, received ${position}`);
     }
-    const duplicate = await storeDelivery(client,event,fingerprint);
+    const buffered = await storeDelivery(client,event,fingerprint);
+    const duplicate = Boolean(buffered);
     if (position !== current + 1) { return {position:current,duplicate,applied:false}; }
-    return {position:await projectDeliveries(client,event,fingerprint),duplicate,applied:true};
+    const progress = await projectDeliveries(client,event,fingerprint,buffered);
+    return {...progress,duplicate,applied:progress.position >= position};
 }
 
 async function recordDelivery(pool,input,strict) {
@@ -154,9 +183,10 @@ export default function segmentStateArchive(pool) {
             const {applied} = await recordDelivery(pool,input,true);
             return applied;
         },
+        /** Reports a buffered position that requires reconciliation with its immutable event retained. */
         async receive(input) {
-            const {position,duplicate} = await recordDelivery(pool,input,false);
-            return {position,duplicate};
+            const {position,duplicate,blocked} = await recordDelivery(pool,input,false);
+            return {position,duplicate,...(blocked && {blocked})};
         },
         async readSegment(targetId,segmentId) {
             const {rows:[segment]} = await pool.query(`SELECT document FROM segment_state_archive_segments

@@ -12,13 +12,17 @@ async function recoverPosition({ archive, readChange }, targetId, position, sign
     const event = await readChange(targetId, position, { signal });
     signal?.throwIfAborted();
     if (event === null || event === undefined) {
-        return checkPosition(await archive.position(targetId), position - 1);
+        return { position: checkPosition(await archive.position(targetId), position - 1) };
     }
     if (event.targetId !== targetId || event.position !== position) {
         throw commandError('JOURNAL_SEQUENCE_MISMATCH', 'The retained journal returned a different target or position');
     }
     const applied = await archive.receive(event);
-    return checkPosition(applied?.position, position);
+    const cursor = checkPosition(applied?.position, applied?.blocked ? position - 1 : position);
+    if (applied.blocked && applied.blocked.position !== cursor + 1) {
+        throw commandError('ARCHIVE_CURSOR_INVALID', 'The blocked event must immediately follow the archive cursor');
+    }
+    return { position: cursor, blocked: applied.blocked };
 }
 
 /** Replay retained positions independently of broker publishing. An absent event requires snapshot recovery. */
@@ -35,7 +39,9 @@ export default function recoverArchiveGap(ports) {
             const next = position + 1;
             // Each replay begins at the position the archive has durably applied.
             // eslint-disable-next-line no-await-in-loop
-            position = await recoverPosition(ports, targetId, next, signal);
+            const result = await recoverPosition(ports, targetId, next, signal);
+            ({ position } = result);
+            if (result.blocked) { return { status: 'projection-blocked', position, blocked: result.blocked }; }
             if (position < next) { return { status: 'snapshot-required', position, missingPosition: next }; }
         }
         return { status: position >= through ? 'caught-up' : 'more', position };

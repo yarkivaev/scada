@@ -30,6 +30,7 @@ describe('fenced segment recipient on Postgres', function() {
                 'V0008__segments_updated_at.sql','V0013__contiguous_phase_inbox.sql',
                 'V0015__segment_write_receipts.sql','V0016__timeline_replica_positions.sql','V0019__timeline_replica_coverage.sql',
                 'V0020__segment_state_archive.sql','V0021__segment_state_archive_inbox.sql',
+                'V0022__segment_state_archive_projection_error.sql',
                 'E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
                 'E0009__history_continuation.sql','E0019__segment_write_fence.sql',
                 'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql'
@@ -113,6 +114,44 @@ describe('fenced segment recipient on Postgres', function() {
         await assert.rejects(restarted.receive({...third,position:4}),{code:'ARCHIVE_EVENT_CONFLICT'});
         const pending = await pool.query('SELECT position FROM segment_state_archive_inbox WHERE target_id=$1',[targetId]);
         assert.deepEqual(pending.rows,[]);
+    });
+
+    it('commits the valid archive prefix and durably blocks on an impossible buffered projection', async function() {
+        const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(pool);
+        const targetId = randomUUID();
+        const segmentId = randomUUID();
+        const segment = {segmentId,revision:1,start:3000,end:null,state:'stopped',predecessorIds:[],retired:false};
+        const first = {targetId,position:1,commandId:'create',segments:[segment],markup:[]};
+        const invalid = {targetId,position:2,commandId:'annotate',segments:[],markup:[{
+            annotationId:randomUUID(),revision:1,segmentId:randomUUID(),start:3000,end:6000,value:'orphan'
+        }]};
+        const third = {targetId,position:3,commandId:'close',segments:[{...segment,revision:2,end:9000}],markup:[]};
+        await archive.receive(invalid);
+        await archive.receive(third);
+        const blocked = {position:2,code:'ARCHIVE_MARKUP_SEGMENT_MISSING'};
+        assert.deepEqual(await archive.receive(first),{position:1,duplicate:false,blocked});
+        assert.deepEqual(await archive.readSegment(targetId,segmentId),segment);
+        assert.deepEqual(await segmentStateArchive(pool).receive(invalid),{position:1,duplicate:true,blocked});
+        await assert.rejects(archive.receive({...invalid,markup:[]}),{code:'ARCHIVE_EVENT_CONFLICT'});
+        const journal = await pool.query('SELECT position FROM segment_state_archive_journal WHERE target_id=$1',[targetId]);
+        assert.deepEqual(journal.rows,[{position:'1'}]);
+        const pending = await pool.query(`SELECT position,event,projection_error FROM segment_state_archive_inbox
+            WHERE target_id=$1 ORDER BY position`,[targetId]);
+        assert.deepEqual(pending.rows,[{position:'2',event:invalid,projection_error:blocked.code},
+            {position:'3',event:third,projection_error:null}]);
+    });
+
+    it('records a bounded archive diagnostic when a buffered interval violates its range constraint', async function() {
+        const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(pool);
+        const targetId = randomUUID();
+        const first = {targetId,position:1,commandId:'first',segments:[],markup:[]};
+        const reversed = {segmentId:randomUUID(),revision:1,start:3000,end:2000,state:'stopped',predecessorIds:[],retired:false};
+        await archive.receive({...first,position:2,commandId:'invalid-range',segments:[reversed]});
+        assert.deepEqual(await archive.receive(first),{position:1,duplicate:false,
+            blocked:{position:2,code:'ARCHIVE_SEGMENT_RANGE_INVALID'}});
+        assert.equal(await archive.readSegment(targetId,reversed.segmentId),null);
     });
 
     it('commits queued outputs after a lease handover and rejects a superseded generation', async function() {

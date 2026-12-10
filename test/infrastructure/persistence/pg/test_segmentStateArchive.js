@@ -1,15 +1,26 @@
 import assert from 'node:assert/strict';
 
-function archiveConnection({position = 0,journal = null} = {}) {
+function archiveConnection({position = 0,journal = null,buffered = [],projectionError} = {}) {
     const queries = [];
     const query = async (sql, parameters) => {
         queries.push({sql,parameters});
         if (sql.startsWith('SELECT position')) { return {rows:[{position:String(position)}]}; }
         if (sql.startsWith('SELECT fingerprint')) { return {rows:journal ? [{fingerprint:journal}] : []}; }
+        if (sql.startsWith('SELECT event,fingerprint')) { return {rows:buffered}; }
+        if (sql.startsWith('INSERT INTO segment_state_archive_markup') && projectionError) { throw projectionError; }
         return {rows:[],rowCount:1};
     };
     const pool = {query,async connect() { return {query,release() {}}; }};
     return {pool,queries};
+}
+
+function blockedArchive(projectionError) {
+    const first = {targetId:'line-1',position:1,commandId:'first',segments:[],markup:[]};
+    const second = {...first,position:2,commandId:'second',markup:[{
+        annotationId:'note-1',segmentId:'unknown-segment',revision:1,start:1000,end:2000,value:'reason'
+    }]};
+    const buffered = [{event:second,fingerprint:'retained-fingerprint'}];
+    return {...archiveConnection({buffered,projectionError}),first};
 }
 
 describe('canonical PostgreSQL segment archive', function() {
@@ -55,5 +66,27 @@ describe('canonical PostgreSQL segment archive', function() {
         assert.deepEqual(await archive.context('line-1',{from:3000,to:4000}),{position:13,segments:[segment]});
         assert.equal(reads.length,1);
         assert.deepEqual(reads[0].parameters,['line-1',3000,4000]);
+    });
+
+    it('commits the gap filler and durably records a safe diagnostic for the blocked buffered head', async function() {
+        const {default:segmentStateArchive} = await import('../../../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const error = Object.assign(new Error('raw database error details'),{code:'23503',table:'segment_state_archive_markup'});
+        const {pool,queries,first} = blockedArchive(error);
+        const expected = {position:1,duplicate:false,blocked:{position:2,code:'ARCHIVE_MARKUP_SEGMENT_MISSING'}};
+        assert.deepEqual(await segmentStateArchive(pool).receive(first),expected);
+        const diagnostic = queries.find(({sql}) => { return sql.startsWith('UPDATE segment_state_archive_inbox'); });
+        const rollback = queries.findIndex(({sql}) => { return sql.startsWith('ROLLBACK TO SAVEPOINT'); });
+        assert.ok(rollback >= 0 && rollback < queries.indexOf(diagnostic));
+        assert.deepEqual(diagnostic.parameters,['line-1',2,'ARCHIVE_MARKUP_SEGMENT_MISSING']);
+        assert.equal(queries.at(-1).sql,'COMMIT');
+    });
+
+    it('rolls back the entire catch-up on a transient database error', async function() {
+        const {default:segmentStateArchive} = await import('../../../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const error = Object.assign(new Error('statement was canceled'),{code:'57014',table:'segment_state_archive_markup'});
+        const {pool,queries,first} = blockedArchive(error);
+        await assert.rejects(segmentStateArchive(pool).receive(first),thrown => { return thrown === error; });
+        assert.equal(queries.some(({sql}) => { return sql.startsWith('UPDATE segment_state_archive_inbox'); }),false);
+        assert.equal(queries.at(-1).sql,'ROLLBACK');
     });
 });

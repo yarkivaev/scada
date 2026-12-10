@@ -20,6 +20,10 @@ const historicalRequest = z.strictObject({
     return range.start >= requiredContext.start && range.end <= requiredContext.end;
 });
 
+export function parseHistoricalRequest(value) {
+    return historicalRequest.parse(value);
+}
+
 function missingContext(required, covered) {
     const sorted = coverage.parse(covered).sort((a, b) => { return a.start - b.start; });
     const missing = [];
@@ -48,7 +52,7 @@ async function readJob(jobs, { targetId, commandId }) {
 export function edgeHistoricalWork({ jobs, send }) {
     return {
         route(value, edgeCoverage) {
-            const request = historicalRequest.parse(value);
+            const request = parseHistoricalRequest(value);
             const route = missingContext(request.requiredContext, edgeCoverage).length ? 'central' : 'local';
             return jobs.register(request, route);
         },
@@ -120,7 +124,7 @@ export function centralHistoricalWork(ports) {
     const { jobs } = ports;
     return {
         admit(value) {
-            return jobs.register(historicalRequest.parse(value), 'central');
+            return jobs.register(parseHistoricalRequest(value), 'central');
         },
         async run(reference, { signal } = {}) {
             let job = await readJob(jobs, reference);
