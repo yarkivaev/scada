@@ -50,7 +50,7 @@ export function classifierFederation(nodeId, endpoints, { groups, mesh }) {
     }) : [];
     return {
         parameters: peers.map((peer) => { return upstream(peer, endpoints[peer], mesh); }),
-        policies: peers.length && excluded.size === 0 ? [policy(mesh)] : [],
+        policies: peers.length ? [policy(mesh)] : [],
         exchanges: keys.length ? [{ ...durable(mesh.meshExchange), type: 'topic' }] : [],
         queues: keys.length && withQueues ? [durable(mesh.sharedQueue), ...queueGroups.map((group) => {
             return durable(mesh.groupQueuePrefix + group.id);
@@ -64,6 +64,7 @@ export function federationOwnership({ mesh }, nodeId) {
     // A deploy path without a broker identity must conservatively preserve delegated resources.
     const excluded = new Set(delegated(mesh, nodeId).map((peer) => { return mesh.upstreamPrefix + peer; }));
     return {
+        delegatedUpstreamNames: [...excluded],
         ownsUpstream(row) { return row.name.startsWith(mesh.upstreamPrefix) && !excluded.has(row.name); },
         ownsPolicy(row) { return row.name === mesh.policy && excluded.size === 0; }
     };

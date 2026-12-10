@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { brokerOwnership, classifierFederation, compileClassifierRules, federationOwnership, reconciliationBundle, shovelsFor } from '../../../src/infrastructure/deploy/highAvailability/index.js';
+import { reconcileRabbitmqFederation } from '../../../src/infrastructure/messaging/rabbitmq/reconcile.js';
+import { reconcileBrokerThroughController } from '../../../src/infrastructure/deploy/highAvailability/reconcileBrokerThroughController.js';
 
 const rules = {
     brokerPruning: { sourcePrefix: 'factory.', outboxPattern: '^factory\\..+\\.outbox$', shovelSuffix: '-to-archive' },
@@ -41,7 +43,8 @@ describe('declarative high-availability reconciliation', function() {
         const peers = { alpha: 'amqp://alpha', beta: 'amqp://beta', gamma: 'amqp://gamma' };
         const beta = classifierFederation('beta', peers, settings);
         assert.deepEqual(beta.parameters.map(({ name }) => { return name; }), ['mirror-gamma']);
-        assert.deepEqual(beta.policies, []);
+        assert.deepEqual(beta.policies, classifierFederation('beta', peers, rules).policies);
+        assert.deepEqual(classifierFederation('beta', { alpha: peers.alpha, beta: peers.beta }, settings).policies, []);
         assert.deepEqual(beta.bindings, classifierFederation('beta', peers, rules).bindings);
         const alpha = classifierFederation('alpha', peers, settings);
         assert.deepEqual(alpha.parameters.map(({ name }) => { return name; }), ['mirror-beta', 'mirror-gamma']);
@@ -51,6 +54,34 @@ describe('declarative high-availability reconciliation', function() {
         assert.equal(ownership.ownsPolicy({ name: 'mirror' }), false);
         assert.equal(federationOwnership(settings, 'gamma').ownsUpstream({ name: 'mirror-alpha' }), true);
         assert.equal(federationOwnership(settings).ownsUpstream({ name: 'mirror-alpha' }), false);
+    });
+
+    it('retains the delegation when broker reconciliation is dispatched to the deployment controller', function() {
+        const configured = { ...rules, mesh: { ...rules.mesh, delegatedUpstreams: { beta: ['alpha'] } } };
+        const plan = { context: 'beta', namespace: 'factory', values: { prefix: 'plant', rabbitmq: { definitions: { queues: [] } } } };
+        reconcileBrokerThroughController(plan, { vhost: '/' }, configured, (_node, _args, { input }) => {
+            const req = JSON.parse(input);
+            const owns = brokerOwnership(req.desired, req.rules, req.pruneShovels, req.context);
+            assert.equal(owns.ownsUpstream({ name: 'mirror-alpha' }), false);
+            assert.equal(owns.ownsUpstream({ name: 'mirror-gamma' }), true);
+            assert.equal(owns.ownsPolicy({ name: 'mirror' }), false);
+        });
+    });
+
+    it('never writes a delegated upstream even when a stale plan still declares it', async function() {
+        const settings = { ...rules, mesh: { ...rules.mesh, delegatedUpstreams: { beta: ['alpha'] } } };
+        const stale = classifierFederation('beta', { alpha: 'amqp://alpha', beta: 'amqp://beta' }, rules);
+        const writes = [];
+        const fetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        Object.defineProperty(globalThis, 'fetch', { ...fetch, async value(url, { method }) {
+            if (method !== 'GET') { writes.push([method, new URL(url).pathname]); }
+            return Response.json([]);
+        } });
+        try {
+            await reconcileRabbitmqFederation(stale, { vhost: '/', base: 'http://broker.invalid', username: 'fixture',
+                password: 'fixture', ...federationOwnership(settings, 'beta') });
+        } finally { Object.defineProperty(globalThis, 'fetch', fetch); }
+        assert.ok(writes.every(([, path]) => { return !path.endsWith('/mirror-alpha'); }));
     });
 
     it('captures the queue on the declared home and arms a pending holder', function() {
