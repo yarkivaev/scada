@@ -50,7 +50,7 @@ async function pass(deps, transformer, settings, bridge) {
 
 /** Apply one bounded ordered source page at a time and checkpoint only committed work. */
 export default function checkpointedOperationPoll(deps, settings) {
-    const session = operationAmqp(deps.amqpUrl);
+    const session = operationAmqp(deps.amqpUrl, { predeclared: deps.amqpPredeclared });
     const local = !deps.amqpUrl && typeof deps.publish === 'function';
     const bridge = { publish: local ? deps.publish : session.publish };
     const transformer = settings.transform(operationEventSink(deps.operations, (item) => {
