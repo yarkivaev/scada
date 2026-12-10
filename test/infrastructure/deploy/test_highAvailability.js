@@ -36,6 +36,23 @@ describe('declarative high-availability reconciliation', function() {
         assert.equal(federationOwnership(rules).ownsPolicy({ name: 'mirror' }), true);
     });
 
+    it('leaves delegated federation links alone while retaining other peer routing', function() {
+        const settings = { ...rules, mesh: { ...rules.mesh, delegatedUpstreams: { beta: ['alpha'] } } };
+        const peers = { alpha: 'amqp://alpha', beta: 'amqp://beta', gamma: 'amqp://gamma' };
+        const beta = classifierFederation('beta', peers, settings);
+        assert.deepEqual(beta.parameters.map(({ name }) => { return name; }), ['mirror-gamma']);
+        assert.deepEqual(beta.policies, []);
+        assert.deepEqual(beta.bindings, classifierFederation('beta', peers, rules).bindings);
+        const alpha = classifierFederation('alpha', peers, settings);
+        assert.deepEqual(alpha.parameters.map(({ name }) => { return name; }), ['mirror-beta', 'mirror-gamma']);
+        const ownership = federationOwnership(settings, 'beta');
+        assert.equal(ownership.ownsUpstream({ name: 'mirror-alpha' }), false);
+        assert.equal(ownership.ownsUpstream({ name: 'mirror-gamma' }), true);
+        assert.equal(ownership.ownsPolicy({ name: 'mirror' }), false);
+        assert.equal(federationOwnership(settings, 'gamma').ownsUpstream({ name: 'mirror-alpha' }), true);
+        assert.equal(federationOwnership(settings).ownsUpstream({ name: 'mirror-alpha' }), false);
+    });
+
     it('captures the queue on the declared home and arms a pending holder', function() {
         const record = { mix: { active: 'alpha', pending: 'beta' } };
         const [shovel] = shovelsFor(record, { alpha: 'amqp://alpha', beta: 'amqp://beta' }, 'amqp://cloud', rules);

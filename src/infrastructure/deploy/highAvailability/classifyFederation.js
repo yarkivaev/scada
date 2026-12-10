@@ -33,9 +33,16 @@ function bindings(nodeId, { groups, queueGroups, keys, mesh, withQueues }) {
     ];
 }
 
+function delegated(mesh, nodeId) {
+    const scopes = mesh.delegatedUpstreams ?? {};
+    if (nodeId === undefined) { return Object.values(scopes).flat(); }
+    return Object.hasOwn(scopes, nodeId) ? scopes[nodeId] : [];
+}
+
 /** Broker mesh for every declared group, with a local feed for remote keys. */
 export function classifierFederation(nodeId, endpoints, { groups, mesh }) {
-    const peers = Object.keys(endpoints).filter((id) => { return id !== nodeId && endpoints[id]; });
+    const excluded = new Set(delegated(mesh, nodeId));
+    const peers = Object.keys(endpoints).filter((id) => { return id !== nodeId && endpoints[id] && !excluded.has(id); });
     const keys = [...new Set(groups.flatMap((group) => { return group.keys ?? []; }))];
     const withQueues = !mesh.exchangeOnlyNodes?.includes(nodeId);
     const queueGroups = withQueues ? groups.filter(({ preference }) => {
@@ -43,7 +50,7 @@ export function classifierFederation(nodeId, endpoints, { groups, mesh }) {
     }) : [];
     return {
         parameters: peers.map((peer) => { return upstream(peer, endpoints[peer], mesh); }),
-        policies: peers.length ? [policy(mesh)] : [],
+        policies: peers.length && excluded.size === 0 ? [policy(mesh)] : [],
         exchanges: keys.length ? [{ ...durable(mesh.meshExchange), type: 'topic' }] : [],
         queues: keys.length && withQueues ? [durable(mesh.sharedQueue), ...queueGroups.map((group) => {
             return durable(mesh.groupQueuePrefix + group.id);
@@ -53,9 +60,11 @@ export function classifierFederation(nodeId, endpoints, { groups, mesh }) {
 }
 
 /** Limit pruning to the declared mesh's upstreams and policy. */
-export function federationOwnership({ mesh }) {
+export function federationOwnership({ mesh }, nodeId) {
+    // A deploy path without a broker identity must conservatively preserve delegated resources.
+    const excluded = new Set(delegated(mesh, nodeId).map((peer) => { return mesh.upstreamPrefix + peer; }));
     return {
-        ownsUpstream(row) { return row.name.startsWith(mesh.upstreamPrefix); },
-        ownsPolicy(row) { return row.name === mesh.policy; }
+        ownsUpstream(row) { return row.name.startsWith(mesh.upstreamPrefix) && !excluded.has(row.name); },
+        ownsPolicy(row) { return row.name === mesh.policy && excluded.size === 0; }
     };
 }
