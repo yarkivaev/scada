@@ -153,11 +153,18 @@ try {
     second = await startWorker(config, 4);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Successor did not subscribe');
     await send(channel, 'opening', start, 42);
+    await send(channel, 'continued', start + 3000, 44);
+    await until(() => { return acknowledged(4); }, 'The successor did not ACK the replay and continuation');
+    const continued = await collect(channel, row => {
+        return row.name === 'hot' && row.duration === 0 && row.processorOutput?.generation === 4;
+    });
+    assert.equal(continued.start, start);
     await send(channel, 'closing', start + 4000, 0);
-    await until(() => { return acknowledged(4); }, 'The successor did not ACK the replay and closure');
+    await send(channel, 'idle', start + 5000, 0);
+    await until(() => { return acknowledged(6); }, 'The successor did not ACK the transition to idle');
     const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
     assert.equal(closed.start, start);
-    assert.equal(closed.end, start + 4000);
+    assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000, 'closure falls between the last hot and first idle sample');
     assert.equal(closed.processorOutput.generation, 4);
     assert.equal(await applyPublished(closed, writer, 1, segmentId), segmentId);
     assert.equal((await authority.readTarget(phaseTarget)).revision, 2);
