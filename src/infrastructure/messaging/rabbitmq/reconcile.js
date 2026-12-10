@@ -144,9 +144,11 @@ export function reconcileRabbitmqShovels(desired, options) {
 
 /** Reconcile federation objects for one vhost. Only owned objects are eligible for deletion. */
 export async function reconcileRabbitmqFederation(desired, options) {
-    const { vhost, ownsUpstream, ownsPolicy } = options;
+    const { vhost, ownsUpstream, ownsPolicy, delegatedUpstreamNames = [] } = options;
     if (!vhost) { throw new Error('a virtual host is required'); }
-    const upstreams = (desired.parameters || []).filter((row) => { return row.component === 'federation-upstream'; });
+    const upstreams = (desired.parameters || []).filter((row) => {
+        return row.component === 'federation-upstream' && !delegatedUpstreamNames.includes(row.name);
+    });
     const policies = desired.policies || [];
     ensureVirtualHost([...upstreams, ...policies], vhost);
     const host = encodeURIComponent(vhost);
@@ -155,7 +157,9 @@ export async function reconcileRabbitmqFederation(desired, options) {
     const policyPath = `policies/${host}`;
     const links = await upsertNamed(api, upstreamPath, upstreams, parameter);
     const rules = await upsertNamed(api, policyPath, policies, policy);
-    const dropped = await pruneNamed(api, upstreamPath, links.current, upstreams, ownsUpstream);
+    const dropped = await pruneNamed(api, upstreamPath, links.current, upstreams, (row) => {
+        return !delegatedUpstreamNames.includes(row.name) && ownsUpstream?.(row);
+    });
     const retired = await pruneNamed(api, policyPath, rules.current, policies, ownsPolicy);
     return links.count + rules.count + dropped + retired;
 }

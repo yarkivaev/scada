@@ -38,7 +38,7 @@ async function brokerFederation(record, rules) {
     const endpoints = JSON.parse(process.env.CONTROL_BROKER_ENDPOINTS || '{}');
     const options = { base, username: process.env.RABBITMQ_USERNAME || 'guest',
         password: process.env.RABBITMQ_PASSWORD || 'guest', vhost: '/' };
-    await reconcileRabbitmqFederation(classifierFederation(process.env.CONTROL_NODE_ID, endpoints, rules), { ...options, ...federationOwnership(rules) });
+    await reconcileRabbitmqFederation(classifierFederation(process.env.CONTROL_NODE_ID, endpoints, rules), { ...options, ...federationOwnership(rules, process.env.CONTROL_NODE_ID) });
     await applyShovels(record, endpoints, { ...options, nodeId: process.env.CONTROL_NODE_ID,
         central: process.env.CONTROL_CENTRAL_BUS || 'amqp://central.invalid' }, rules);
 }
