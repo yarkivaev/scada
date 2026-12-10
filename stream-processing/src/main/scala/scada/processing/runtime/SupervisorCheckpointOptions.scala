@@ -1,7 +1,6 @@
 package scada.processing.runtime
 
 import java.util.UUID
-import scada.processing.core.casting
 import scada.processing.infra.checkpoint.EdgeCheckpointConfig
 import scada.processing.infra.config.AppConfig
 
@@ -13,7 +12,7 @@ private[runtime] object SupervisorCheckpointOptions:
     Option.when(keys.exists(key => env.contains(prefix + key))):
       def required(key: String): String =
         env.get(prefix + key).filter(_.nonEmpty).getOrElse(throw IllegalArgumentException(s"Missing $prefix$key"))
-      require(config.brokerSegmentDestination.isDefined && config.machines.size == 1 && config.machines.forall(_.casting.isEmpty),
+      require(config.brokerSegmentDestination.isDefined && config.machines.size == 1 && config.machines.forall(_.mode.isEmpty),
         "The edge checkpoint requires one assigned furnace in broker mode")
       require(config.leaseUrl.isEmpty, "The edge checkpoint cannot use a PostgreSQL classifier lease")
       val generation = required("GENERATION").toLongOption.filter(_ > 0)
