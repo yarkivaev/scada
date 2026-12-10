@@ -42,6 +42,18 @@ describe('segment state authority', () => {
         assert.equal(await authority.readChange(targetId, 1), null);
     });
 
+    it('renews the current leader without allowing an old lease to commit or release the new lease', async () => {
+        const { store, authority, writer } = await setup();
+        assert.equal(await store.claimTarget(targetId), null);
+        const renewed = await store.renewTarget(targetId, writer);
+        assert.equal(renewed.session, writer.session);
+        assert.notEqual(renewed.lease, writer.lease);
+        await store.release(writer);
+        await assert.rejects(authority.commit(change('add', 0, [stop]), { writer }), { code: 'CONFLICT' });
+        assert.equal((await authority.commit(change('add', 0, [stop]), { writer: renewed })).position, 1);
+        assert.equal(await store.renewTarget(targetId, writer), null);
+    });
+
     it('rejects a stale window even if the competing change uses a different segment', async () => {
         const { authority, writer } = await setup();
         await authority.commit(change('new', 0, [stop]), { writer });

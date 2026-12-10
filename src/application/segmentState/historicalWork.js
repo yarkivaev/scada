@@ -52,10 +52,12 @@ export function edgeHistoricalWork({ jobs, send }) {
             const route = missingContext(request.requiredContext, edgeCoverage).length ? 'central' : 'local';
             return jobs.register(request, route);
         },
-        async deliver(reference) {
+        async deliver(reference, { signal } = {}) {
             const job = await readJob(jobs, reference);
             if (job.route !== 'central' || job.status !== 'pending') { return job; }
-            await send(job.request);
+            signal?.throwIfAborted();
+            await send(job.request, { signal });
+            signal?.throwIfAborted();
             return jobs.update(job, { status: 'delivered' });
         }
     };
@@ -65,28 +67,34 @@ function waiting(job) {
     return job.status === 'pending' ? { ...job, status: 'waiting-for-replica' } : job;
 }
 
-async function prepareProposal(job, { jobs, readContext, calculate }) {
+async function prepareProposal(job, { jobs, readContext, calculate }, signal) {
     const { request } = job;
-    const context = await readContext(request);
+    signal?.throwIfAborted();
+    const context = await readContext(request, { signal });
+    signal?.throwIfAborted();
     const revision = position.parse(context.position);
     if (revision < Math.max(request.requiredPosition, job.minimumPosition ?? 0)) { return waiting(job); }
     const missing = missingContext(request.requiredContext, context.coverage);
     if (missing.length) { return jobs.update(job, { status: 'insufficient-data', result: { missing } }); }
-    const changes = await calculate(request, context);
+    const changes = await calculate(request, context, { signal });
+    signal?.throwIfAborted();
     const commandId = `history:${jsonDigest([request.targetId, request.commandId, revision])}`;
     const proposal = segmentCommand({ ...changes, targetId: request.targetId, commandId, expectedRevision: revision });
     return jobs.update(job, { proposal });
 }
 
-async function commitProposal(job, { jobs, submitProposal }) {
+async function commitProposal(job, { jobs, submitProposal }, signal) {
     let result;
     try {
-        result = await submitProposal(job.proposal);
+        signal?.throwIfAborted();
+        result = await submitProposal(job.proposal, { signal });
     } catch (error) {
+        signal?.throwIfAborted();
         if (!['STALE_TARGET', 'STALE_ENTITY'].includes(error?.code)) { throw error; }
         const updated = await jobs.update(job, { proposal: null, minimumPosition: job.proposal.expectedRevision + 1 });
         return waiting(updated);
     }
+    signal?.throwIfAborted();
     return jobs.update(job, { status: 'committed', result });
 }
 
@@ -107,12 +115,12 @@ export function centralHistoricalWork(ports) {
         admit(value) {
             return jobs.register(historicalRequest.parse(value), 'central');
         },
-        async run(reference) {
+        async run(reference, { signal } = {}) {
             let job = await readJob(jobs, reference);
             if (job.status !== 'pending') { return job; }
-            if (!job.proposal) { job = await prepareProposal(job, ports); }
+            if (!job.proposal) { job = await prepareProposal(job, ports, signal); }
             if (job.status !== 'pending' || !job.proposal) { return job; }
-            return commitProposal(job, ports);
+            return commitProposal(job, ports, signal);
         }
     };
 }

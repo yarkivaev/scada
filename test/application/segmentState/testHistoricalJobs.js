@@ -15,20 +15,29 @@ let historicalJobs;
 
 function withRange(etcd) {
     const rows = new Map();
+    let revision = '1';
     return async (path, body) => {
         if (body.range_end) {
             const from = Buffer.from(body.key, 'base64').toString();
             const end = Buffer.from(body.range_end, 'base64').toString();
-            const keys = [...rows.keys()].sort().filter(key => { return key >= from && key < end; });
+            assert.equal(body.sort_target, 'CREATE');
+            const lower = BigInt(body.min_create_revision ?? '0');
+            const upper = BigInt(body.max_create_revision ?? revision);
+            const matches = [...rows.entries()].filter(([key, row]) => {
+                const value = BigInt(row.create_revision);
+                return key >= from && key < end && value >= lower && value <= upper;
+            });
             const limit = Number(body.limit);
-            return { more: keys.length > limit, kvs: keys.slice(0, limit).map(key => { return rows.get(key); }) };
+            return { header: { revision }, more: matches.length > limit, kvs: matches.slice(0, limit).map(([,row]) => { return row; }) };
         }
         const result = await etcd.call(path, body);
         if (path === '/v3/kv/txn' && result.succeeded) {
+            ({ revision } = result.header);
             for (const operation of body.success) {
                 if (operation.request_put) {
                     const { request_put: row } = operation;
-                    rows.set(Buffer.from(row.key, 'base64').toString(), row);
+                    const key = Buffer.from(row.key, 'base64').toString();
+                    rows.set(key, { ...row, create_revision: rows.get(key)?.create_revision ?? revision });
                 }
                 if (operation.request_delete_range) {
                     rows.delete(Buffer.from(operation.request_delete_range.key, 'base64').toString());
@@ -81,11 +90,11 @@ describe('etcd historical jobs', () => {
         await edge.register({ ...request, commandId: 'local-work' }, 'local');
         const restarted = historicalJobs(call);
         const page = await restarted.pending('central', { limit: 1 });
+        const newArrival = await edge.register({ ...request, commandId: 'new-arrival' }, 'central');
         const rest = await restarted.pending('central', { after: page.after, limit: 1 });
-        assert.deepEqual(new Set([...page.items, ...rest.items].map(job => { return job.request.commandId; })),
-            new Set([request.commandId, 'another-request']));
+        assert.deepEqual([...page.items, ...rest.items], [original, other]);
         assert.equal(rest.after, null);
         await restarted.update(original, { status: 'delivered' });
-        assert.deepEqual(await restarted.pending('central'), { items: [other], after: null });
+        assert.deepEqual(await restarted.pending('central'), { items: [other, newArrival], after: null });
     });
 });

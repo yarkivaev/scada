@@ -33,7 +33,21 @@ async function verifyReplay(client,{targetId,position},fingerprint) {
     if (prior?.fingerprint !== fingerprint) {
         throw archiveError('ARCHIVE_EVENT_CONFLICT','Canonical event differs from the stored journal entry');
     }
-    return false;
+}
+
+async function storeDelivery(client,event,fingerprint) {
+    const {targetId,position,commandId} = event;
+    const {rowCount} = await client.query(`INSERT INTO segment_state_archive_inbox(target_id,position,command_id,fingerprint,event)
+        SELECT $1,$2,$3,$4,$5::jsonb WHERE NOT EXISTS (
+            SELECT FROM segment_state_archive_journal WHERE target_id=$1 AND command_id=$3
+        ) ON CONFLICT DO NOTHING`,[targetId,position,commandId,fingerprint,JSON.stringify(event)]);
+    if (rowCount === 1) { return false; }
+    const {rows:[pending]} = await client.query(`SELECT fingerprint FROM segment_state_archive_inbox
+        WHERE target_id=$1 AND position=$2`,[targetId,position]);
+    if (pending?.fingerprint !== fingerprint) {
+        throw archiveError('ARCHIVE_EVENT_CONFLICT','Canonical delivery conflicts with an accepted event');
+    }
+    return true;
 }
 
 async function journalEvent(client,event,fingerprint) {
@@ -64,16 +78,69 @@ async function writeMarkup(client,targetId,markup) {
 
 async function applyEvent(client,event,fingerprint) {
     const {targetId,position,segments,markup} = event;
-    const current = await lockCursor(client,targetId);
-    if (position <= current) { return verifyReplay(client,event,fingerprint); }
-    if (position !== current + 1) {
-        throw archiveError('ARCHIVE_POSITION_GAP',`Expected canonical position ${current + 1}, received ${position}`);
-    }
     await journalEvent(client,event,fingerprint);
     await writeSegments(client,targetId,segments);
     await writeMarkup(client,targetId,markup);
-    await client.query('UPDATE segment_state_archive_cursors SET position=$2 WHERE target_id=$1',[targetId,position]);
-    return true;
+    return position;
+}
+
+async function projectDeliveries(client,event,fingerprint) {
+    const {targetId,position} = event;
+    // After the first missing position, every later position exceeds its consecutive ordinal.
+    const {rows} = await client.query(`SELECT event,fingerprint FROM (
+        SELECT position,event,fingerprint,row_number() OVER (ORDER BY position) AS ordinal
+        FROM segment_state_archive_inbox WHERE target_id=$1 AND position > $2
+    ) pending WHERE position=$2::bigint + ordinal ORDER BY position`,[targetId,position]);
+    const applied = await rows.reduce(async (prior,delivery) => {
+        await prior;
+        return applyEvent(client,delivery.event,delivery.fingerprint);
+    },applyEvent(client,event,fingerprint));
+    await client.query('UPDATE segment_state_archive_cursors SET position=$2 WHERE target_id=$1',[targetId,applied]);
+    await client.query('DELETE FROM segment_state_archive_inbox WHERE target_id=$1 AND position <= $2',[targetId,applied]);
+    return applied;
+}
+
+async function acceptDelivery(client,event,fingerprint,strict) {
+    const {targetId,position} = event;
+    const current = await lockCursor(client,targetId);
+    if (position <= current) {
+        await verifyReplay(client,event,fingerprint);
+        return {position:current,duplicate:true,applied:false};
+    }
+    if (strict && position !== current + 1) {
+        throw archiveError('ARCHIVE_POSITION_GAP',`Expected canonical position ${current + 1}, received ${position}`);
+    }
+    const duplicate = await storeDelivery(client,event,fingerprint);
+    if (position !== current + 1) { return {position:current,duplicate,applied:false}; }
+    return {position:await projectDeliveries(client,event,fingerprint),duplicate,applied:true};
+}
+
+async function recordDelivery(pool,input,strict) {
+    const event = committedEvent.parse(input);
+    const fingerprint = jsonDigest(event);
+    const client = await pool.connect();
+    let connectionError;
+    try {
+        await client.query('BEGIN');
+        const result = await acceptDelivery(client,event,fingerprint,strict);
+        await client.query('COMMIT');
+        return result;
+    } catch (error) {
+        await client.query('ROLLBACK').catch(rollbackError => { connectionError = rollbackError; });
+        throw error;
+    } finally { client.release(connectionError); }
+}
+
+async function readContext(pool,targetId,{from,to}) {
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to) {
+        throw new RangeError('Archive reads require increasing integer epoch bounds');
+    }
+    const {rows:[context]} = await pool.query(`SELECT
+        coalesce((SELECT position FROM segment_state_archive_cursors WHERE target_id=$1),0) AS position,
+        coalesce((SELECT jsonb_agg(document ORDER BY start_time,segment_id) FROM segment_state_archive_segments
+            WHERE target_id=$1 AND NOT retired AND start_time < $3 AND (end_time IS NULL OR end_time > $2)), '[]'::jsonb)
+            AS segments`,[targetId,from,to]);
+    return {position:Number(context.position),segments:context.segments};
 }
 
 /** Projects one contiguous journal per target while retaining the original event and retired identities. */
@@ -84,19 +151,12 @@ export default function segmentStateArchive(pool) {
             return Number(cursor?.position ?? 0);
         },
         async apply(input) {
-            const event = committedEvent.parse(input);
-            const fingerprint = jsonDigest(event);
-            const client = await pool.connect();
-            let connectionError;
-            try {
-                await client.query('BEGIN');
-                const applied = await applyEvent(client,event,fingerprint);
-                await client.query('COMMIT');
-                return applied;
-            } catch (error) {
-                await client.query('ROLLBACK').catch(rollbackError => { connectionError = rollbackError; });
-                throw error;
-            } finally { client.release(connectionError); }
+            const {applied} = await recordDelivery(pool,input,true);
+            return applied;
+        },
+        async receive(input) {
+            const {position,duplicate} = await recordDelivery(pool,input,false);
+            return {position,duplicate};
         },
         async readSegment(targetId,segmentId) {
             const {rows:[segment]} = await pool.query(`SELECT document FROM segment_state_archive_segments
@@ -104,13 +164,11 @@ export default function segmentStateArchive(pool) {
             return segment?.document ?? null;
         },
         async listSegments(targetId,{from,to}) {
-            if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to) {
-                throw new RangeError('Archive reads require increasing integer epoch bounds');
-            }
-            const {rows} = await pool.query(`SELECT document FROM segment_state_archive_segments
-                WHERE target_id=$1 AND NOT retired AND start_time < $3 AND (end_time IS NULL OR end_time > $2)
-                ORDER BY start_time,segment_id`,[targetId,from,to]);
-            return rows.map(({document}) => { return document; });
+            const {segments} = await readContext(pool,targetId,{from,to});
+            return segments;
+        },
+        context(targetId,range) {
+            return readContext(pool,targetId,range);
         }
     };
 }

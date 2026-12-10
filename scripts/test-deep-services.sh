@@ -41,17 +41,22 @@ SCADA_HISTORY_TEST_STOMP_LOGIN=history_test
 SCADA_HISTORY_TEST_STOMP_PASSCODE=history_test
 postgres_container=$(docker run -d --rm -p 127.0.0.1::5432 -e "POSTGRES_USER=$PGUSER" \
     -e "POSTGRES_PASSWORD=$PGPASSWORD" -e POSTGRES_DB=scada_test postgres:16)
-rabbitmq_container=$(docker run -d --rm -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
+rabbitmq_container=$(docker run -d --rm -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
     -e "RABBITMQ_DEFAULT_USER=$SCADA_HISTORY_TEST_STOMP_LOGIN" \
     -e "RABBITMQ_DEFAULT_PASS=$SCADA_HISTORY_TEST_STOMP_PASSCODE" rabbitmq:3.13-management-alpine)
 wait_for docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U "$PGUSER" -d scada_test
 wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q ping
 docker exec "$rabbitmq_container" rabbitmq-plugins enable rabbitmq_stomp
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
+    V0020__segment_state_archive V0021__segment_state_archive_inbox \
     E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input \
     E0031__classifier_observation_journal; do
     docker exec -i "$postgres_container" psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d scada_test < "db/migrations/$migration.sql"
 done
+PGPORT="$(docker port "$postgres_container" 5432/tcp | cut -d: -f2)" PGDATABASE=scada_test PGHOST=127.0.0.1 \
+    PGUSER="$PGUSER" PGPASSWORD="$PGPASSWORD" \
+    SEGMENT_STATE_TEST_AMQP_URL="amqp://$SCADA_HISTORY_TEST_STOMP_LOGIN:$SCADA_HISTORY_TEST_STOMP_PASSCODE@$(docker port "$rabbitmq_container" 5672/tcp)" \
+    node test/integration/segmentStateE2e.js
 SCADA_STREAM_WORKER_TEST_JDBC="jdbc:postgresql://$(docker port "$postgres_container" 5432/tcp)/scada_test"
 SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)

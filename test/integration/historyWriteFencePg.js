@@ -29,7 +29,7 @@ describe('fenced segment recipient on Postgres', function() {
                 'V0001__baseline.sql','V0002__sink_extension_tables.sql','V0005__user_decisions_operator.sql',
                 'V0008__segments_updated_at.sql','V0013__contiguous_phase_inbox.sql',
                 'V0015__segment_write_receipts.sql','V0016__timeline_replica_positions.sql','V0019__timeline_replica_coverage.sql',
-                'V0020__segment_state_archive.sql',
+                'V0020__segment_state_archive.sql','V0021__segment_state_archive_inbox.sql',
                 'E0001__edge_metrics.sql','E0006__historical_telemetry.sql',
                 'E0009__history_continuation.sql','E0019__segment_write_fence.sql',
                 'E0021__history_replica_outbox.sql','E0023__timeline_replica_changes.sql','E0028__processor_output_generation.sql'
@@ -86,6 +86,33 @@ describe('fenced segment recipient on Postgres', function() {
         assert.equal(await archive.apply({...invalid,segments:[segment],markup:[]}),true);
         assert.deepEqual(await archive.listSegments(targetId,{from:6000,to:9000}),[segment]);
         assert.equal(await archive.readSegment(randomUUID(),segmentId),null);
+    });
+
+    it('durably admits reordered canonical deliveries and publishes one coherent archive snapshot after catch-up', async function() {
+        const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(pool);
+        const targetId = randomUUID();
+        const segmentId = randomUUID();
+        const initial = {segmentId,revision:1,start:3000,end:null,state:'stopped',predecessorIds:[],retired:false};
+        const updated = {...initial,revision:2,start:2000,end:7000};
+        const annotation = {annotationId:randomUUID(),segmentId,revision:1,start:3000,end:6000,value:'reason'};
+        const first = {targetId,position:1,commandId:'create',segments:[initial],markup:[]};
+        const second = {targetId,position:2,commandId:'adjust',segments:[updated],markup:[]};
+        const third = {targetId,position:3,commandId:'annotate',segments:[],markup:[annotation]};
+        const window = {from:2000,to:9000};
+        assert.deepEqual(await archive.receive(third),{position:0,duplicate:false});
+        assert.deepEqual(await archive.receive(second),{position:0,duplicate:false});
+        const restarted = segmentStateArchive(pool);
+        assert.deepEqual(await restarted.receive(third),{position:0,duplicate:true});
+        await assert.rejects(restarted.receive({...third,position:4}),{code:'ARCHIVE_EVENT_CONFLICT'});
+        await assert.rejects(restarted.receive({...third,commandId:'conflict'}),{code:'ARCHIVE_EVENT_CONFLICT'});
+        assert.deepEqual(await restarted.context(targetId,window),{position:0,segments:[]});
+        assert.deepEqual(await restarted.receive(first),{position:3,duplicate:false});
+        assert.deepEqual(await restarted.context(targetId,window),{position:3,segments:[updated]});
+        assert.deepEqual(await restarted.receive(first),{position:3,duplicate:true});
+        await assert.rejects(restarted.receive({...third,position:4}),{code:'ARCHIVE_EVENT_CONFLICT'});
+        const pending = await pool.query('SELECT position FROM segment_state_archive_inbox WHERE target_id=$1',[targetId]);
+        assert.deepEqual(pending.rows,[]);
     });
 
     it('commits queued outputs after a lease handover and rejects a superseded generation', async function() {

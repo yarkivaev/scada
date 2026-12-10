@@ -73,6 +73,16 @@ async function advancePublished(call, root, position) {
     return result.succeeded === true;
 }
 
+async function elect(call, key, ttl, previous) {
+    const compare = previous ? fence(key, previous) : [missing(key)];
+    const { ID: lease } = await call('/v3/lease/grant', { TTL: String(ttl) });
+    const session = previous?.session ?? randomUUID();
+    const result = await call('/v3/kv/txn', { compare, success: [put(key, session, lease)], failure: [] });
+    if (result.succeeded === true) { return { session, lease }; }
+    await call('/v3/lease/revoke', { ID: lease });
+    return null;
+}
+
 export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15 } = {}) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl <= 0) {
         throw new TypeError('Invalid segment state store options');
@@ -82,14 +92,6 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
     async function get(key) {
         const result = await call('/v3/kv/range', range(key).request_range);
         return decode(result.kvs?.[0]);
-    }
-    async function claim(key) {
-        const { ID: lease } = await call('/v3/lease/grant', { TTL: String(ttl) });
-        const session = randomUUID();
-        const result = await call('/v3/kv/txn', { compare: [missing(key)], success: [put(key, session, lease)], failure: [] });
-        if (result.succeeded === true) { return { session, lease }; }
-        await call('/v3/lease/revoke', { ID: lease });
-        return null;
     }
     async function commit({ command, tokens, view, head, event, receipt: saved }) {
         const root = target(command.targetId);
@@ -108,8 +110,10 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         return result.succeeded === true;
     }
     return {
-        claimTarget(id) { return claim(`${target(id)}/writer`); },
-        claimMarkup() { return claim(markupKey); },
+        claimTarget(id) { return elect(call, `${target(id)}/writer`, ttl); },
+        claimMarkup() { return elect(call, markupKey, ttl); },
+        renewTarget(id, token) { return elect(call, `${target(id)}/writer`, ttl, token); },
+        renewMarkup(token) { return elect(call, markupKey, ttl, token); },
         release(token) { return call('/v3/lease/revoke', { ID: token.lease }); },
         async readTarget(id) { return await get(`${target(id)}/head`) ?? emptyHead; },
         readSegment(id, key) { return get(segment(target(id), key)); },

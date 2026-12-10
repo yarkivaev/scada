@@ -11,7 +11,8 @@ const updateShape = z.strictObject({
     minimumPosition: z.number().int().positive().optional()
 });
 const pageLimit = z.number().int().min(1).max(128);
-const hash = /^[a-f0-9]{64}$/u;
+const revisionString = z.string().regex(/^[1-9]\d*$/u);
+const cursorShape = z.strictObject({ position: revisionString, through: revisionString });
 
 function encode(value) { return Buffer.from(value).toString('base64'); }
 function decode(value) { return Buffer.from(value, 'base64').toString(); }
@@ -68,13 +69,11 @@ async function updateJob(call, keys, job, patch) {
 
 async function pendingPage(call, keys, route, { after, limit = 64 }) {
     const prefix = keys.pendingPrefix(routeName.parse(route));
-    if (after !== undefined && after !== null && (typeof after !== 'string' || !hash.test(after))) {
-        throw new TypeError('Invalid historical job cursor');
-    }
-    const start = after ? `${prefix}${after}\u0000` : prefix;
+    const cursor = after ? cursorShape.parse(after) : null;
     const end = `${prefix.slice(0, -1)}0`;
     const response = await call('/v3/kv/range', {
-        key: encode(start), range_end: encode(end), limit: String(pageLimit.parse(limit)), sort_order: 'ASCEND', sort_target: 'KEY'
+        key: encode(prefix), range_end: encode(end), limit: String(pageLimit.parse(limit)), sort_order: 'ASCEND', sort_target: 'CREATE',
+        ...(cursor && { min_create_revision: String(BigInt(cursor.position) + 1n), max_create_revision: cursor.through })
     });
     const rows = response.kvs ?? [];
     const items = await Promise.all(rows.map(row => {
@@ -84,15 +83,17 @@ async function pendingPage(call, keys, route, { after, limit = 64 }) {
     const last = rows.at(-1);
     return {
         items: items.filter(job => { return job?.status === 'pending'; }),
-        after: response.more && last ? decode(last.key).slice(prefix.length) : null
+        after: response.more && last
+            ? cursorShape.parse({ position: last.create_revision, through: cursor?.through ?? response.header.revision })
+            : null
     };
 }
 
 /**
  * One store per edge or central worker scope, using linearizable etcd reads.
  * The pending index and durable job change together. After a restart, scan
- * pages by route through the returned cursor, then restart from the prefix to
- * pick up arrivals behind the cursor.
+ * pages in admission order through the returned cursor. A sweep excludes
+ * requests admitted after its first page so workers routinely revisit failures.
  */
 export default function historicalJobs(call, { prefix = '/scada/segment-history-jobs' } = {}) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/')) {
