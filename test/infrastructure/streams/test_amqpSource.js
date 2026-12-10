@@ -150,6 +150,24 @@ describe('amqpSource', () => {
         assert.equal(retries.length, 1);
     });
 
+    it('closes the channel before waiting on an in-flight delivery when ordered requeue is requested', async () => {
+        const fake = broker();
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        const source = amqpSource('amqp://test', 'queue', {
+            async accept(delivery) { await gate; delivery.ack(); }
+        }, { requeueOnStop: true, ackMode: 'manual', connect() { return Promise.resolve(fake.connection); } });
+        await source.start();
+        const delivery = fake.channel.deliver(message);
+        const stopping = source.stop();
+        await new Promise(resolve => { setImmediate(resolve); });
+        const duringDrain = [...fake.events];
+        release();
+        await Promise.all([delivery, stopping]);
+        assert.deepEqual(duringDrain, ['queue', 'channel.close']);
+        assert.deepEqual(fake.events, ['queue', 'channel.close', 'connection.close']);
+    });
+
 });
 
 it('restores a consumer after a timed out reconnect settles', async () => {

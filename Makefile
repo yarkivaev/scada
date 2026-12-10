@@ -19,6 +19,7 @@ test-fast:
 		test/infrastructure/persistence/pg/test_phaseReplicaCoverage.js \
 		test/infrastructure/persistence/pg/test_segmentStateArchive.js \
 		test/infrastructure/sync/test_operationAmqp.js \
+		test/infrastructure/streams/test_amqpSource.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'
 
 # Run in a clean checkout on the GitLab VM with the project test dependencies installed.
