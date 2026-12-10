@@ -84,6 +84,18 @@ function newCoverage(event, rows, eventDigest) {
     return event.type === 'phase-correction' ? undefined : ordinaryCoverage(event);
 }
 
+function closedPredecessor(event, rows) {
+    if (event.type !== 'segment' || event.status !== 'pending') { return undefined; }
+    const index = rows.findIndex(row => { return sourceMatches(row, event); });
+    const prior = rows[index - 1];
+    if ((prior?.kind ?? 'phase') !== 'phase' || typeof prior?.name !== 'string' || !prior.name.trim()
+        || prior.recoveredJoin !== undefined || prior.recoveredTail !== undefined || !(prior.duration > 0)) { return undefined; }
+    const start = Date.parse(prior.start_time);
+    const end = Date.parse(prior.end_time);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start || end >= event.start) { return undefined; }
+    return { start, end, state: prior.name };
+}
+
 export function buildWorkerCheckpointEvidence({ identity, stored, prior, producerTargetId, witness }) {
     const { generation, outputId, position, index, event } = identity;
     if (witness?.revision !== generation || witness.checkpoint?.generation !== generation) {
@@ -96,9 +108,11 @@ export function buildWorkerCheckpointEvidence({ identity, stored, prior, produce
     if (prior && (!matchesContent(prior, checkpoint, eventDigest) || prior.generation > generation
         || prior.producerRevision?.targetId !== producerTargetId)) { throw conflict(); }
     const coverage = newCoverage(content, rows, eventDigest);
-    const starts = position === 0 && index === 0 && event.type === 'segment' && rows.length === 1 && coverage?.end === null;
+    const starts = position === 0 && index === 0 && event.type === 'segment' && sourceMatches(rows[0], event);
+    const predecessor = closedPredecessor(event, rows);
     return {
         ...prior, generation, producerRevision: { targetId: producerTargetId, expectedRevision: generation },
-        checkpoint, eventDigest, ...(coverage !== undefined && { coverage }), ...(starts && { bootstrapStart: coverage.start })
+        checkpoint, eventDigest, ...(coverage !== undefined && { coverage }), ...(starts && { bootstrapStart: coverage.start }),
+        ...(predecessor && { predecessor })
     };
 }

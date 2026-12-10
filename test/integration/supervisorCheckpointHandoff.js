@@ -111,15 +111,20 @@ async function acknowledged(count) {
     return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.message_stats?.ack >= count;
 }
 
-async function applyPublished(row, writer, position, segmentId) {
+async function publishedEvidence(row) {
     const { outputId, generation } = row.processorOutput;
     const key = Buffer.from(`/fixture/checkpoint/outputs/${outputId}`).toString('base64');
     const { kvs: [record] } = await stateCall('/v3/kv/range', { key });
     const evidence = JSON.parse(Buffer.from(record.value, 'base64').toString());
     assert.equal(evidence.generation, generation);
+    return evidence;
+}
+
+async function applyPublished(row, writer, position, segmentId) {
+    const evidence = await publishedEvidence(row);
     const segment = { start: row.start, end: row.duration === 0 ? null : row.end, state: row.name,
         ...(segmentId && { segmentId, expectedRevision: 1 }) };
-    const command = { targetId: phaseTarget, commandId: `processor:${outputId}`, expectedRevision: position,
+    const command = { targetId: phaseTarget, commandId: `processor:${row.processorOutput.outputId}`, expectedRevision: position,
         sourceRevisions: [evidence.producerRevision], segments: [segment] };
     const receipt = await authority.commit(command, { writer });
     assert.deepEqual(await authority.commit(command, { writer }), receipt);
@@ -167,7 +172,12 @@ try {
     assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000, 'closure falls between the last hot and first idle sample');
     assert.equal(closed.processorOutput.generation, 4);
     assert.equal(await applyPublished(closed, writer, 1, segmentId), segmentId);
-    assert.equal((await authority.readTarget(phaseTarget)).revision, 2);
+    const idle = await collect(channel, row => { return row.name === 'idle' && row.duration === 0; });
+    assert.equal(idle.start, start + 4000);
+    assert.deepEqual((await publishedEvidence(idle)).predecessor, { state: 'hot', start, end: closed.end });
+    const idleId = await applyPublished(idle, writer, 2);
+    assert.notEqual(idleId, segmentId);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 3);
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
     process.stdout.write('Supervisor generation 4 resumed generation 3’s acknowledged open phase from edge etcd\n');
 } finally {

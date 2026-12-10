@@ -99,6 +99,24 @@ describe('Supervisor worker output evidence', function() {
         assert.equal(Object.hasOwn(proof,'bootstrapStart'),false);
     });
 
+    it('certifies the preceding closed phase of an observed transition with a sampling gap', async function() {
+        const {call} = memoryEtcd();
+        const closed = {...opening,end_time:'1970-01-01T00:00:02Z',duration:1};
+        const open = {...opening,name:'off',start_time:'1970-01-01T00:00:03Z',end_time:'1970-01-01T00:00:03Z'};
+        const store = await storeWithPending(call,{...saved,pendingOutputs:[{...pending,value:{
+            publication:{admitted:true,rows:[closed,open]}
+        }}]});
+        const closedId = 'b'.repeat(64);
+        const closedEvent = {...event,end:2000,duration:1,status:'completed',processorOutput:{outputId:closedId,generation:4}};
+        await store.evidence({...input,outputId:closedId,event:closedEvent});
+        const {kvs:[closedProof]} = await call('/v3/kv/range',{key:Buffer.from(`${producer.evidencePrefix}/${closedId}`).toString('base64')});
+        assert.equal(JSON.parse(Buffer.from(closedProof.value,'base64')).bootstrapStart,1000);
+        await store.evidence({...input,event:{...event,name:'off',start:3000,end:3000}});
+        const proof = await storedProof(call);
+        assert.deepEqual(proof.predecessor,{state:'on',start:1000,end:2000});
+        assert.equal(Object.hasOwn(proof,'bootstrapStart'),false);
+    });
+
     it('retains independent correction coverage while refreshing its live producer generation', async function() {
         const {call} = memoryEtcd();
         const phase = {type:'segment',kind:'phase',machine:'icht2',name:'off',start:500,end:1000,status:'completed',duration:0.5};
