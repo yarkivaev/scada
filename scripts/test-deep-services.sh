@@ -6,8 +6,15 @@ test "$(uname -s)" = Linux || { echo 'Run these fixtures on the Linux GitLab VM'
 etcd_container=
 postgres_container=
 rabbitmq_container=
+rabbitmq_plugins=
 cleanup() {
-    for container in "$rabbitmq_container" "$postgres_container" "$etcd_container"; do
+    status=$?
+    if [ "$status" -ne 0 ] && [ -n "$rabbitmq_container" ]; then
+        docker logs --tail 100 "$rabbitmq_container" >&2 || true
+    fi
+    if [ -n "$rabbitmq_container" ]; then docker rm -f "$rabbitmq_container" >/dev/null || true; fi
+    if [ -n "$rabbitmq_plugins" ]; then rm -f "$rabbitmq_plugins"; fi
+    for container in "$postgres_container" "$etcd_container"; do
         if [ -n "$container" ]; then docker stop -t 3 "$container" >/dev/null || true; fi
     done
 }
@@ -26,8 +33,10 @@ wait_for() {
     done
 }
 
-etcd_container=$(docker run -d --rm -p 127.0.0.1::2379 gcr.io/etcd-development/etcd:v3.5.17 \
-    /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 \
+SCADA_TEST_ETCD_IMAGE=${SCADA_TEST_ETCD_IMAGE:-gcr.io/etcd-development/etcd:v3.5.17}
+export SCADA_TEST_ETCD_IMAGE
+etcd_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
+    --listen-client-urls http://0.0.0.0:2379 \
     --advertise-client-urls http://127.0.0.1:2379)
 ETCD_TEST_URL="http://$(docker port "$etcd_container" 2379/tcp)"
 export ETCD_TEST_URL
@@ -41,10 +50,14 @@ SCADA_HISTORY_TEST_STOMP_LOGIN=history_test
 SCADA_HISTORY_TEST_STOMP_PASSCODE=history_test
 postgres_container=$(docker run -d --rm -p 127.0.0.1::5432 -e "POSTGRES_USER=$PGUSER" \
     -e "POSTGRES_PASSWORD=$PGPASSWORD" -e POSTGRES_DB=scada_test postgres:16)
-rabbitmq_container=$(docker run -d --rm -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
+rabbitmq_plugins=$(mktemp)
+printf '%s\n' '[rabbitmq_management,rabbitmq_stomp].' > "$rabbitmq_plugins"
+chmod 644 "$rabbitmq_plugins"
+rabbitmq_container=$(docker create -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
     -e "RABBITMQ_DEFAULT_USER=$SCADA_HISTORY_TEST_STOMP_LOGIN" \
-    -e "RABBITMQ_DEFAULT_PASS=$SCADA_HISTORY_TEST_STOMP_PASSCODE" rabbitmq:3.13-management-alpine \
-    sh -ec 'rabbitmq-plugins enable --offline rabbitmq_stomp; exec docker-entrypoint.sh rabbitmq-server')
+    -e "RABBITMQ_DEFAULT_PASS=$SCADA_HISTORY_TEST_STOMP_PASSCODE" rabbitmq:3.13-management-alpine)
+docker cp "$rabbitmq_plugins" "$rabbitmq_container:/etc/rabbitmq/enabled_plugins"
+docker start "$rabbitmq_container" >/dev/null
 wait_for docker exec "$postgres_container" pg_isready -h 127.0.0.1 -U "$PGUSER" -d scada_test
 wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q check_running
 wait_for docker exec "$rabbitmq_container" rabbitmq-diagnostics -q check_port_connectivity

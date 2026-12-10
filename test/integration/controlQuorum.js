@@ -7,12 +7,13 @@ function docker(...args) { return execFileSync('docker', args, { encoding: 'utf8
 const network = `control-quorum-${process.pid}`;
 const names = [0, 1, 2].map((index) => { return `${network}-${index}`; });
 const cluster = names.map((name) => { return `${name}=http://${name}:2380`; }).join(',');
+const image = process.env.SCADA_TEST_ETCD_IMAGE || 'gcr.io/etcd-development/etcd:v3.5.17';
 const started = [];
 try {
     docker('network', 'create', network);
     for (const name of names) {
-        docker('run', '-d', '--name', name, '--network', network, '-p', '127.0.0.1::2379', 'gcr.io/etcd-development/etcd:v3.5.17',
-            '/usr/local/bin/etcd', '--name', name, '--listen-client-urls', 'http://0.0.0.0:2379', '--advertise-client-urls', `http://${name}:2379`,
+        docker('run', '-d', '--name', name, '--network', network, '-p', '127.0.0.1::2379', '--entrypoint', '/usr/local/bin/etcd',
+            image, '--name', name, '--listen-client-urls', 'http://0.0.0.0:2379', '--advertise-client-urls', `http://${name}:2379`,
             '--listen-peer-urls', 'http://0.0.0.0:2380', '--initial-advertise-peer-urls', `http://${name}:2380`, '--initial-cluster', cluster);
         started.push(name);
     }
