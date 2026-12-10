@@ -5,6 +5,7 @@ test-fast:
 	npm run lint
 	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
 		'test/application/segmentState/test*.js' \
+		'test/application/streamProcessing/test*.js' \
 		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/application/control/testQueueMonitor.js \
 		test/application/control/testTopologyLifecycle.js \

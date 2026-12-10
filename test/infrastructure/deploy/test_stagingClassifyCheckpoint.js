@@ -103,6 +103,22 @@ describe('IChT-2 staging checkpoint ownership', () => {
         assert.equal(stagePrepared(body(), stageSteps(plan, standby, live)), true);
     });
 
+    it('updates the generic stream processor environment and refuses two generation controls', () => {
+        const plan = configure(rules);
+        const step = stageSteps(plan, primary, stageChoice(plan, {}, { active: primary }));
+        const declaration = body();
+        const container = declaration.spec.template.spec.containers[0];
+        for (const row of container.env) {
+            row.name = row.name.replace(/^SCADA_BROKER_CHECKPOINT_/u, 'SCADA_STREAM_PROCESSOR_CHECKPOINT_')
+                .replace('SUPERVISOR_SEGMENT_COMMAND_DESTINATION', 'SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION');
+        }
+        assert.deepEqual(stageOperation(declaration, step), {
+            op: 'replace', path: '/spec/template/spec/containers/0/env/3/value', value: '1'
+        });
+        container.env.push({ name: 'SCADA_BROKER_CHECKPOINT_GENERATION', value: '0' });
+        assert.throws(() => { stageOperation(declaration, step); }, /generation/u);
+    });
+
     it('rejects production placement, unpinned images and PostgreSQL lease configuration', () => {
         assert.equal(configure({ namespace: 'production' }), null);
         assert.throws(() => { configure({ ...rules, namespace: 'scada-edge' }); }, /rehearsal namespace/u);

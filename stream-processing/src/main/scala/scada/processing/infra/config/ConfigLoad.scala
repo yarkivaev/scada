@@ -28,7 +28,7 @@ final class ConfigLoad(
     val lease = leaseUrl(raw)
     val role = writerRole(raw)
     val held = env.contains("SUPERVISOR_LEASE_URL") || !env.contains("SUPERVISOR_LEASE_URL_HELD")
-    val brokerOutput = env.get("SUPERVISOR_SEGMENT_COMMAND_DESTINATION").filter(_.nonEmpty)
+    val brokerOutput = StreamProcessorEnvironment.commandDestination(env)
     require(brokerOutput.isDefined || !historyOn || epoch.exists(_ >= 1L), "Local history requires a positive writer epoch")
     require(!historyOn || lease.exists(_.nonEmpty), "Local history requires a lease url")
     val loaded = AppConfig(

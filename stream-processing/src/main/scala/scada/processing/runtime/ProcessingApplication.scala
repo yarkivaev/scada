@@ -27,23 +27,18 @@ final class ProcessingApplication(profile: RuntimeProfile):
     args match
       case "--capabilities" :: Nil => IO.println(io.circe.Json.obj("role" -> io.circe.Json.fromString("supervisor"),
         "historyProtocols" -> io.circe.Json.arr(profile.historyProtocols.map(io.circe.Json.fromString)*)).noSpaces).as(ExitCode.Success)
-      case "--check" :: path :: Nil => load(path).flatMap(config => IO(brokerCheckpoint(config))).as(ExitCode.Success)
+      case "--check" :: path :: Nil => configure(path, sys.env).as(ExitCode.Success)
       case "--check" :: _ => IO.raiseError(IllegalArgumentException("Usage: supervisor --check CONFIG"))
-      case _ => load(args.headOption.getOrElse(defaultPath)).flatMap(live).as(ExitCode.Success)
+      case _ => configure(args.headOption.getOrElse(defaultPath), sys.env).flatMap { case (config, checkpoint) =>
+        config.streamProcessorCommandDestination.fold(legacyLive(config))(brokerLive(config, _, checkpoint))
+      }.as(ExitCode.Success)
 
-  private def load(path: String): IO[AppConfig] =
-    ConfigLoad(profile = profile.configuration).load(path).flatMap: config =>
+  private[runtime] def configure(path: String, env: collection.Map[String, String]): IO[(AppConfig, Option[EdgeCheckpointConfig])] =
+    ConfigLoad(runtimeToken = env.get("STATE_HTTP_TOKEN"), env = env, profile = profile.configuration).load(path).flatMap: config =>
       val outputEnabled = config.connectivity.rabbitmq.destinations.segments.isDefined
-      IO.raiseWhen(outputEnabled && config.brokerSegmentDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
+      IO.raiseWhen(outputEnabled && config.streamProcessorCommandDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
         IllegalArgumentException("A timeline sink checkpoint API is required when segment output is enabled")
-      ).as(config)
-
-  private def live(config: AppConfig): IO[Unit] =
-    IO(brokerCheckpoint(config)).flatMap: checkpoint =>
-      config.brokerSegmentDestination.fold(legacyLive(config))(brokerLive(config, _, checkpoint))
-
-  private def brokerCheckpoint(config: AppConfig): Option[EdgeCheckpointConfig] =
-    SupervisorCheckpointOptions.forBroker(config, sys.env)
+      ) *> IO(StreamProcessorCheckpointOptions.forBroker(config, env)).map(config -> _)
 
   private def certifyPublication(checkpoint: Option[EdgeCheckpointConfig]): (Option[OutputId], String, Json) => IO[Unit] =
     checkpoint match

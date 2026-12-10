@@ -22,18 +22,18 @@ spec:
           env:
             - name: CLASSIFY_GROUP
               value: icht2
-            - name: SUPERVISOR_SEGMENT_COMMAND_DESTINATION
+            - name: SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION
               value: /amq/queue/icht2-supervisor-rehearsal
-            - name: SCADA_BROKER_CHECKPOINT_URL
+            - name: SCADA_STREAM_PROCESSOR_CHECKPOINT_URL
               value: http://icht2-supervisor-checkpoint:3090
-            - name: SCADA_BROKER_CHECKPOINT_TOKEN
+            - name: SCADA_STREAM_PROCESSOR_CHECKPOINT_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: icht2-supervisor-checkpoint
                   key: token
-            - name: SCADA_BROKER_CHECKPOINT_TARGET
+            - name: SCADA_STREAM_PROCESSOR_CHECKPOINT_TARGET
               value: icht2/rehearsal/checkpoint
-            - name: SCADA_BROKER_CHECKPOINT_GENERATION
+            - name: SCADA_STREAM_PROCESSOR_CHECKPOINT_GENERATION
               value: "0"
           volumeMounts:
             - name: supervisor-config

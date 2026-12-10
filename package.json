@@ -23,6 +23,7 @@
     "./streams": "./src/infrastructure/streams/index.js",
     "./control": "./src/application/control/index.js",
     "./segment-state": "./src/application/segmentState/index.js",
+    "./stream-processing": "./src/application/streamProcessing/index.js",
     "./mdmesh": "./src/infrastructure/mdmesh/index.js",
     "./deployment": "./src/infrastructure/deploy/index.js",
     "./deployment/high-availability": "./src/infrastructure/deploy/highAvailability/index.js",

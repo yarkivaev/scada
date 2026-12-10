@@ -130,4 +130,5 @@ final case class AppConfig(
     writerRole: Option[String] = None,
     leaseHeld: Boolean = true,
     brokerSegmentDestination: Option[String] = None
-)
+):
+  def streamProcessorCommandDestination: Option[String] = brokerSegmentDestination

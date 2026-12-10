@@ -59,10 +59,13 @@ function classifierConfig() {
 
 async function startWorker(config, generation) {
     await appoint(generation);
+    const legacy = generation === 3;
+    const checkpoint = legacy ? 'SCADA_BROKER_CHECKPOINT_' : 'SCADA_STREAM_PROCESSOR_CHECKPOINT_';
+    const destination = legacy ? 'SUPERVISOR_SEGMENT_COMMAND_DESTINATION' : 'SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION';
     const env = { ...process.env, CLASSIFY_GROUP: machine,
-        SUPERVISOR_SEGMENT_COMMAND_DESTINATION: `/amq/queue/${output}`,
-        SCADA_BROKER_CHECKPOINT_URL: gateway, SCADA_BROKER_CHECKPOINT_TOKEN: token,
-        SCADA_BROKER_CHECKPOINT_TARGET: target, SCADA_BROKER_CHECKPOINT_GENERATION: String(generation) };
+        [destination]: `/amq/queue/${output}`,
+        [`${checkpoint}URL`]: gateway, [`${checkpoint}TOKEN`]: token,
+        [`${checkpoint}TARGET`]: target, [`${checkpoint}GENERATION`]: String(generation) };
     delete env.SUPERVISOR_LEASE_URL;
     delete env.SUPERVISOR_LEASE_URL_HELD;
     const child = spawn('java', ['-Xmx384m', '-XX:ActiveProcessorCount=2', '-jar', resolve(process.argv[2]), config],

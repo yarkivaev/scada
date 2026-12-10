@@ -99,6 +99,7 @@ SCADA_EDGE_CHECKPOINT_TEST_TOKEN=edge_checkpoint_fixture
 SCADA_EDGE_CHECKPOINT_TEST_TARGET=fixture/phase
 export EDGE_CHECKPOINT_CONTROL_TEST_URL SCADA_EDGE_CHECKPOINT_TEST_TOKEN SCADA_EDGE_CHECKPOINT_TEST_TARGET
 wait_for curl -fsS --max-time 2 "$EDGE_CHECKPOINT_CONTROL_TEST_URL/health"
+node test/integration/streamProcessorE2e.js
 checkpoint_gateway_address=$(mktemp)
 node test/integration/edgeCheckpointServer.js > "$checkpoint_gateway_address" &
 checkpoint_gateway=$!

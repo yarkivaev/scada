@@ -4,8 +4,10 @@ const namespace = 'scada-icht2-rehearsal';
 const groupId = 'icht2';
 const nodes = ['edge-icht-2-rehearsal', 'edge-icht-2-standby-rehearsal'];
 const mode = 'edge-etcd';
-const envPrefix = 'SCADA_BROKER_CHECKPOINT_';
-const generationName = `${envPrefix}GENERATION`;
+const legacyPrefix = 'SCADA_BROKER_CHECKPOINT_';
+const processorPrefix = 'SCADA_STREAM_PROCESSOR_CHECKPOINT_';
+const commandName = 'SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION';
+const legacyCommandName = 'SUPERVISOR_SEGMENT_COMMAND_DESTINATION';
 
 function deploymentFor(local, node) {
     const groups = local[node];
@@ -53,6 +55,20 @@ export function stageSteps(plan, node, record) {
     return { ...plan, name: plan.deployments[node], replicas: record.active === node ? 1 : 0, generation: record.generation };
 }
 
+function checkpointEnvironment(env) {
+    const canonical = env.has(`${processorPrefix}GENERATION`);
+    const envPrefix = canonical ? processorPrefix : legacyPrefix;
+    const otherPrefix = canonical ? legacyPrefix : processorPrefix;
+    if ([...env.keys()].some(name => { return name.startsWith(otherPrefix); })) {
+        throw new Error('Declare one checkpoint environment family so the controller can update its generation');
+    }
+    const command = env.get(commandName)?.value ?? env.get(legacyCommandName)?.value;
+    if (env.has(commandName) && env.has(legacyCommandName) && env.get(legacyCommandName)?.value !== command) {
+        throw new Error('Checkpoint rehearsal has conflicting output queues');
+    }
+    return { envPrefix, generationName: `${envPrefix}GENERATION`, command };
+}
+
 function checkedEnvironment(body, step) {
     const container = body.spec?.template?.spec?.containers?.[0];
     if (body.metadata?.namespace !== step.namespace || body.metadata?.name !== step.name || container?.image !== step.image) {
@@ -63,18 +79,19 @@ function checkedEnvironment(body, step) {
     if (['SUPERVISOR_LEASE_URL', 'SUPERVISOR_LEASE_URL_HELD', 'SUPERVISOR_LOCAL_HISTORY'].some(name => { return env.has(name); })) {
         throw new Error('Checkpoint rehearsal Supervisor must have no PostgreSQL lease or local history');
     }
+    const { envPrefix, generationName, command } = checkpointEnvironment(env);
     const secret = env.get(`${envPrefix}TOKEN`)?.valueFrom?.secretKeyRef;
-    if (env.size !== rows.length || !/^\/amq\/queue\/[^\s/]+$/u.test(env.get('SUPERVISOR_SEGMENT_COMMAND_DESTINATION')?.value) || env.get(`${envPrefix}TARGET`)?.value !== step.targetId
+    if (env.size !== rows.length || !/^\/amq\/queue\/[^\s/]+$/u.test(command) || env.get(`${envPrefix}TARGET`)?.value !== step.targetId
         || !/^https?:\/\/[^\s]+$/u.test(env.get(`${envPrefix}URL`)?.value) || !secret?.name || !secret.key
         || !/^(?:0|[1-9]\d*)$/u.test(env.get(generationName)?.value) || !Number.isSafeInteger(Number(env.get(generationName).value))) {
         throw new Error('Checkpoint rehearsal Supervisor must declare the scoped gateway, secret reference and generation');
     }
-    return Number(env.get(generationName).value);
+    return { generation: Number(env.get(generationName).value), generationName };
 }
 
 /** Change only the dynamic generation and replica count on the predeclared staging deployment. */
 export function stageOperation(body, step) {
-    const generation = checkedEnvironment(body, step);
+    const { generation, generationName } = checkedEnvironment(body, step);
     if (generation > step.generation) { return null; }
     if (step.replicas === 0 || generation !== step.generation && body.spec.replicas !== 0) {
         return deploymentPatch(body, { replicas: 0 });
