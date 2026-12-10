@@ -143,13 +143,19 @@ describe('supervisor sink durable recovery integration', function() {
     });
     it('drops readiness across broker loss and recovers exactly one consumer', async () => {
         const original = fixture.child;
-        await delay(100);
+        await waitForSink(fixture, async () => {
+            const status = await fixture.rabbit.exec(['rabbitmqctl', '-q', 'list_queues', '-p', '/', 'name', 'messages_ready', 'messages_unacknowledged', 'consumers']);
+            assert.equal(status.exitCode, 0, status.output);
+            const queue = status.stdout.split(/\r?\n/u).map(row => { return row.split('\t'); })
+                .find(([name]) => { return name === 'scada.segments.ingest'; });
+            return queue?.[1] === '0' && queue[2] === '0' && queue[3] === '1';
+        }, 30000, 'Prior replay acknowledged before broker restart');
         await fixture.channel.close();await fixture.connection.close();
         Object.assign(fixture, { channel: null, connection: null });
         const stopped = await fixture.rabbit.exec(['rabbitmqctl', 'stop_app']);assert.equal(stopped.exitCode, 0);
         await until(async () => { return !await healthy(fixture.port); });
         const started = await fixture.rabbit.exec(['rabbitmqctl', 'start_app']);assert.equal(started.exitCode, 0);
-        assert.equal(original.exitCode, null, 'transient broker restart must reconnect the original process');
+        assert.equal(original.exitCode, null, `Transient broker restart must reconnect the original process\n${fixture.output}`);
         Object.assign(fixture, { connection: await amqp.connect(fixture.amqpUrl) });
         Object.assign(fixture, { channel: await fixture.connection.createChannel() });
         await until(() => {return healthy(fixture.port)}, 60000);
