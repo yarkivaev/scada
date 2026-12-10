@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GenericContainer, Wait } from 'testcontainers';
@@ -31,7 +32,15 @@ async function healthy(port) {
     catch { return false; }
 }
 function processFor(fixture) {
-    const child = spawn(process.execPath, [entry], { env: { ...process.env,
+    const monitor = `import { monitorEventLoopDelay } from 'node:perf_hooks';
+        const lag = monitorEventLoopDelay({ resolution: 10 });
+        lag.enable();
+        process.once('exit', () => {
+            console.error('Sink event-loop delay (milliseconds)', JSON.stringify({
+                max: lag.max / 1e6, p99: lag.percentile(99) / 1e6
+            }));
+        });`;
+    const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(monitor)}`, entry], { env: { ...process.env,
         STOMP_URL: fixture.stompUrl, STOMP_LOGIN: 'streams', STOMP_PASSCODE: 'streams', STOMP_HOST: '/',
         POSTGRES_URL: fixture.pgUrl, POSTGRES_ADMIN_URL: fixture.pgUrl, SINK_DB_PROFILE: 'central',
         STATE_HTTP_PORT: String(fixture.port), SINK_PIPELINES: 'true', COLLECTOR_MODE: 'embedded',
@@ -61,16 +70,22 @@ async function inspectIngestQueue(fixture) {
     return response.json();
 }
 async function waitForSink(fixture, probe, milliseconds, phase) {
+    const activity = [];
     try {
         await until(async () => {
             const { exitCode, signalCode } = fixture.child;
             assert.ok(exitCode === null && signalCode === null, `Sink exited (code=${exitCode}, signal=${signalCode})`);
+            const { rows } = await fixture.pool.query(`SELECT state, wait_event_type, wait_event, left(query, 200) AS query
+                FROM pg_stat_activity WHERE datname=current_database() AND pid <> pg_backend_pid() AND state <> 'idle'`);
+            activity.push({ time: new Date().toISOString(), rows });
+            if (activity.length > 12) { activity.shift(); }
             return probe();
         }, milliseconds);
     } catch (cause) {
         const transactionCount = await count(fixture.pool).catch(() => {return 'unavailable'});
         const queue = await inspectIngestQueue(fixture).catch(() => {return undefined});
-        throw new Error(`${phase}: stored=${transactionCount}, ready=${queue?.messages_ready ?? 'unavailable'}, unacknowledged=${queue?.messages_unacknowledged ?? 'unavailable'}, consumers=${queue?.consumers ?? 'unavailable'}\n${fixture.output}`, { cause });
+        const pressure = await readFile('/proc/pressure/io', 'utf8').catch(() => { return 'unavailable'; });
+        throw new Error(`${phase}: stored=${transactionCount}, ready=${queue?.messages_ready ?? 'unavailable'}, unacknowledged=${queue?.messages_unacknowledged ?? 'unavailable'}, consumers=${queue?.consumers ?? 'unavailable'}\n${fixture.output}\nPostgres activity before failure\n${JSON.stringify(activity)}\nIO pressure\n${pressure}\nRecent Postgres logs\n${fixture.pgOutput}`, { cause });
     }
 }
 async function drained(fixture) {
@@ -93,9 +108,12 @@ describe('supervisor sink durable recovery integration', function() {
                 .withExposedPorts(5672, 61613, 15672).withCommand(['sh', '-c', 'rabbitmq-plugins enable --offline rabbitmq_stomp && rabbitmq-server'])
                 .withWaitStrategy(Wait.forListeningPorts()).withStartupTimeout(90000).start(),
             new GenericContainer('postgres:16-alpine').withEnvironment({ POSTGRES_PASSWORD: 'streams', POSTGRES_DB: 'scada' })
+                .withCommand(['postgres', '-c', 'log_min_duration_statement=100', '-c', 'log_lock_waits=on', '-c', 'deadlock_timeout=100ms'])
                 .withExposedPorts(5432).withWaitStrategy(Wait.forLogMessage(/database system is ready to accept connections/u, 2)).start()
         ]);
         fixture.pgUrl = `postgres://postgres:streams@${fixture.postgres.getHost()}:${fixture.postgres.getMappedPort(5432)}/scada`;
+        fixture.pgOutput = '';
+        (await fixture.postgres.logs()).on('data', chunk => { fixture.pgOutput = (fixture.pgOutput + chunk.toString()).slice(-12000); });
         fixture.stompUrl = `stomp://${fixture.rabbit.getHost()}:${fixture.rabbit.getMappedPort(61613)}`;
         fixture.pool = new pg.Pool({ connectionString: fixture.pgUrl, connectionTimeoutMillis: 2000 });
         await fixture.pool.query('CREATE ROLE supervisor_sink');
