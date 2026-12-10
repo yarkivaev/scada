@@ -44,6 +44,8 @@ try {
     await assign(1);
     const first = worker(firstChannel, 1, true);
     await first.start();
+    await assert.rejects(store.claim({ targetId, task: { ...task, runId: 'overlapping-history' }, generation: 1,
+        sessionId: 'other-run', checkpoint: { revision: 0 } }), { code: 'STALE_OWNERSHIP' });
     firstChannel.sendToQueue(input, Buffer.from(JSON.stringify({ id: 'reading-1', value: 3 })), { persistent: true });
     await firstChannel.waitForConfirms();
     const delivery = await firstChannel.get(input);

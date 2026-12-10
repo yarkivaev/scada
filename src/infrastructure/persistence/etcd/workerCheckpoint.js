@@ -12,7 +12,7 @@ export function parseWorkerCheckpoint(action, input) {
 }
 
 export default function workerCheckpointStore(call, options) {
-    return processingCheckpointStore(call, { prefix: '/scada/segment-state', ...options, evidence: phaseEvidence });
+    return processingCheckpointStore(call, { prefix: '/scada/segment-state', ...options, evidence: phaseEvidence, legacyTaskOwnership: true });
 }
 
 export async function openEdgeWorkerCheckpoint({ controlCall, stateCall, controlKey, ...options }) {

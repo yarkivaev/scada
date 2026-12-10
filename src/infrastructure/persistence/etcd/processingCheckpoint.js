@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { processingError } from '../../../application/streamProcessing/processingError.js';
 import { assertSeparateEtcd } from './separateEtcd.js';
-import { checkpointTask, parseProcessingCheckpoint, processingCheckpointActions, validId, validTask } from '../../../application/streamProcessing/checkpointIdentity.js';
+import { parseProcessingCheckpoint, processingCheckpointActions } from '../../../application/streamProcessing/checkpointIdentity.js';
+import { assignmentGeneration, assignmentValue, checkpointAddresses, ownerMatches, producerKey } from './processingOwner.js';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
 
 function encode(value) { return Buffer.from(value).toString('base64'); }
@@ -18,26 +19,6 @@ function sameValue(key, row) { return { key: encode(key), target: 'VALUE', resul
 
 function stale() { return processingError('STALE_OWNERSHIP', 'Worker checkpoint ownership is no longer current'); }
 function conflict() { return processingError('CHECKPOINT_CONFLICT', 'Worker checkpoint revision conflicts with durable state'); }
-function matches(owner, identity) {
-    return owner?.generation === identity.generation && owner.sessionId === identity.sessionId;
-}
-
-function producerKey(prefix, producer) {
-    if (!producer) { return null; }
-    if (!validTask(producer.task) || !validId(producer.targetId) || !validId(producer.producerTargetId)
-        || producer.targetId === producer.producerTargetId) { throw new TypeError('Invalid reserved producer checkpoint target'); }
-    return `${prefix}/targets/${encodeURIComponent(producer.producerTargetId)}/head`;
-}
-
-function addresses(prefix, identity, producer, evidenceRoot) {
-    const taskKey = jsonDigest(identity.task);
-    if (producer && (identity.targetId !== producer.targetId || taskKey !== jsonDigest(checkpointTask(producer.task)))) { throw stale(); }
-    const root = `${prefix}/worker-checkpoints/${encodeURIComponent(identity.targetId)}/${taskKey}`;
-    return { owner: `${root}/owner`, generation: `${root}/generation`, checkpoint: `${root}/checkpoint`,
-        producer: producerKey(prefix, producer), producerTargetId: producer?.producerTargetId,
-        evidence: identity.outputId && producer && `${evidenceRoot}/${identity.outputId}` };
-}
-
 async function view(call, keys, withProducer = false) {
     const addressesToRead = [keys.owner, keys.generation, keys.checkpoint, ...(withProducer && keys.producer ? [keys.producer] : []), ...(keys.evidence ? [keys.evidence] : [])];
     const result = await call('/v3/kv/txn', { compare: [], success: addressesToRead.map(range), failure: [] });
@@ -62,11 +43,12 @@ function witnessAdvance(keys, rows, prior, generation) {
 }
 
 function nextClaim(keys, rows, identity) {
-    const prior = decode(rows.generation) ?? 0;
+    const previous = decode(rows.generation);
+    const prior = assignmentGeneration(keys, previous, identity.generation);
     const current = decode(rows.owner);
-    if (identity.generation < prior || (current?.generation === identity.generation && !matches(current, identity))) { throw stale(); }
+    if (identity.generation < prior || (current?.generation === identity.generation && !ownerMatches(keys, current, identity))) { throw stale(); }
     const compare = [version(keys.owner, rows.owner), version(keys.generation, rows.generation)];
-    const success = identity.generation > prior ? [put(keys.generation, identity.generation)] : [];
+    const success = identity.generation > prior ? [put(keys.generation, assignmentValue(keys, identity.generation))] : [];
     if (keys.producer && identity.generation > prior) {
         compare.push(version(keys.producer, rows.producer));
         success.push(witnessAdvance(keys, rows, prior, identity.generation));
@@ -88,37 +70,37 @@ async function leaseWrite(call, ttl, keys, grant) {
     return false;
 }
 
-function active(rows, identity) {
+function active(keys, rows, identity) {
     const owner = decode(rows.owner);
-    if (!matches(owner, identity)) { throw stale(); }
+    if (!ownerMatches(keys, owner, identity)) { throw stale(); }
     return owner;
 }
 
 async function load(call, keys, identity) {
     const rows = await view(call, keys);
-    active(rows, identity);
+    active(keys, rows, identity);
     return decode(rows.checkpoint);
 }
 
 async function claim(call, ttl, keys, identity) {
     const rows = await view(call, keys, true);
     const grant = nextClaim(keys, rows, identity);
-    const owner = matches(grant.current, identity) ? grant.current
-        : { generation: identity.generation, sessionId: identity.sessionId, epoch: randomUUID() };
+    const owner = ownerMatches(keys, grant.current, identity) ? grant.current
+        : { generation: identity.generation, sessionId: identity.sessionId, epoch: randomUUID(), ...(!keys.legacy && { taskKey: keys.taskKey }) };
     if (!await leaseWrite(call, ttl, keys, { ...grant, owner })) { throw stale(); }
     return await load(call, keys, identity);
 }
 
 async function renew(call, ttl, keys, identity) {
     const rows = await view(call, keys);
-    const owner = active(rows, identity);
+    const owner = active(keys, rows, identity);
     if (!await leaseWrite(call, ttl, keys, { compare: [version(keys.owner, rows.owner)], success: [], owner })) { throw stale(); }
     return { renewed: true };
 }
 
 async function release(call, keys, identity) {
     const rows = await view(call, keys);
-    if (!matches(decode(rows.owner), identity)) { return { released: false }; }
+    if (!ownerMatches(keys, decode(rows.owner), identity)) { return { released: false }; }
     const remove = { request_delete_range: { key: encode(keys.owner) } };
     return { released: await compareWrite(call, [sameValue(keys.owner, rows.owner)], [remove]) };
 }
@@ -129,7 +111,7 @@ function alreadyCommitted(record, checkpoint) {
 
 async function verifyCommitRace(call, keys, identity, owner, receipt) {
     const next = await view(call, keys);
-    if (active(next, identity).epoch !== owner.epoch) { throw stale(); }
+    if (active(keys, next, identity).epoch !== owner.epoch) { throw stale(); }
     if (alreadyCommitted(decode(next.checkpoint), identity.checkpoint)) { return receipt; }
     throw conflict();
 }
@@ -137,7 +119,7 @@ async function verifyCommitRace(call, keys, identity, owner, receipt) {
 async function commit(call, keys, identity) {
     const { expectedRevision, checkpoint } = identity;
     const rows = await view(call, keys);
-    const owner = active(rows, identity);
+    const owner = active(keys, rows, identity);
     const record = decode(rows.checkpoint);
     const receipt = { committed: true, revision: checkpoint.revision };
     if (alreadyCommitted(record, checkpoint)) { return receipt; }
@@ -150,19 +132,19 @@ async function commit(call, keys, identity) {
 async function certify(call, keys, identity, buildEvidence) {
     if (!keys.evidence) { throw processingError('BAD_REQUEST', 'No processing evidence scope is configured'); }
     const rows = await view(call, keys, true);
-    const owner = active(rows, identity);
+    const owner = active(keys, rows, identity);
     const proof = buildEvidence({ identity, witness: decode(rows.producer), stored: decode(rows.checkpoint)?.checkpoint,
         prior: decode(rows.proof), producerTargetId: keys.producerTargetId });
     const compare = [sameValue(keys.owner, rows.owner), version(keys.checkpoint, rows.checkpoint),
         version(keys.producer, rows.producer), version(keys.evidence, rows.proof)];
     if (await compareWrite(call, compare, [put(keys.evidence, proof)])) { return { certified: true }; }
     const next = await view(call, keys, true);
-    if (active(next, identity).epoch !== owner.epoch || next.producer?.mod_revision !== rows.producer.mod_revision) { throw stale(); }
+    if (active(keys, next, identity).epoch !== owner.epoch || next.producer?.mod_revision !== rows.producer.mod_revision) { throw stale(); }
     if (jsonDigest(decode(next.proof)) !== jsonDigest(proof)) { throw conflict(); }
     return { certified: true };
 }
 
-export default function processingCheckpointStore(call, { assigned, prefix = '/scada/processing-state', ttl = 30, producer, evidence } = {}) {
+export default function processingCheckpointStore(call, { assigned, prefix = '/scada/processing-state', ttl = 30, producer, evidence, legacyTaskOwnership = false } = {}) {
     if (typeof call !== 'function' || typeof assigned !== 'function' || typeof prefix !== 'string'
         || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl < 1) {
         throw new TypeError('Invalid edge worker checkpoint store options');
@@ -175,7 +157,7 @@ export default function processingCheckpointStore(call, { assigned, prefix = '/s
     return Object.fromEntries(actions.map(action => {
         return [action, async input => {
             const identity = parseProcessingCheckpoint(action, input, evidence?.parse);
-            const keys = addresses(prefix, identity, producer, evidenceRoot);
+            const keys = checkpointAddresses(prefix, identity, producer, evidenceRoot, legacyTaskOwnership);
             if (Object.hasOwn(writers, action)) {
                 if (await assigned(identity) !== true) { throw stale(); }
                 return await writers[action](call, ttl, keys, identity);

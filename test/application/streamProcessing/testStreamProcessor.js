@@ -52,6 +52,29 @@ describe('stream processing targets', function () {
         await Promise.all([original.stop(), parallel.stop()]);
     });
 
+    it('assigns each target to one run per generation while keeping run checkpoints separate', async function () {
+        const store = processingCheckpointStore(memoryEtcd().call, { assigned() { return true; } });
+        const backfill = { ...first, task: { ...scope.task, runId: 'backfill' }, sessionId: 'other' };
+        const live = processor(store, first);
+        await live.start();
+        await live.accept({ id: 'live-1', value: 4 });
+        await assert.rejects(processor(store, backfill).start(), { code: 'STALE_OWNERSHIP' });
+        await live.stop();
+        await assert.rejects(processor(store, backfill).start(), { code: 'STALE_OWNERSHIP' });
+
+        const nextIdentity = { ...backfill, generation: 2 };
+        const next = processor(store, nextIdentity);
+        await next.start();
+        await assert.rejects(store.load(first), { code: 'STALE_OWNERSHIP' });
+        assert.equal((await store.load(nextIdentity)).checkpoint.position, 0);
+        await next.stop();
+        const resumedIdentity = { ...first, generation: 3 };
+        const resumed = processor(store, resumedIdentity);
+        await resumed.start();
+        assert.equal((await store.load(resumedIdentity)).checkpoint.state.total, 4);
+        await resumed.stop();
+    });
+
     it('preserves a legacy task address when the new processor identifier names the same task', async function () {
         const store = processingCheckpointStore(memoryEtcd().call, { assigned() { return true; } });
         const old = { ...first, task: { machineId: 'kiln-alerts', source: 'readings', runId: 'live' } };
