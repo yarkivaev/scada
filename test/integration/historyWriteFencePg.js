@@ -45,6 +45,26 @@ describe('fenced segment recipient on Postgres', function() {
     });
     after(async function() { await pool?.end(); await container?.stop(); });
 
+    it('reads active geometry, retired ancestry and markup at one canonical position', async function() {
+        const { default: segmentStateArchive } = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const archive = segmentStateArchive(pool);
+        const targetId = randomUUID();
+        const root = { segmentId: 'root', revision: 1, start: 10, end: 40, state: 'stopped', predecessorIds: [], retired: false };
+        const mark = { annotationId: 'cause', segmentId: 'root', revision: 1, start: 15, end: 35, value: 'inspection' };
+        const current = { ...root, segmentId: 'current', start: 20, predecessorIds: ['root'] };
+        await archive.apply({ targetId, commandId: 'import', position: 1, segments: [root], markup: [mark] });
+        await archive.apply({ targetId, commandId: 'split', position: 2,
+            segments: [{ ...root, revision: 2, retired: true }, current], markup: [] });
+        const range = await archive.timelineSnapshot(targetId, { from: 20, to: 25 });
+        assert.equal(range.position, 2);
+        assert.deepEqual(range.segments, [current]);
+        assert.deepEqual(range.lineage.map(({ segmentId }) => { return segmentId; }).sort(), ['current', 'root']);
+        assert.deepEqual(range.markup, [mark]);
+        assert.deepEqual(await archive.timelineSnapshot(targetId, { segmentId: 'root' }),
+            { position: 2, segments: [], lineage: [], markup: [] });
+        assert.deepEqual((await archive.timelineSnapshot(targetId, { latest: true })).segments, [current]);
+    });
+
     it('serializes canonical archive replays and retains annotations and retired segment identities', async function() {
         const {default:segmentStateArchive} = await import('../../src/infrastructure/persistence/pg/segmentStateArchive.js');
         const archive = segmentStateArchive(pool);

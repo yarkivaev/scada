@@ -1,3 +1,5 @@
+import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
+
 function relatedSegments(segment, ancestors) {
     const related = new Set();
     const pending = [segment];
@@ -17,21 +19,27 @@ function clippedMarkup(segment, related, annotations) {
     }).filter(mark => { return mark.start < mark.end; });
 }
 
-function pieces(marks) {
+function annotationValue({ value, data }) {
+    return { value, ...(data?.tags && { tags: data.tags }), ...(data?.properties && { properties: data.properties }) };
+}
+
+function pieces(marks, segmentId) {
     const boundaries = [...new Set(marks.flatMap(({ start, end }) => { return [start, end]; }))].sort((a, b) => { return a - b; });
     return boundaries.slice(1).flatMap((end, index) => {
         const start = boundaries[index];
-        const active = marks.filter(mark => { return mark.start <= start && mark.end >= end; });
+        const covering = marks.filter(mark => { return mark.start <= start && mark.end >= end; });
+        const direct = covering.filter(mark => { return mark.segmentId === segmentId; });
+        const active = direct.length ? direct : covering;
         if (active.length === 0) { return []; }
         const annotationIds = [...new Set(active.map(mark => { return mark.annotationId; }))].sort();
-        const values = new Set(active.map(mark => { return mark.value; }));
-        const [{ value }] = active;
-        return [{ start, end, annotationIds, ...(values.size === 1 ? { value } : { conflict: true }) }];
+        const values = active.map(annotationValue);
+        const unique = new Set(values.map(jsonDigest));
+        return [{ start, end, annotationIds, ...(unique.size === 1 ? values[0] : { conflict: true }) }];
     });
 }
 
 /** Read projection only. Edits retain their original identity and source interval. */
 export default function projectSegmentMarkup(segment, ancestors, annotations) {
     if (segment.retired) { return []; }
-    return pieces(clippedMarkup(segment, relatedSegments(segment, ancestors), annotations));
+    return pieces(clippedMarkup(segment, relatedSegments(segment, ancestors), annotations), segment.segmentId);
 }

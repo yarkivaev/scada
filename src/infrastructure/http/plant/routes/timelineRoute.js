@@ -3,6 +3,7 @@ import machineInPlant from '../../../../application/machineInPlant.js';
 import allowedSegmentTags from '../allowedSegmentTags.js';
 import { segmentItems } from '../json/segmentJson.js';
 import timelineOperator from '../timelineOperator.js';
+import sendCanonical, { sendCanonicalError } from './canonicalTimelineUpdate.js';
 import { errorResponse, jsonResponse, readBody, route, sendRouteError } from '@yarkivaev/simple-server';
 
 async function handleOperatorWrite(gate, parsed, write) {
@@ -54,47 +55,12 @@ async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
     return rejectTagsForRow(row, parsed, machineId, res, decorate);
 }
 
-function canonicalInput(parsed) {
-    const { segmentId, expectedRevision, commandId } = parsed;
-    return typeof segmentId === 'string' && segmentId.length > 0 && segmentId.length <= 240
-        && typeof commandId === 'string' && commandId.length > 0 && commandId.length <= 240
-        && Number.isSafeInteger(expectedRevision) && expectedRevision > 0;
-}
-
-async function sendCanonical(canonical, parsed, { machineId, gate, res, decorate }) {
-    if (!canonical) {
-        errorResponse('SERVICE_UNAVAILABLE', 'Canonical timeline is unavailable', 503).send(res);
-        return;
-    }
-    if (!canonicalInput(parsed)) {
-        errorResponse('BAD_REQUEST', 'Segment ID, expected revision and command ID are required', 400).send(res);
-        return;
-    }
-    const row = await canonical.rowById(parsed.segmentId);
-    if (!row) {
-        errorResponse('NOT_FOUND', 'Segment ID was not found', 404).send(res);
-        return;
-    }
-    if (await rejectTagsForRow(row, parsed, machineId, res, decorate)) { return; }
-    const audit = await gate.resolve(parsed);
-    jsonResponse(await canonical.update(parsed, audit)).send(res);
-}
-
-function sendCanonicalError(res, err) {
-    if (['CONFLICT', 'STALE_ENTITY', 'STALE_TARGET', 'COMMAND_ID_REUSED'].includes(err.code)) {
-        errorResponse(err.code, err.message, 409).send(res);
-        return true;
-    }
-    if (['MARKUP_LEADER_REQUIRED', 'WRITER_REQUIRED'].includes(err.code)) {
-        errorResponse(err.code, err.message, 503).send(res);
-        return true;
-    }
-    return false;
-}
-
 async function handleSegmentWrite(timeline, parsed, context) {
     if (timeline.canonical || Object.hasOwn(parsed, 'segmentId')) {
-        await sendCanonical(timeline.canonical, parsed, context);
+        const { gate, res, machineId, decorate } = context;
+        await sendCanonical(timeline.canonical, parsed, { gate, res, rejectTags(row) {
+            return rejectTagsForRow(row, parsed, machineId, res, decorate);
+        } });
         return;
     }
     const { machineId, gate, res, decorate } = context;

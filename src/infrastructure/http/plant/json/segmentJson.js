@@ -16,9 +16,9 @@ export default function segmentJson(row, clock) {
         end: live ? clock().toISOString() : row.end_time.toISOString(),
         duration: row.duration
     };
-    if (row.segmentId) {
-        Object.assign(mapped, { segmentId: row.segmentId, revision: row.revision });
-    }
+    if (row.segmentId) { Object.assign(mapped, { segmentId: row.segmentId, revision: row.revision,
+        ...(Number.isSafeInteger(row.targetRevision) && { targetRevision: row.targetRevision }),
+        ...(row.markup?.length && { markup: row.markup }) }); }
     if (row.kind) {
         mapped.kind = row.kind;
     }

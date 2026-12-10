@@ -32,7 +32,7 @@ function retireSegment({ segmentId, expectedRevision }, known) {
 }
 
 function applyMarkup(change, segments, annotations) {
-    const { annotationId, segmentId, expectedRevision, expectedSegmentRevision, start, end, value } = change;
+    const { annotationId, segmentId, expectedRevision, expectedSegmentRevision, start, end, value, data } = change;
     const previous = annotations.get(annotationId);
     const segment = segments.get(segmentId);
     checkedVersion(previous, annotationId, expectedRevision);
@@ -43,7 +43,8 @@ function applyMarkup(change, segments, annotations) {
     if (value === null && !previous || end <= start || value !== null && (start < segment.start || segment.end !== null && end > segment.end)) {
         throw commandError('INVALID_ANNOTATION', 'Annotation interval or deletion is invalid');
     }
-    return { annotationId: annotationId ?? randomUUID(), revision: (previous?.revision ?? 0) + 1, segmentId, start, end, value };
+    return { annotationId: annotationId ?? randomUUID(), revision: (previous?.revision ?? 0) + 1, segmentId, start, end, value,
+        ...(data !== undefined && { data }) };
 }
 
 export default function segmentChanges(command, view) {

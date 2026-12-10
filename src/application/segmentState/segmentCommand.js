@@ -23,7 +23,8 @@ const markup = z.strictObject({
     expectedSegmentRevision: version,
     start: timestamp,
     end: timestamp,
-    value: z.string().min(1).max(160).nullable()
+    value: z.string().max(160).nullable(),
+    data: z.json().optional()
 });
 
 const command = z.strictObject({

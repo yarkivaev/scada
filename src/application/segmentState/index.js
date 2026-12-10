@@ -1,5 +1,6 @@
 export { default as segmentAuthority } from './segmentAuthority.js';
 export { default as targetLeadership } from './targetLeadership.js';
+export { default as segmentTargetRuntime } from './segmentTargetRuntime.js';
 export { default as openIsolatedSegmentState } from './openIsolatedSegmentState.js';
 export { default as etcdSegmentStore } from '../../infrastructure/persistence/etcd/segmentStore.js';
 export { default as etcdHistoricalJobs } from '../../infrastructure/persistence/etcd/historicalJobs.js';
@@ -14,3 +15,5 @@ export { historicalAdmissionRoutes, historicalHttpClient, historicalProposalRout
 export { default as relaySegmentJournal } from './relaySegmentJournal.js';
 export { default as recoverArchiveGap } from './recoverArchiveGap.js';
 export { default as projectSegmentMarkup } from './projectSegmentMarkup.js';
+export { default as canonicalTimelineRead } from './canonicalTimelineRead.js';
+export { default as canonicalTimelineWrite } from './canonicalTimelineWrite.js';

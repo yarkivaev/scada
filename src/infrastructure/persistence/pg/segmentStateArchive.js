@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
+import segmentArchiveTimeline from './segmentArchiveTimeline.js';
 
 const id = z.string().min(1);
 const timestamp = z.number().int();
@@ -12,7 +13,7 @@ const committedEvent = z.strictObject({
     segments:z.array(z.strictObject({segmentId:id,revision:version,start:timestamp,end:timestamp.nullable(),
         state:z.string(),predecessorIds:z.array(id),retired:z.boolean(),data:z.json().optional()})),
     markup:z.array(z.strictObject({annotationId:id,revision:version,segmentId:id,start:timestamp,end:timestamp,
-        value:z.string().nullable()}))
+        value:z.string().nullable(),data:z.json().optional()}))
 });
 
 function archiveError(code,message) {
@@ -199,6 +200,9 @@ export default function segmentStateArchive(pool) {
         },
         context(targetId,range) {
             return readContext(pool,targetId,range);
+        },
+        timelineSnapshot(targetId,range) {
+            return segmentArchiveTimeline(pool,targetId,range);
         }
     };
 }

@@ -35,6 +35,8 @@ CREATE TABLE segment_state_archive_markup (
     FOREIGN KEY (target_id, segment_id) REFERENCES segment_state_archive_segments(target_id, segment_id)
 );
 
+CREATE INDEX segment_state_archive_markup_segment ON segment_state_archive_markup(target_id, segment_id);
+
 DO $$ BEGIN
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'supervisor_sink') THEN
         GRANT SELECT, INSERT, UPDATE ON segment_state_archive_cursors, segment_state_archive_segments,

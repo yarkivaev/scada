@@ -4,7 +4,10 @@ import { setTimeout as pause } from 'node:timers/promises';
 import amqplib from 'amqplib';
 import pg from 'pg';
 import { controlClient } from '../../src/application/control/index.js';
-import { etcdSegmentStore, segmentArchiveAmqp, segmentAuthority, segmentJournalAmqp, segmentStateArchive } from '../../src/application/segmentState/index.js';
+import {
+    canonicalTimelineRead, canonicalTimelineWrite, etcdSegmentStore, segmentArchiveAmqp,
+    segmentAuthority, segmentJournalAmqp, segmentStateArchive
+} from '../../src/application/segmentState/index.js';
 
 const url = process.env.SEGMENT_STATE_TEST_AMQP_URL;
 const root = `segments-${randomUUID()}`;
@@ -18,6 +21,17 @@ const sender = segmentJournalAmqp({ url, exchange: root, routingKey: targetId, s
 const receiver = segmentArchiveAmqp({ url, queue: root, targetIds: [targetId], archive,
     quarantine(record) { assert.fail(`Unexpected archive rejection: ${record.code}`); } });
 const broker = await amqplib.connect(url);
+
+async function waitForPosition(position) {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+        // Broker confirmation and the archive commit are independent.
+        // eslint-disable-next-line no-await-in-loop
+        if (await archive.position(targetId) === position) { return; }
+        // eslint-disable-next-line no-await-in-loop
+        await pause(100);
+    }
+    assert.equal(await archive.position(targetId), position);
+}
 
 try {
     const channel = await broker.createChannel();
@@ -49,19 +63,29 @@ try {
     await receiver.start();
     await sender.start();
     assert.equal(await sender.drain(targetId), 3);
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-        // The consumer writes to PostgreSQL independently of the publisher confirmation.
-        // eslint-disable-next-line no-await-in-loop
-        if (await archive.position(targetId) === 3) { break; }
-        // eslint-disable-next-line no-await-in-loop
-        await pause(100);
-    }
-    assert.equal(await archive.position(targetId), 3);
+    await waitForPosition(3);
     assert.equal((await archive.readSegment(targetId, segmentId)).start, 500);
     const { rows } = await pool.query('SELECT document FROM segment_state_archive_markup WHERE target_id=$1', [targetId]);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].document.segmentId, segmentId);
     assert.equal(rows[0].document.value, 'maintenance');
+    const edits = canonicalTimelineWrite({ targetId, archive, authority, store, commit(command) {
+        return authority.commit(command, { writer: successor, markup });
+    } });
+    const timeline = canonicalTimelineRead({ targetId, archive });
+    const selected = await timeline.rowById(segmentId);
+    const edit = { segmentId, expectedRevision: selected.revision, targetRevision: selected.targetRevision,
+        commandId: 'operator-edit', tags: ['inspection'], properties: { reason: 'maintenance report' } };
+    const audit = { id: 51, displayName: 'Example operator', decidedAt: new Date(3000) };
+    const receipt = await edits.update(edit, audit);
+    assert.deepEqual(await edits.replay(edit, { ...audit, decidedAt: new Date(3500) }), receipt);
+    assert.equal(await sender.drain(targetId), 1);
+    await waitForPosition(4);
+    const updated = await timeline.rowById(segmentId);
+    assert.deepEqual(updated.tags, ['inspection']);
+    assert.deepEqual(updated.properties, edit.properties);
+    assert.equal(updated.start_time.getTime(), 500);
+    assert.equal(updated.targetRevision, 4);
     process.stdout.write('canonical segment creation, markup, failover, duplicate/out-of-order delivery and stable archive ID passed\n');
 } finally {
     try { await Promise.all([sender.stop(), receiver.stop()]); }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
+import { jsonDigest } from '../../replication/canonicalJSON.js';
 
 const emptyHead = Object.freeze({ revision: 0, checkpoint: null });
 
@@ -32,6 +33,7 @@ function journal(root, position) {
     return `${root}/journal/${String(position).padStart(16, '0')}`;
 }
 function receipt(root, id) { return `${root}/receipts/${keyPart(id)}`; }
+function prepared(root, id) { return `${root}/prepared/${keyPart(id)}`; }
 function segment(root, id) { return `${root}/segments/${keyPart(id)}`; }
 function annotation(root, id) { return `${root}/annotations/${keyPart(id)}`; }
 function referenced(command) {
@@ -90,6 +92,31 @@ async function elect(call, key, ttl, previous) {
     return null;
 }
 
+async function readPrepared(call, key, fingerprint) {
+    const result = await call('/v3/kv/range', range(key).request_range);
+    const row = decode(result.kvs?.[0]);
+    if (row && row.fingerprint !== fingerprint) {
+        throw commandError('COMMAND_ID_REUSED', 'Command ID was already used for different input');
+    }
+    return row?.outcome ?? null;
+}
+
+async function prepareCommand(call, key, request, build) {
+    const fingerprint = jsonDigest(request);
+    const prior = await readPrepared(call, key, fingerprint);
+    if (prior) { return prior; }
+    const outcome = await build();
+    const record = { fingerprint, outcome };
+    if (!outcome || Buffer.byteLength(JSON.stringify(record)) > 128 * 1024) {
+        throw commandError('COMMAND_CAPACITY', 'Cannot persist prepared command outcome');
+    }
+    const decision = await call('/v3/kv/txn', { compare: [missing(key)], success: [put(key, record)], failure: [] });
+    if (decision.succeeded === true) { return outcome; }
+    const saved = await readPrepared(call, key, fingerprint);
+    if (!saved) { throw commandError('CONFLICT', 'Prepared command disappeared during admission'); }
+    return saved;
+}
+
 export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15 } = {}) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl <= 0) {
         throw new TypeError('Invalid segment state store options');
@@ -129,6 +156,12 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         async publishedPosition(id) { return await get(`${target(id)}/published`) ?? 0; },
         advancePublished(id, position) { return advancePublished(call, target(id), position); },
         readReceipt(id, commandId) { return get(receipt(target(id), commandId)); },
+        readPreparedCommand(request) {
+            return readPrepared(call, prepared(target(request.targetId), request.commandId), jsonDigest(request));
+        },
+        prepareCommand(request, build) {
+            return prepareCommand(call, prepared(target(request.targetId), request.commandId), request, build);
+        },
         readForCommit(command) { return readView(call, target, command); },
         commit
     };
