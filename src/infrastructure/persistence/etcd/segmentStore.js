@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { markupFieldKey } from '../../../application/segmentState/segmentMarkupEdits.js';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
 import segmentTargetSnapshot from './segmentTargetSnapshot.js';
@@ -37,6 +38,9 @@ function receipt(root, id) { return `${root}/receipts/${keyPart(id)}`; }
 function prepared(root, id) { return `${root}/prepared/${keyPart(id)}`; }
 function segment(root, id) { return `${root}/segments/${keyPart(id)}`; }
 function annotation(root, id) { return `${root}/annotations/${keyPart(id)}`; }
+function markupField(root, { segmentId, field }) {
+    return `${root}/markup-fields/${keyPart(segmentId)}/${keyPart(field)}`;
+}
 function referenced(command) {
     return [...new Set([...command.segments, ...command.retire, ...command.markup].map(row => { return row.segmentId; }).filter(Boolean))];
 }
@@ -53,14 +57,21 @@ async function readView(call, target, command) {
     const segmentIds = referenced(command);
     const annotationIds = command.markup.flatMap(row => { return row.annotationId ? [row.annotationId] : []; });
     const sources = command.sourceRevisions.map(source => { return `${target(source.targetId)}/head`; });
+    const fieldKeys = new Map(command.markup.filter(row => { return row.field !== undefined; }).map(row => {
+        return [markupFieldKey(row), markupField(root, row)];
+    }));
     const keys = [`${root}/head`, receipt(root, command.commandId), ...segmentIds.map(id => { return segment(root, id); }),
-        ...annotationIds.map(id => { return annotation(root, id); }), ...sources];
+        ...annotationIds.map(id => { return annotation(root, id); }), ...sources, ...fieldKeys.values()];
     const result = await call('/v3/kv/txn', { compare: [], success: keys.map(range), failure: [] });
     const [head, stored, ...rows] = rowsFromTxn(result, keys.length);
     return {
         head: decode(head) ?? emptyHead, version: head?.mod_revision, receipt: decode(stored),
         segments: new Map(segmentIds.map((id, index) => { return [id, decode(rows[index])]; })),
         markup: new Map(annotationIds.map((id, index) => { return [id, decode(rows[segmentIds.length + index])]; })),
+        fieldKeys,
+        markupFields: new Map([...fieldKeys.keys()].map((key, index) => {
+            return [key, decode(rows[segmentIds.length + annotationIds.length + sources.length + index]) ?? []];
+        })),
         dependencies: sources.map((key, index) => {
             const row = rows[segmentIds.length + annotationIds.length + index];
             return { key, version: row?.mod_revision, position: decode(row)?.revision ?? 0,
@@ -118,6 +129,23 @@ async function prepareCommand(call, key, request, build) {
     return saved;
 }
 
+function decisionChecks(root, markupKey, command, tokens, view) {
+    return [
+        ...fence(`${root}/writer`, tokens.writer), ...(command.markup.length ? fence(markupKey, tokens.markup) : []),
+        version(`${root}/head`, view.version), missing(receipt(root, command.commandId)),
+        ...view.dependencies.map(source => { return version(source.key, source.version); })
+    ];
+}
+
+async function refuse(call, root, markupKey, { command, tokens, view, receipt: saved }) {
+    const result = await call('/v3/kv/txn', {
+        compare: decisionChecks(root, markupKey, command, tokens, view),
+        success: [put(receipt(root, command.commandId), saved)],
+        failure: []
+    });
+    return result.succeeded === true;
+}
+
 export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15 } = {}) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl <= 0) {
         throw new TypeError('Invalid segment state store options');
@@ -128,21 +156,17 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         const result = await call('/v3/kv/range', range(key).request_range);
         return decode(result.kvs?.[0]);
     }
-    async function commit({ command, tokens, view, head, event, receipt: saved }) {
+    async function commit({ command, tokens, view, head, event, markupFields, receipt: saved }) {
         const root = target(command.targetId);
         const headKey = `${root}/head`;
         const receiptKey = receipt(root, command.commandId);
-        const compare = [
-            ...fence(`${root}/writer`, tokens.writer), ...(command.markup.length ? fence(markupKey, tokens.markup) : []),
-            version(headKey, view.version), missing(receiptKey),
-            ...view.dependencies.map(source => { return version(source.key, source.version); })
-        ];
         const success = [
             put(headKey, head), put(receiptKey, saved), put(journal(root, head.revision), event),
             ...event.segments.map(row => { return put(segment(root, row.segmentId), row); }),
-            ...event.markup.map(row => { return put(annotation(root, row.annotationId), row); })
+            ...event.markup.map(row => { return put(annotation(root, row.annotationId), row); }),
+            ...[...markupFields].map(([id, intervals]) => { return put(view.fieldKeys.get(id), intervals); })
         ];
-        const result = await call('/v3/kv/txn', { compare, success, failure: [] });
+        const result = await call('/v3/kv/txn', { compare: decisionChecks(root, markupKey, command, tokens, view), success, failure: [] });
         return result.succeeded === true;
     }
     return {
@@ -165,6 +189,7 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
             return prepareCommand(call, prepared(target(request.targetId), request.commandId), request, build);
         },
         readForCommit(command) { return readView(call, target, command); },
-        commit
+        commit,
+        refuse(transaction) { return refuse(call, target(transaction.command.targetId), markupKey, transaction); }
     };
 }

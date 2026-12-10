@@ -6,7 +6,7 @@ let canonicalTimelineWrite;
 const targetId = 'oven/phase';
 const audit = { id: 42, displayName: 'Supervisor', decidedAt: new Date(1500) };
 
-async function fixture() {
+async function fixture(markupFixture) {
     const store = etcdSegmentStore(memoryEtcd().call);
     const authority = segmentAuthority(store);
     const writer = await store.claimTarget(targetId);
@@ -14,12 +14,21 @@ async function fixture() {
     const created = await authority.commit({ targetId, commandId: 'initial', expectedRevision: 0,
         segments: [{ start: 1000, end: 2000, state: 'off' }] }, { writer });
     const [segmentId] = created.segmentIds;
+    let annotations = [];
+    if (markupFixture) {
+        await authority.commit({ targetId, commandId: 'existing-edits', expectedRevision: 1,
+            markup: markupFixture.map(change => {
+                return { segmentId, expectedSegmentRevision: 1, start: 1000, end: 2000, ...change };
+            }) }, { writer, markup });
+        ({ markup: annotations } = await authority.readChange(targetId, 2));
+    }
+    const targetRevision = markupFixture ? 2 : 1;
     const archive = { async timelineSnapshot() {
-        return { position: 1, segments: [await authority.readSegment(targetId, segmentId)], markup: [] };
+        return { position: targetRevision, segments: [await authority.readSegment(targetId, segmentId)], markup: annotations };
     } };
     const edits = canonicalTimelineWrite({ targetId, archive, authority, store,
         commit(command) { return authority.commit(command, { writer, markup }); } });
-    const patch = { segmentId, expectedRevision: 1, targetRevision: 1, commandId: 'edit', tags: ['repair'], properties: { note: 'r' } };
+    const patch = { segmentId, expectedRevision: 1, targetRevision, commandId: 'edit', tags: ['repair'], properties: { note: 'r' } };
     return { edits, authority, patch };
 }
 
@@ -43,4 +52,11 @@ describe('canonical timeline markup writes', () => {
         await edits.update(patch, audit);
         await assert.rejects(edits.update({ ...patch, commandId: 'second' }, audit), { code: 'STALE_TARGET' });
     });
+    it('replaces legacy tags while keeping independent fields intact', async () => {
+        const { edits, authority, patch } = await fixture([{ value: 'old tag' }, { field: 'note', value: 'keep this' }]);
+        await edits.update(patch, audit);
+        const { markup } = await authority.readChange(targetId, 3);
+        assert.deepEqual(markup.map(row => { return [row.field, row.value]; }), [[undefined, null], [undefined, 'repair']]);
+    });
+
 });

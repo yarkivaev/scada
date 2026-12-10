@@ -47,7 +47,7 @@ function plan(patch, audit, { segments: [segment], markup }) {
     const { targetId, commandId, segmentId, targetRevision, expectedRevision } = patch;
     const operator = { ...(audit.id !== undefined && { id: audit.id }), displayName: audit.displayName,
         decidedAt: audit.decidedAt.toISOString() };
-    const expired = markup.filter(mark => { return mark.segmentId === segmentId && mark.value !== null; }).map(mark => {
+    const expired = markup.filter(mark => { return mark.segmentId === segmentId && mark.field === undefined && mark.value !== null; }).map(mark => {
         const { annotationId, start, end, revision } = mark;
         return { annotationId, expectedRevision: revision, segmentId, expectedSegmentRevision: expectedRevision, start, end, value: null };
     });

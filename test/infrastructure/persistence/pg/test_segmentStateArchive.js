@@ -56,6 +56,16 @@ describe('canonical PostgreSQL segment archive', function() {
         assert.equal(queries.at(-1).sql,'COMMIT');
     });
 
+    it('preserves independent markup fields when applying a committed event', async function() {
+        const {default:segmentStateArchive} = await import('../../../../src/infrastructure/persistence/pg/segmentStateArchive.js');
+        const {pool,queries} = archiveConnection();
+        const row = {annotationId:'note-1',segmentId:'phase',revision:1,start:1000,end:1500,field:'note',value:'check bearing'};
+        const event = {targetId:'line-1',position:1,commandId:'scoped-edit',segments:[],markup:[row]};
+        assert.equal(await segmentStateArchive(pool).apply(event),true);
+        const projection = queries.find(({sql}) => { return sql.startsWith('INSERT INTO segment_state_archive_markup'); });
+        assert.deepEqual(JSON.parse(projection.parameters[1]),[row]);
+    });
+
     it('reads the archive cursor and segment rows in the same database statement', async function() {
         const {default:segmentStateArchive} = await import('../../../../src/infrastructure/persistence/pg/segmentStateArchive.js');
         const segment = {segmentId:'stable-id',start:2000,end:null};

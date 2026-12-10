@@ -21,6 +21,7 @@ const markup = z.strictObject({
     expectedRevision: version.optional(),
     segmentId: id,
     expectedSegmentRevision: version,
+    field: id.optional(),
     start: timestamp,
     end: timestamp,
     value: z.string().max(160).nullable(),

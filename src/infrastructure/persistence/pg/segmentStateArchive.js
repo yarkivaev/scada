@@ -15,7 +15,7 @@ const committedEvent = z.strictObject({
     segments:z.array(z.strictObject({segmentId:id,revision:version,start:timestamp,end:timestamp.nullable(),
         state:z.string(),predecessorIds:z.array(id),retired:z.boolean(),data:z.json().optional()})),
     markup:z.array(z.strictObject({annotationId:id,revision:version,segmentId:id,start:timestamp,end:timestamp,
-        value:z.string().nullable(),data:z.json().optional()}))
+        field:id.max(240).optional(),value:z.string().nullable(),data:z.json().optional()}))
 });
 
 function archiveError(code,message) {

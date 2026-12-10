@@ -42,4 +42,19 @@ describe('canonical timeline reads', () => {
         assert.deepEqual(row.tags, []);
         assert.equal(row.markup[0].conflict, true);
     });
+    it('exposes independent fields without changing legacy whole-segment tags or properties', async () => {
+        const segment = example('segment', 1000, 2000);
+        const archive = { async timelineSnapshot() {
+            return { position: 3, segments: [segment], lineage: [segment], markup: [
+                { annotationId: 'reason', segmentId: 'segment', start: 1000, end: 2000, value: 'repair',
+                    data: { tags: ['repair'], properties: { category: 'maintenance' } } },
+                { annotationId: 'note', segmentId: 'segment', start: 1050, end: 1100, field: 'note', value: 'check bearing' }
+            ] };
+        } };
+        const row = await canonicalTimelineRead({ archive, targetId: 'oven/phase' }).rowById('segment');
+        assert.deepEqual(row.tags, ['repair']);
+        assert.deepEqual(row.properties, { category: 'maintenance' });
+        assert.deepEqual(row.markup[1], { start: 1050, end: 1100, field: 'note', annotationIds: ['note'], value: 'check bearing' });
+    });
+
 });

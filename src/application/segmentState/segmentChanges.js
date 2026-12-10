@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { commandError } from './segmentCommand.js';
+import { markupFieldsAfter } from './segmentMarkupEdits.js';
 
 function checkedVersion(previous, id, expected) {
     if (id && (!previous || previous.revision !== expected || previous.retired)) {
@@ -31,20 +32,33 @@ function retireSegment({ segmentId, expectedRevision }, known) {
     return { ...previous, revision: previous.revision + 1, retired: true };
 }
 
+function checkMarkupIdentity({ segmentId, field, start, end }, previous) {
+    if (previous && previous.segmentId !== segmentId) {
+        throw commandError('ANNOTATION_TARGET_CHANGED', 'An annotation edit must address its established segment');
+    }
+    if (previous && previous.field !== field) {
+        throw commandError('ANNOTATION_FIELD_CHANGED', 'An annotation edit must address its established field');
+    }
+    if (field !== undefined && previous && (start !== previous.start || end !== previous.end)) {
+        throw commandError('ANNOTATION_INTERVAL_CHANGED', 'Replace the annotation to change its interval');
+    }
+    if (field !== undefined && previous?.value === null) {
+        throw commandError('STALE_ENTITY', 'The annotation has already been deleted');
+    }
+}
+
 function applyMarkup(change, segments, annotations) {
-    const { annotationId, segmentId, expectedRevision, expectedSegmentRevision, start, end, value, data } = change;
+    const { annotationId, segmentId, expectedRevision, expectedSegmentRevision, field, start, end, value, data } = change;
     const previous = annotations.get(annotationId);
     const segment = segments.get(segmentId);
     checkedVersion(previous, annotationId, expectedRevision);
     checkedVersion(segment, segmentId, expectedSegmentRevision);
-    if (previous && previous.segmentId !== segmentId) {
-        throw commandError('ANNOTATION_TARGET_CHANGED', 'An annotation edit must address its established segment');
-    }
+    checkMarkupIdentity(change, previous);
     if (value === null && !previous || end <= start || value !== null && (start < segment.start || segment.end !== null && end > segment.end)) {
         throw commandError('INVALID_ANNOTATION', 'Annotation interval or deletion is invalid');
     }
     return { annotationId: annotationId ?? randomUUID(), revision: (previous?.revision ?? 0) + 1, segmentId, start, end, value,
-        ...(data !== undefined && { data }) };
+        ...(field !== undefined && { field }), ...(data !== undefined && { data }) };
 }
 
 export default function segmentChanges(command, view) {
@@ -53,9 +67,11 @@ export default function segmentChanges(command, view) {
     }
     const retired = new Set(command.retire.map(row => { return row.segmentId; }));
     const segments = command.segments.map(change => { return applySegment(change, view.segments, retired); });
+    const markup = command.markup.map(change => { return applyMarkup(change, view.segments, view.markup); });
     return {
         segments: [...segments, ...command.retire.map(change => { return retireSegment(change, view.segments); })],
         segmentIds: segments.map(row => { return row.segmentId; }),
-        markup: command.markup.map(change => { return applyMarkup(change, view.segments, view.markup); })
+        markup,
+        markupFields: markupFieldsAfter(markup, view.markupFields ?? new Map())
     };
 }
