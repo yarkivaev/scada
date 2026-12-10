@@ -3,6 +3,7 @@ import { planTopology, topologyDigest } from './topologyLifecycle.js';
 const formats = ['exchanges', 'queues', 'bindings', 'parameters', 'policies'];
 const guarded = ['dispatching', 'uncertain'];
 const allowedComponents = ['shovel', 'federation-upstream', 'federation-upstream-set'];
+const gates = ['collection', 'recalculation', 'central', 'access'];
 
 function validObsoleteBindings(rule) {
     if (rule.obsoleteBindings === undefined) { return true; }
@@ -22,7 +23,7 @@ function validRetirement(rule, desired, archives) {
 }
 
 export function topologyConfiguration(config, prefix, vhost) {
-    const { desired, desiredKey, retirements = [] } = config;
+    const { desired, desiredKey, retirements = [], parameterRetirements = [] } = config;
     if (!desired || !formats.every((key) => { return Array.isArray(desired[key]); })
         || !Object.values(desired).every((items) => { return Array.isArray(items) && items.every((item) => {
             return item && (item.vhost === undefined || item.vhost === vhost);
@@ -35,7 +36,12 @@ export function topologyConfiguration(config, prefix, vhost) {
         || !retirements.every((rule) => { return validRetirement(rule, desired, archives); })) {
         throw new Error('Invalid autonomous topology retirements');
     }
-    return { desired, desiredKey, retirements };
+    if (!Array.isArray(parameterRetirements) || new Set(parameterRetirements.map((rule) => { return rule?.name; })).size !== parameterRetirements.length
+        || parameterRetirements.some((rule) => {
+            return rule?.component !== 'federation-upstream' || !/^[a-z0-9_.-]+$/u.test(rule.name ?? '') || !/^[a-f0-9]{64}$/u.test(rule.digest ?? '')
+                || !gates.every((gate) => { return typeof rule.proofs?.[gate]?.valid === 'string' && typeof rule.proofs?.[gate]?.timestamp === 'string'; });
+        })) { throw new Error('Invalid federation upstream retirements'); }
+    return { desired, desiredKey, retirements, ...(parameterRetirements.length && { parameterRetirements }) };
 }
 
 function noShovelReferences(queue, live) {
@@ -47,7 +53,7 @@ function noShovelReferences(queue, live) {
 
 function retirementReady(rule, live, proof, checkpoint) {
     return noShovelReferences(rule.queue, live) && (rule.isolated === true
-        || ['collection', 'recalculation', 'central', 'access'].every((phase) => {
+        || gates.every((phase) => {
             return proof?.[phase] === true && (!checkpoint || proof.observedAt?.[phase] > checkpoint);
         }));
 }
@@ -73,13 +79,18 @@ function persist(runtime, row, plan, status, witness) {
 async function probe(runtime) {
     const { store, revisionKeys, config, adapter, continuity } = runtime;
     const row = await store.read();
-    const [witness, live, proofRows] = await Promise.all([
+    const [witness, live, proofRows, parameterProofs] = await Promise.all([
         store.witness(revisionKeys, { [config.desiredKey]: runtime.revision }), adapter.inventory(),
-        Promise.all(config.retirements.map(async (rule) => { return [rule.queue, rule.proofs ? await continuity(rule) : {}]; }))
+        Promise.all(config.retirements.map(async (rule) => { return [rule.queue, rule.proofs ? await continuity(rule) : {}]; })),
+        Promise.all((config.parameterRetirements ?? []).map(async (rule) => { return [rule.name, await continuity(rule)]; }))
     ]);
     const proofs = Object.fromEntries(proofRows);
+    const upstreamProofs = Object.fromEntries(parameterProofs);
     const plan = planTopology(config.desired, live, { retirements: config.retirements,
-        canRetire(rule) { return retirementReady(rule, live, proofs[rule.queue], row.state.topologyRetirementCheckpoints?.[rule.queue]); } });
+        canRetire(rule) { return retirementReady(rule, live, proofs[rule.queue], row.state.topologyRetirementCheckpoints?.[rule.queue]); },
+        parameterRetirements: config.parameterRetirements,
+        canRetireParameter(rule) { return gates.every((phase) => { return upstreamProofs[rule.name]?.[phase] === true; }); }
+    });
     runtime.report({ ready: true, blockers: plan.blockers });
     return { ...plan, witness, row };
 }

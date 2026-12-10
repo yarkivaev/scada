@@ -4,6 +4,7 @@ import { mock } from 'node:test';
 import amqp from 'amqplib';
 import * as scada from '@yarkivaev/scada';
 import { operationFederation } from '@yarkivaev/scada/site/runtime';
+import checkpointedOperationPoll from '../../../src/application/siteRuntime/checkpointedOperationPoll.js';
 import operationCodec from '../../../src/infrastructure/sync/operationCodec.js';
 
 const identity = {
@@ -91,5 +92,24 @@ describe('operation publication', function () {
             { ...identity, key: 'two', payload: {} }
         ]);
         assert.deepEqual(observed, ['one', 'two']);
+    });
+
+    it('uses the managed operations exchange when the polling publisher reconnects', async function () {
+        const channel = Object.assign(new EventEmitter(), { assertExchange() { throw Error('ACCESS_REFUSED'); }, close() {} });
+        const connection = Object.assign(new EventEmitter(), { createConfirmChannel() { return channel; }, close() {} });
+        const connect = mock.method(amqp, 'connect', () => { return connection; });
+        const errors = [];
+        const poll = checkpointedOperationPoll({ amqpUrl: 'amqp://localhost', amqpPredeclared: true,
+            operations: { upsert() {} }, pollSeconds: 3600, checkpoints: { read() {} }, fetchRows() { return []; } }, {
+            transform(sink) { return sink; }, report(stage, error) { errors.push([stage, error.message]); }
+        });
+        try {
+            await poll.start();
+            assert.deepEqual(errors, []);
+            assert.equal(connect.mock.callCount(), 1);
+        } finally {
+            await poll.stop();
+            connect.mock.restore();
+        }
     });
 });

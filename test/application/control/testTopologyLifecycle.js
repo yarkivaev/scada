@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { topologyConfiguration } from '../../../src/application/control/autonomousTopology.js';
-import { planTopology } from '../../../src/application/control/topologyLifecycle.js';
+import { planTopology, topologyDigest } from '../../../src/application/control/topologyLifecycle.js';
 
 const topology = (overrides = {}) => {return { exchanges: [], queues: [], bindings: [], parameters: [], policies: [], ...overrides }};
 const queues = (name, ready = 0) => {return { name, type: 'classic', durable: true, auto_delete: false,
@@ -12,6 +12,21 @@ const replacement = { ...link, destination: 'fixture.active' };
 const retire = { queue, archive: 'fixture.archive', replacements: [replacement] };
 
 describe('autonomous broker topology planning', () => {
+    it('retires only the witnessed revision of an explicitly retired federation upstream', () => {
+        const item = { name: 'telemetry-fixture', component: 'federation-upstream', value: { 'max-hops': 1 } };
+        const runtime = topology({ parameters: [item] });
+        const rule = { component: item.component, name: item.name, digest: topologyDigest(item) };
+        const guards = { parameterRetirements: [rule] };
+        assert.equal(planTopology(topology(), runtime, guards).operation, null);
+        const proved = { ...guards, canRetireParameter() { return true; } };
+        assert.deepEqual(planTopology(topology(), runtime, proved).operation, {
+            action: 'delete-parameter', resource: 'parameter', item: { component: item.component, name: item.name }, digest: rule.digest
+        });
+        assert.equal(planTopology(runtime, runtime, proved).operation, null);
+        const changed = topology({ parameters: [{ ...item, value: { 'max-hops': 2 } }] });
+        assert.equal(planTopology(topology(), changed, proved).operation, null);
+    });
+
     it('creates exchanges and queues before binding them', () => {
         const desired = topology({ exchanges: [{ name: 'fixture.events', type: 'topic' }],
             queues: [{ name: queue }], bindings: [link] });
@@ -148,6 +163,30 @@ describe('restricted RabbitMQ topology inventory', () => {
 });
 
 describe('guarded broker deletion', () => {
+    it('does not remove a changed federation upstream or remove one after losing quorum', async () => {
+        const { default: topologyAccess } = await import('../../../src/infrastructure/management/rabbitmqTopologyAccess.js');
+        const item = { name: 'telemetry-fixture', component: 'federation-upstream' };
+        const expected = { ...item, value: { 'max-hops': 1 } };
+        const operation = { action: 'delete-parameter', resource: 'parameter', item, digest: topologyDigest(expected) };
+        const original = globalThis.fetch;
+        const methods = [];
+        let parameter = { ...item, value: { 'max-hops': 2 } };
+        globalThis.fetch = async (url, options) => {
+            assert.equal(url.pathname, '/api/parameters/federation-upstream/%2F/telemetry-fixture');
+            methods.push(options.method);
+            return options.method === 'GET' ? new Response(JSON.stringify(parameter)) : new Response(null, { status: 204 });
+        };
+        try {
+            const broker = topologyAccess({ url: 'http://rabbit.example', vhost: '/', username: 'fixture', password: 'fixture' });
+            assert.equal(await broker.apply(operation, async () => { return true; }), false);
+            parameter = expected;
+            let checks = 0;
+            assert.equal(await broker.apply(operation, async () => { checks += 1; return checks === 1; }), false);
+            assert.equal(await broker.apply(operation, async () => { return true; }), true);
+            assert.deepEqual(methods, ['GET', 'GET', 'GET', 'DELETE']);
+        } finally { Object.defineProperty(globalThis, 'fetch', { value: original }); }
+    });
+
     it('reports no change when the final guard fails after the queue inventory', async () => {
         const { default: topologyAccess } = await import('../../../src/infrastructure/management/rabbitmqTopologyAccess.js');
         const methods = [];

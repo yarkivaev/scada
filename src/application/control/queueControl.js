@@ -58,7 +58,7 @@ function topologyRuntime(config, { store, env, topologyConnect, clock }) {
     const { topology, statePrefix, vhost, brokers, rules = [], allowWrites, prometheus, revisionKeys } = config;
     if (!topology) { return null; }
     const settings = topologyConfiguration(topology, statePrefix, vhost);
-    if (rules.length || settings.retirements.some((rule) => { return !rule.isolated && !prometheus; })) {
+    if (rules.length || (!prometheus && (settings.parameterRetirements?.length || settings.retirements.some((rule) => { return !rule.isolated; })))) {
         throw new Error('Topology lifecycle requires a single writer and retirement proof sources');
     }
     const broker = brokers.find((scope) => { return sameScope(scope, config); });
@@ -69,7 +69,7 @@ function topologyRuntime(config, { store, env, topologyConnect, clock }) {
     }
     // Retirements must inspect Shovel references before moving or deleting messages.
     const adapter = topologyConnect({ ...broker, password: passwordFor(broker, env), amqpUrl,
-        inspectParameters: settings.retirements.length > 0 || settings.desired.parameters.length > 0 });
+        inspectParameters: settings.retirements.length > 0 || settings.desired.parameters.length > 0 || Boolean(settings.parameterRetirements?.length) });
     const scope = { node: config.node, vhost, broker: broker.url, username: broker.username, statePrefix, revisionKeys, prometheus: prometheus?.url };
     return autonomousTopology({ config: { ...settings, scope }, store, revisionKeys, adapter, allowWrites: allowWrites === true,
         continuity: monitoring(prometheus, env, clock), clock });
