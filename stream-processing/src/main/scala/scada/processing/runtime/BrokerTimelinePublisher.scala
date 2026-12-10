@@ -14,7 +14,8 @@ final class BrokerTimelinePublisher(
     destination: String,
     generation: String => IO[Option[Long]],
     scope: OutputScope,
-    certify: (Option[OutputId], String, Json) => IO[Unit] = (_, _, _) => IO.unit
+    certify: (Option[OutputId], String, Json) => IO[Unit] = (_, _, _) => IO.unit,
+    identify: (Option[OutputId], Json) => String = TimelineWriter.identity
 ) extends StompSender:
 
   def send(frame: StompFrame): IO[Unit] =
@@ -39,7 +40,7 @@ final class BrokerTimelinePublisher(
     for
       owner <- generation(machine)
       output <- scope.current
-      outputId = repairId.getOrElse(TimelineWriter.identity(output, command))
+      outputId = repairId.getOrElse(identify(output, command))
       receipt <- IO.randomUUID
       metadata = List("outputId" -> outputId.asJson) ++ owner.toList.map(value => "generation" -> value.asJson)
       body = command.mapObject(_.add("processorOutput", Json.obj(metadata*)))

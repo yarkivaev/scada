@@ -42,7 +42,7 @@ final class EdgeCheckpointHandoffSpec extends CatsEffectSuite:
         interrupt <- Ref.of[IO, Boolean](false)
         ports = ClassifyPorts(_ => IO.unit, (rows, _) =>
           scope.current.flatMap: id =>
-            val results = rows.map(row => TimelineWriter.identity(id, row) -> row)
+            val results = rows.map(row => TimelineWriter.checkpointIdentity(id, row) -> row)
             published.update(_ ++ results) *> interrupt.getAndSet(false).flatMap(fail =>
               IO.raiseWhen(fail)(IllegalStateException("publication receipt lost"))), outputScope = Some(scope))
         _ <- appoint(url, token, 1)
@@ -51,11 +51,14 @@ final class EdgeCheckpointHandoffSpec extends CatsEffectSuite:
             _ <- accept(old, first, acks)
             firstAcks <- acks.get
             _ = assertEquals(firstAcks, Vector(first.eventId))
+            firstOutputs <- published.get
             _ <- interrupt.set(true)
             uncertain <- accept(old, second, acks).attempt
-            _ = assert(uncertain.isLeft)
+            _ = assertEquals(uncertain.left.toOption.map(_.getMessage), Some("publication receipt lost"))
             before <- published.get
-            _ = assert(before.nonEmpty)
+            beforeTakeoverAcks <- acks.get
+            _ = assertEquals(beforeTakeoverAcks, Vector(first.eventId))
+            _ = assert(before.size > firstOutputs.size, "the interrupted publication emitted a phase")
             _ <- appoint(url, token, 2)
             _ <- ClassifyStreams.openEdge(machine, ports, EdgeCheckpointConfig(url, token, target, 2, "second-process")).use: (next, _) =>
               for
@@ -63,7 +66,7 @@ final class EdgeCheckpointHandoffSpec extends CatsEffectSuite:
                 _ = assert(stale.isLeft)
                 _ <- next.flush
                 flushed <- published.get
-                _ = assert(flushed.drop(before.size).exists(_._1 == before.last._1))
+                _ = assertEquals(flushed.drop(before.size).map(_._1), before.drop(firstOutputs.size).map(_._1))
                 _ <- accept(next, second, acks)
                 _ <- accept(next, closed, acks)
                 after <- published.get

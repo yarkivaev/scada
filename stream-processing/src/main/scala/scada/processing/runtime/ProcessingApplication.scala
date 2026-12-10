@@ -63,7 +63,8 @@ final class ProcessingApplication(profile: RuntimeProfile):
         destinations = config.connectivity.rabbitmq.destinations.copy(segments = Some(destination))))
     yield (state, owners, scope, publish.get)).use: (state, owners, scope, sender) =>
       val base = StateSegments[IO](state, profile.statePolicy)
-      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope, certifyPublication(checkpoint))
+      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope,
+        certifyPublication(checkpoint), if checkpoint.isDefined then TimelineWriter.checkpointIdentity else TimelineWriter.identity)
       val output = StompSegments(base, publisher, destination, policy = profile.wirePolicy)
       profile.decorate(config, output).flatMap: segments =>
         val prefetch = ClassifyStreams.prefetch(config.machines.size)
