@@ -1,3 +1,4 @@
+import localAssignment from '../../application/control/localAssignment.js';
 import { taskSpecHash } from '../../application/runtime/assignment.js';
 
 function nodeIdentity(node, namespace, execute) {
@@ -19,9 +20,11 @@ function liveReader(proof, task, { namespace, execute, now, freshnessMs, clockSk
         'exec', proof.workload, '-c', container, '--', 'node', '--input-type=module', '-e', program], { encoding: 'utf8', timeout: 15000 });
     const status = JSON.parse(response);
     const row = status.tasks?.find((item) => { return item.taskId === task.taskId; });
+    // Static bridges use the catalog spec, while controlled readers localize broker sessions.
+    const expectedHashes = [taskSpecHash(task.spec), taskSpecHash(localAssignment(task, proof.nodeId).spec)];
     const at = now();
     if (status.initialized !== true || status.stopping || status.fatal || row?.state !== 'running'
-        || ['failed', 'degraded'].includes(row.health) || row.specHash !== taskSpecHash(task.spec)
+        || ['failed', 'degraded'].includes(row.health) || !expectedHashes.includes(row.specHash)
         || !Number.isFinite(row.lastRead) || row.lastRead > at + clockSkewMs || at - row.lastRead > freshnessMs) {
         throw new Error(`Fresh surviving reader required: ${task.taskId}`);
     }
