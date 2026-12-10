@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { GenericContainer } from 'testcontainers';
+import { GenericContainer, Wait } from 'testcontainers';
 import pg from 'pg';
 import { decodeSegmentBody } from '../../src/infrastructure/ingest/codecs/segmentCodec.js';
 import { createEdgeApi } from '../../src/infrastructure/http/edge/edgeApi.js';
@@ -20,7 +20,9 @@ describe('fenced segment recipient on Postgres', function() {
         const configured = process.env.SCADA_WRITE_FENCE_TEST_DATABASE_URL;
         if (!configured) {
             container = await new GenericContainer('postgres:16-alpine')
-                .withEnvironment({POSTGRES_PASSWORD:'test'}).withExposedPorts(5432).start();
+                .withEnvironment({POSTGRES_PASSWORD:'test'}).withExposedPorts(5432)
+                .withWaitStrategy(Wait.forLogMessage('database system is ready to accept connections', 2))
+                .start();
         }
         url = configured ?? `postgresql://postgres:test@${container.getHost()}:${container.getMappedPort(5432)}/postgres`;
         pool = new pg.Pool({ connectionString: url });
