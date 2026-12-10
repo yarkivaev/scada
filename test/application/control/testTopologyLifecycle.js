@@ -106,6 +106,27 @@ describe('autonomous topology dispatch', () => {
     });
 });
 
+describe('restricted RabbitMQ topology inventory', () => {
+    it('reads the queue and binding inventory without permission to manage broker parameters', async () => {
+        const { default: topologyAccess } = await import('../../../src/infrastructure/management/rabbitmqTopologyAccess.js');
+        const paths = [];
+        const original = globalThis.fetch;
+        globalThis.fetch = async (url) => {
+            paths.push(url.pathname);
+            return url.pathname.includes('/parameters/')
+                ? new Response(null, { status: 401 })
+                : new Response('[]');
+        };
+        try {
+            const opts = { url: 'http://rabbit.example', vhost: '/', username: 'fixture', password: 'fixture' };
+            const restricted = topologyAccess({ ...opts, inspectParameters: false });
+            assert.deepEqual(await restricted.inventory(), { exchanges: [], queues: [], bindings: [], parameters: [], policies: [] });
+            assert.deepEqual(paths.sort(), ['/api/bindings/%2F', '/api/exchanges/%2F', '/api/policies/%2F', '/api/queues/%2F']);
+            await assert.rejects(topologyAccess(opts).inventory(), { code: 'BROKER_HTTP_401' });
+        } finally { Object.defineProperty(globalThis, 'fetch', { value: original }); }
+    });
+});
+
 describe('guarded broker deletion', () => {
     it('reports no change when the final guard fails after the queue inventory', async () => {
         const { default: topologyAccess } = await import('../../../src/infrastructure/management/rabbitmqTopologyAccess.js');

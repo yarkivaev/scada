@@ -67,7 +67,9 @@ function topologyRuntime(config, { store, env, topologyConnect, clock }) {
     if (allowWrites === true && settings.retirements.length && !amqpUrl) {
         throw new Error('Retirement requires a scoped archive transport');
     }
-    const adapter = topologyConnect({ ...broker, password: passwordFor(broker, env), amqpUrl });
+    // Retirements must inspect Shovel references before moving or deleting messages.
+    const adapter = topologyConnect({ ...broker, password: passwordFor(broker, env), amqpUrl,
+        inspectParameters: settings.retirements.length > 0 || settings.desired.parameters.length > 0 });
     const scope = { node: config.node, vhost, broker: broker.url, username: broker.username, statePrefix, revisionKeys, prometheus: prometheus?.url };
     return autonomousTopology({ config: { ...settings, scope }, store, revisionKeys, adapter, allowWrites: allowWrites === true,
         continuity: monitoring(prometheus, env, clock), clock });

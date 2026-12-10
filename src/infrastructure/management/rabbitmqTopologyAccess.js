@@ -138,21 +138,23 @@ function mutate(request, host, amqpUrl, operation, guard) {
     }
 }
 
-export default function rabbitmqTopologyAccess({ url, vhost, username, password, amqpUrl }) {
+export default function rabbitmqTopologyAccess({ url, vhost, username, password, amqpUrl, inspectParameters = true }) {
     const request = management(url, username, password);
     const archive = archiveURL(amqpUrl, { url, vhost, username, password });
     const host = encoded(vhost);
     return {
         async inventory() {
-            const [exchanges, queues, bindings, shovels, upstreams, upstreamSets, policies] = await Promise.all([
+            const parameterRequests = inspectParameters ? components.map((component) => {
+                return request('GET', `parameters/${component}/${host}`);
+            }) : [];
+            const [exchanges, queues, bindings, policies, ...parameters] = await Promise.all([
                 request('GET', `exchanges/${host}`), request('GET', `queues/${host}`), request('GET', `bindings/${host}`),
-                ...components.map((component) => { return request('GET', `parameters/${component}/${host}`); }),
-                request('GET', `policies/${host}`)
+                request('GET', `policies/${host}`), ...parameterRequests
             ]);
-            if (![exchanges, queues, bindings, shovels, upstreams, upstreamSets, policies].every(Array.isArray)) {
+            if (![exchanges, queues, bindings, policies, ...parameters].every(Array.isArray)) {
                 throw new Error('Incomplete topology inventory');
             }
-            return { exchanges, queues, bindings, parameters: [...shovels, ...upstreams, ...upstreamSets], policies };
+            return { exchanges, queues, bindings, parameters: parameters.flat(), policies };
         },
         async apply(operation, guard) {
             if (!await guard()) { return false; }
