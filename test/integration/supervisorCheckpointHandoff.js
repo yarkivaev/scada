@@ -8,6 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import amqp from 'amqplib';
 import { controlClient } from '../../src/application/control/index.js';
 import { etcdSegmentStore, segmentAuthority } from '../../src/application/segmentState/index.js';
+import { checkpointAddresses } from '../../src/infrastructure/persistence/etcd/processingOwner.js';
 
 const machine = 'fixture-furnace';
 const input = `scada.classify.${machine}`;
@@ -22,12 +23,15 @@ const addresses = new URL(process.env.SEGMENT_STATE_TEST_AMQP_URL);
 const username = decodeURIComponent(addresses.username);
 const password = decodeURIComponent(addresses.password);
 const phaseTarget = 'fixture/native-phase';
+const task = { machineId: machine, source: 'amqp-classify', runId: 'live' };
 const stateCall = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
-const store = etcdSegmentStore(stateCall, { prefix: '/fixture/checkpoint/state', ttl: 120 });
+const prefix = '/fixture/checkpoint/state';
+const store = etcdSegmentStore(stateCall, { prefix, ttl: 120 });
 const authority = segmentAuthority(store);
+const checkpointPaths = checkpointAddresses(prefix, { targetId: target, task }, null, null, true);
 
-async function until(check, message) {
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+async function until(check, message, attempts = 100) {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
         // eslint-disable-next-line no-await-in-loop
         const result = await check();
         if (result) { return result; }
@@ -58,7 +62,6 @@ function classifierConfig() {
 }
 
 async function startWorker(config, generation) {
-    await appoint(generation);
     const legacy = generation === 3;
     const checkpoint = legacy ? 'SCADA_BROKER_CHECKPOINT_' : 'SCADA_STREAM_PROCESSOR_CHECKPOINT_';
     const destination = legacy ? 'SUPERVISOR_SEGMENT_COMMAND_DESTINATION' : 'SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION';
@@ -105,13 +108,36 @@ async function collect(channel, match) {
     }
 }
 
-async function acknowledged(count) {
+async function inputQueueStats() {
     const url = `http://127.0.0.1:${process.env.EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT}/api/queues/%2F/${input}`;
     const auth = Buffer.from(`${username}:${password}`).toString('base64');
     const response = await fetch(url, { headers: { Authorization: `Basic ${auth}` } });
     assert.ok(response.ok);
-    const queue = await response.json();
+    return await response.json();
+}
+
+async function acknowledged(count) {
+    const queue = await inputQueueStats();
     return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.message_stats?.ack >= count;
+}
+
+async function checkpointRecord(path) {
+    const { kvs } = await stateCall('/v3/kv/range', { key: Buffer.from(path).toString('base64') });
+    return kvs?.[0] ? JSON.parse(Buffer.from(kvs[0].value, 'base64').toString()) : null;
+}
+
+async function workerOwner() {
+    return await checkpointRecord(checkpointPaths.owner);
+}
+
+async function assertFenced({ generation, sessionId }) {
+    const { revision, checkpoint } = await checkpointRecord(checkpointPaths.checkpoint);
+    const response = await fetch(`${gateway}/v1/edge-checkpoint/commit`, { method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetId: target, task, generation, sessionId, expectedRevision: revision,
+            checkpoint: { ...checkpoint, revision: revision + 1 } }) });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).error.code, 'STALE_OWNERSHIP');
 }
 
 async function publishedEvidence(row) {
@@ -139,6 +165,7 @@ const broker = await amqp.connect(addresses.href);
 const channel = await broker.createConfirmChannel();
 let first;
 let second;
+let restarted;
 let writer;
 try {
     await Promise.all([input, output, decisions].map(queue => {
@@ -146,6 +173,7 @@ try {
     }));
     const config = join(scratch, 'application.json');
     await writeFile(config, JSON.stringify(classifierConfig()), { mode: 0o600 });
+    await appoint(3);
     first = await startWorker(config, 3);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Initial worker did not subscribe');
     await send(channel, 'opening', start, 42);
@@ -158,6 +186,7 @@ try {
     await until(() => { return acknowledged(2); }, 'The first Supervisor did not ACK the open phase observations');
     await stopWorker(first, 'SIGKILL');
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 0; }, 'Stopped worker is still subscribed');
+    await appoint(4);
     second = await startWorker(config, 4);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Successor did not subscribe');
     await send(channel, 'opening', start, 42);
@@ -167,9 +196,26 @@ try {
         return row.name === 'hot' && row.duration === 0 && row.processorOutput?.generation === 4;
     });
     assert.equal(continued.start, start);
+    const owner = await workerOwner();
+    assert.equal(owner.generation, 4);
+    const durable = await checkpointRecord(checkpointPaths.checkpoint);
+    const pendingOutputCount = (await channel.checkQueue(output)).messageCount;
+    await stopWorker(second, 'SIGKILL');
+    await until(async () => { return (await channel.checkQueue(input)).consumerCount === 0; }, 'Failed worker is still subscribed');
     await send(channel, 'closing', start + 4000, 0);
     await send(channel, 'idle', start + 5000, 0);
-    await until(() => { return acknowledged(6); }, 'The successor did not ACK the transition to idle');
+    await until(async () => { return !(await workerOwner()); }, 'Failed worker lease did not expire', 225);
+    const waiting = await inputQueueStats();
+    assert.equal(waiting.consumers, 0);
+    assert.equal(waiting.messages_ready, 2);
+    assert.equal(waiting.messages_unacknowledged, 0);
+    assert.equal(waiting.message_stats.ack, 4);
+    assert.equal((await channel.checkQueue(output)).messageCount, pendingOutputCount);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 1);
+    assert.deepEqual(await checkpointRecord(checkpointPaths.checkpoint), durable);
+    restarted = await startWorker(config, 4);
+    await until(() => { return acknowledged(6); }, 'The restarted owner did not ACK the queued transition to idle');
+    await assertFenced(owner);
     const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
     assert.equal(closed.start, start);
     assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000, 'closure falls between the last hot and first idle sample');
@@ -182,9 +228,9 @@ try {
     assert.notEqual(idleId, segmentId);
     assert.equal((await authority.readTarget(phaseTarget)).revision, 3);
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
-    process.stdout.write('Supervisor generation 4 resumed generation 3’s acknowledged open phase from edge etcd\n');
+    process.stdout.write('Phase worker resumed its acknowledged open phase after switching generation and restarting on the same host\n');
 } finally {
-    await Promise.all([stopWorker(first, 'SIGKILL'), stopWorker(second, 'SIGKILL')]);
+    await Promise.all([first, second, restarted].map(child => { return stopWorker(child, 'SIGKILL'); }));
     if (writer) { await store.release(writer); }
     await broker.close();
     await rm(scratch, { recursive: true, force: true });

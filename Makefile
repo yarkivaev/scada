@@ -8,6 +8,7 @@ test-fast:
 		'test/application/streamProcessing/test*.js' \
 		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/application/control/testQueueMonitor.js \
+		test/application/control/testScheduler.js \
 		test/application/control/testTopologyLifecycle.js \
 		test/infrastructure/deploy/test_highAvailability.js \
 		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \
