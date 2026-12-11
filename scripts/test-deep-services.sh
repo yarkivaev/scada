@@ -16,7 +16,7 @@ cleanup() {
     if [ -n "$rabbitmq_container" ]; then docker rm -f "$rabbitmq_container" >/dev/null || true; fi
     if [ -n "$rabbitmq_plugins" ]; then rm -f "$rabbitmq_plugins"; fi
     for container in "$postgres_container" "$checkpoint_control_container" "$etcd_container"; do
-        if [ -n "$container" ]; then docker stop -t 3 "$container" >/dev/null || true; fi
+        if [ -n "$container" ]; then docker rm -f "$container" >/dev/null || true; fi
     done
 }
 trap cleanup EXIT
@@ -36,7 +36,7 @@ wait_for() {
 
 SCADA_TEST_ETCD_IMAGE=${SCADA_TEST_ETCD_IMAGE:-gcr.io/etcd-development/etcd:v3.5.17}
 export SCADA_TEST_ETCD_IMAGE
-etcd_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
+etcd_container=$(docker run -d -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
     --listen-client-urls http://0.0.0.0:2379 \
     --advertise-client-urls http://127.0.0.1:2379)
 ETCD_TEST_URL="http://$(docker port "$etcd_container" 2379/tcp)"
@@ -49,7 +49,7 @@ PGUSER=scada_test
 PGPASSWORD=scada_test
 SCADA_HISTORY_TEST_STOMP_LOGIN=history_test
 SCADA_HISTORY_TEST_STOMP_PASSCODE=history_test
-postgres_container=$(docker run -d --rm -p 127.0.0.1::5432 -e "POSTGRES_USER=$PGUSER" \
+postgres_container=$(docker run -d -p 127.0.0.1::5432 -e "POSTGRES_USER=$PGUSER" \
     -e "POSTGRES_PASSWORD=$PGPASSWORD" -e POSTGRES_DB=scada_test postgres:16)
 rabbitmq_plugins=$(mktemp)
 printf '%s\n' '[rabbitmq_management,rabbitmq_stomp].' > "$rabbitmq_plugins"
@@ -88,7 +88,7 @@ PGPORT="$(docker port "$postgres_container" 5432/tcp | cut -d: -f2)" PGDATABASE=
     node test/integration/segmentStateE2e.js
 SCADA_STREAM_WORKER_TEST_JDBC="jdbc:postgresql://$(docker port "$postgres_container" 5432/tcp)/scada_test"
 management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)
-checkpoint_control_container=$(docker run -d --rm -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
+checkpoint_control_container=$(docker run -d -p 127.0.0.1::2379 --entrypoint /usr/local/bin/etcd "$SCADA_TEST_ETCD_IMAGE" \
     --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379 --initial-cluster-token checkpoint-control-test)
 EDGE_CHECKPOINT_CONTROL_TEST_URL="http://$(docker port "$checkpoint_control_container" 2379/tcp)"
 SCADA_EDGE_CHECKPOINT_TEST_TOKEN=edge_checkpoint_fixture
@@ -101,7 +101,12 @@ cd stream-processing
 ./resolve-dependencies.sh
 sbt test assembly
 EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT="$management_port" \
+    EDGE_CHECKPOINT_TEST_RABBIT_CONTAINER="$rabbitmq_container" \
+    EDGE_CHECKPOINT_TEST_STATE_CONTAINER="$etcd_container" \
+    EDGE_CHECKPOINT_TEST_CONTROL_CONTAINER="$checkpoint_control_container" \
     node ../test/integration/supervisorCheckpointHandoff.js target/scala-3.5.2/scada-stream-processing.jar
+management_port=$(docker port "$rabbitmq_container" 15672/tcp | cut -d: -f2)
+SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 SCADA_SATURATION_LEASE_URL="postgresql://$PGUSER:$PGPASSWORD@$(docker port "$postgres_container" 5432/tcp)/scada_test" \
     python3 saturation_test.py --jar target/scala-3.5.2/scada-stream-processing.jar \
         --stomp-port "$SCADA_HISTORY_TEST_STOMP_PORT" --management-port "$management_port"

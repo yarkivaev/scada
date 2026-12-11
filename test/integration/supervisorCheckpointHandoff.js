@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import amqp from 'amqplib';
 import { controlClient } from '../../src/application/control/index.js';
 import { etcdSegmentStore, segmentAuthority } from '../../src/application/segmentState/index.js';
@@ -25,11 +26,19 @@ const username = decodeURIComponent(addresses.username);
 const password = decodeURIComponent(addresses.password);
 const phaseTarget = 'fixture/native-phase';
 const task = { machineId: machine, source: 'amqp-classify', runId: 'live' };
-const stateCall = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
+let infrastructure = {
+    stompPort: process.env.SCADA_HISTORY_TEST_STOMP_PORT,
+    managementPort: process.env.EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT,
+    stateUrl: process.env.ETCD_TEST_URL,
+    controlUrl: process.env.EDGE_CHECKPOINT_CONTROL_TEST_URL
+};
+let stateClient = controlClient({ endpoints: [infrastructure.stateUrl] });
+function stateCall(...args) { return stateClient(...args); }
 const prefix = '/fixture/checkpoint/state';
 const store = etcdSegmentStore(stateCall, { prefix, ttl: 120 });
 const authority = segmentAuthority(store);
 const checkpointPaths = checkpointAddresses(prefix, { targetId: target, task }, null, null, true);
+const docker = promisify(execFile);
 
 async function until(check, message, attempts = 100) {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -51,7 +60,7 @@ async function appoint(gateway, generation) {
 function classifierConfig() {
     return {
         mqtt: { host: '127.0.0.1', port: 1883, 'client-id': 'supervisor-checkpoint-handoff' },
-        rabbitmq: { address: { host: '127.0.0.1', port: Number(process.env.SCADA_HISTORY_TEST_STOMP_PORT) },
+        rabbitmq: { address: { host: '127.0.0.1', port: Number(infrastructure.stompPort) },
             vhost: '/', credentials: { login: username, passcode: password },
             destinations: { 'user-decisions': `/amq/queue/${decisions}` } },
         health: { port: 0 }, routing: { aliases: { [machine]: [{ topic: 'fixture/power', metric: 'power' }] } },
@@ -70,6 +79,11 @@ async function gatewayAddress(child) {
     } finally {
         lines.close();
     }
+}
+
+async function fixturePort(container, port) {
+    const { stdout } = await docker('docker', ['port', container, `${port}/tcp`]);
+    return new URL(`http://${stdout.trim()}`).port;
 }
 
 async function startWorker(config, generation, gateway) {
@@ -120,9 +134,9 @@ async function collect(channel, match) {
 }
 
 async function inputQueueStats() {
-    const url = `http://127.0.0.1:${process.env.EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT}/api/queues/%2F/${input}`;
+    const url = `http://127.0.0.1:${infrastructure.managementPort}/api/queues/%2F/${input}`;
     const auth = Buffer.from(`${username}:${password}`).toString('base64');
-    const response = await fetch(url, { headers: { Authorization: `Basic ${auth}` } });
+    const response = await fetch(url, { headers: { Authorization: `Basic ${auth}` }, signal: AbortSignal.timeout(2000) });
     assert.ok(response.ok);
     return await response.json();
 }
@@ -130,6 +144,35 @@ async function inputQueueStats() {
 async function acknowledged(count) {
     const queue = await inputQueueStats();
     return queue.messages_ready === 0 && queue.messages_unacknowledged === 0 && queue.message_stats?.ack >= count;
+}
+
+async function restartInfrastructure() {
+    const { EDGE_CHECKPOINT_TEST_RABBIT_CONTAINER: rabbit, EDGE_CHECKPOINT_TEST_STATE_CONTAINER: state,
+        EDGE_CHECKPOINT_TEST_CONTROL_CONTAINER: control } = process.env;
+    const containers = [rabbit, state, control];
+    assert.ok(containers.every(value => { return /^[a-f0-9]{64}$/u.test(value); }));
+    await docker('docker', ['kill', ...containers]);
+    const { stdout } = await docker('docker', ['inspect', '--format', '{{.State.Running}}', ...containers]);
+    assert.deepEqual(stdout.trim().split('\n'), ['false', 'false', 'false']);
+    await docker('docker', ['start', ...containers]);
+    const [amqpPort, stompPort, managementPort, statePort, controlPort] = await Promise.all([
+        fixturePort(rabbit, 5672), fixturePort(rabbit, 61613), fixturePort(rabbit, 15672),
+        fixturePort(state, 2379), fixturePort(control, 2379)
+    ]);
+    addresses.port = amqpPort;
+    infrastructure = { stompPort, managementPort, stateUrl: `http://127.0.0.1:${statePort}`, controlUrl: `http://127.0.0.1:${controlPort}` };
+    stateClient = controlClient({ endpoints: [infrastructure.stateUrl] });
+    await until(async () => {
+        const checks = await Promise.allSettled([
+            fetch(`${infrastructure.stateUrl}/health`, { signal: AbortSignal.timeout(1000) }),
+            fetch(`${infrastructure.controlUrl}/health`, { signal: AbortSignal.timeout(1000) }),
+            inputQueueStats()
+        ]);
+        return checks.every(check => { return check.status === 'fulfilled' && check.value.ok !== false; });
+    }, 'Persistent infrastructure did not restart', 300);
+    return await until(async () => {
+        return amqp.connect(addresses.href, { timeout: 1000 }).catch(() => { return null; });
+    }, 'RabbitMQ did not accept AMQP after restarting', 300);
 }
 
 async function checkpointRecord(path) {
@@ -172,22 +215,26 @@ async function applyPublished(row, writer, position, segmentId) {
 }
 
 const scratch = await mkdtemp(join(tmpdir(), 'supervisor-handoff-'));
-const broker = await amqp.connect(addresses.href);
-const channel = await broker.createConfirmChannel();
+let broker = await amqp.connect(addresses.href);
+let channel = await broker.createConfirmChannel();
 let first;
 let second;
 let restarted;
 let gatewayProcess;
 let writer;
+let markup;
 const gatewayScript = fileURLToPath(new URL('./edgeCheckpointServer.js', import.meta.url));
-const gatewayOptions = { stdio: ['ignore', 'pipe', 'inherit'] };
+function spawnGateway() {
+    const env = { ...process.env, ETCD_TEST_URL: infrastructure.stateUrl, EDGE_CHECKPOINT_CONTROL_TEST_URL: infrastructure.controlUrl };
+    return spawn(process.execPath, [gatewayScript], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+}
 try {
     await Promise.all([input, output, decisions].map(queue => {
         return channel.assertQueue(queue, { durable: true, ...(queue === input && { arguments: { 'x-single-active-consumer': true } }) });
     }));
     const config = join(scratch, 'application.json');
     await writeFile(config, JSON.stringify(classifierConfig()), { mode: 0o600 });
-    gatewayProcess = spawn(process.execPath, [gatewayScript], gatewayOptions);
+    gatewayProcess = spawnGateway();
     const gateway = await gatewayAddress(gatewayProcess);
     await appoint(gateway, 3);
     first = await startWorker(config, 3, gateway);
@@ -198,6 +245,12 @@ try {
     assert.equal(opened.processorOutput.generation, 3);
     writer = await store.claimTarget(phaseTarget);
     const segmentId = await applyPublished(opened, writer, 0);
+    markup = await store.claimMarkup();
+    const annotation = { targetId: phaseTarget, commandId: 'operator-reason', expectedRevision: 1,
+        markup: [{ segmentId, expectedSegmentRevision: 1, start: start + 500, end: start + 1500, value: 'inspection' }] };
+    const annotationReceipt = await authority.commit(annotation, { writer, markup });
+    const annotated = (await authority.readChange(phaseTarget, 2)).markup;
+    assert.equal(annotated[0].annotationId, annotationReceipt.annotationIds[0]);
     await send(channel, 'still-open', start + 2000, 43);
     await until(() => { return acknowledged(2); }, 'The first Supervisor did not ACK the open phase observations');
     await stopProcess(first, 'SIGKILL');
@@ -228,29 +281,45 @@ try {
     assert.equal(waiting.messages_unacknowledged, 0);
     assert.equal(waiting.message_stats.ack, 4);
     assert.equal((await channel.checkQueue(output)).messageCount, pendingOutputCount);
-    assert.equal((await authority.readTarget(phaseTarget)).revision, 1);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 2);
     assert.deepEqual(await checkpointRecord(checkpointPaths.checkpoint), durable);
-    gatewayProcess = spawn(process.execPath, [gatewayScript], gatewayOptions);
+    await broker.close();
+    broker = null;
+    broker = await restartInfrastructure();
+    channel = await broker.createConfirmChannel();
+    const restoredQueue = await channel.checkQueue(input);
+    assert.equal(restoredQueue.messageCount, 2);
+    assert.equal(restoredQueue.consumerCount, 0);
+    assert.equal((await channel.checkQueue(output)).messageCount, pendingOutputCount);
+    assert.deepEqual(await checkpointRecord(checkpointPaths.checkpoint), durable);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 2);
+    assert.deepEqual((await authority.readChange(phaseTarget, 2)).markup, annotated);
+    writer = await store.renewTarget(phaseTarget, writer) ?? await store.claimTarget(phaseTarget);
+    assert.ok(writer, 'The original canonical writer must be recoverable');
+    await writeFile(config, JSON.stringify(classifierConfig()), { mode: 0o600 });
+    gatewayProcess = spawnGateway();
     const recoveredGateway = await gatewayAddress(gatewayProcess);
     restarted = await startWorker(config, 4, recoveredGateway);
-    await until(() => { return acknowledged(6); }, 'The restarted owner did not ACK the queued transition to idle');
+    await until(() => { return acknowledged(2); }, 'The restarted owner did not ACK the queued transition to idle');
     await assertFenced(recoveredGateway, owner);
     const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
     assert.equal(closed.start, start);
     assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000, 'closure falls between the last hot and first idle sample');
     assert.equal(closed.processorOutput.generation, 4);
-    assert.equal(await applyPublished(closed, writer, 1, segmentId), segmentId);
+    assert.equal(await applyPublished(closed, writer, 2, segmentId), segmentId);
     const idle = await collect(channel, row => { return row.name === 'idle' && row.duration === 0; });
     assert.equal(idle.start, start + 4000);
     assert.deepEqual((await publishedEvidence(idle)).predecessor, { state: 'hot', start, end: closed.end });
-    const idleId = await applyPublished(idle, writer, 2);
+    const idleId = await applyPublished(idle, writer, 3);
     assert.notEqual(idleId, segmentId);
-    assert.equal((await authority.readTarget(phaseTarget)).revision, 3);
+    assert.equal((await authority.readTarget(phaseTarget)).revision, 4);
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
-    process.stdout.write('Pinned phase worker and checkpoint gateway recovered an acknowledged open phase on the original node\n');
+    assert.deepEqual((await authority.readReceipt(phaseTarget, annotation.commandId)).result, annotationReceipt);
+    process.stdout.write('Pinned worker recovered an acknowledged phase and RabbitMQ backlog after a hard restart of the edge services\n');
 } finally {
     await Promise.all([first, second, restarted, gatewayProcess].map(child => { return stopProcess(child, 'SIGKILL'); }));
     if (writer) { await store.release(writer); }
-    await broker.close();
+    if (markup) { await store.release(markup); }
+    await broker?.close();
     await rm(scratch, { recursive: true, force: true });
 }
