@@ -38,7 +38,7 @@ final class ClassifyStreams private (
 
   // Accessed only under lock. A new owner must publish its first open phase
   // even when an older owner already published the same bounds.
-  private val announcedPending = scala.collection.mutable.Set.empty[Long]
+  private val announcedPending = scala.collection.mutable.LinkedHashSet.empty[Long]
   private val classifier = ObservedSegmentation(machine.segments, machine.window, Vector.empty)
 
   private val processor = new Processor[Unit, StreamState, Input, Command]:
@@ -128,7 +128,11 @@ final class ClassifyStreams private (
     val attempt = output.value.publication.filter(_.admitted).traverse_ { publication =>
       ports.atRevision(publication.revision, ports.announce(publication.rows, publication.historical)) *>
         IO.whenA(ports.coalescePending && publication.rows.exists(_.hcursor.get[Double]("duration").contains(0.0)))(
-          IO { announcedPending.add(output.value.routed.cursor.id); () })
+          IO {
+            announcedPending.add(output.value.routed.cursor.id)
+            if announcedPending.size > 2 * ClassifyStreams.activeTapes then announcedPending.remove(announcedPending.head)
+            ()
+          })
     } *> output.value.deferred.traverse_(points => journal.fold(ports.defer(points))(_.defer(points)))
     ports.outputScope.fold(attempt)(_.within(output.id)(attempt))
 
