@@ -23,7 +23,7 @@ export function transitionPolicy(input, timeScale) {
     const { machine, fromKey, toKey, from, until, action, predecessor } = input ?? {};
     const names = [machine, fromKey, toKey];
     if (names.some((value) => { return typeof value !== 'string' || !value.trim() || value.length > 200; })
-        || fromKey === toKey || !['activate', 'rollback'].includes(action)
+        || fromKey === toKey || !['activate', 'rollback', 'resume'].includes(action)
         || ![from, until].every((value) => { return Number.isSafeInteger(value) && value >= 0 && value % timeScale === 0; })
         || from >= until) {
         throw new TypeError('Classifier transition requires a machine, distinct keys and an explicit replay interval');
@@ -45,10 +45,32 @@ export function scopedReplay(row) {
     return { id: row.transition_work_id, key: row.classifier_key, from: Number(row.transition_from_ms), until: Number(row.transition_until_ms) };
 }
 
+function resumedBoundary(row) {
+    return row?.previous_classifier_key && !row.transition_work_id && row.transition_until_ms !== null
+        ? Number(row.transition_until_ms) : null;
+}
+
+export async function replayBounds(connection, machine, observationSource) {
+    const row = observationSource ? await registeredClassifier(connection, machine) : undefined;
+    return { scope: scopedReplay(row), resumedAt: resumedBoundary(row) };
+}
+
+export function assertResumedWork(boundary, until) {
+    if (boundary !== null && (!Number.isSafeInteger(until) || until <= boundary)) {
+        throw transitionConflict('History work predates the resumed classifier');
+    }
+}
+
 export function assertScopedWork(scope, workId, key, from, until) {
     if (scope && (workId !== scope.id || key !== scope.key || from !== scope.from || until !== scope.until)) {
         throw transitionConflict('History work lies outside the authorized classifier replay');
     }
+}
+
+export function checkReplayCommit({scope,resumedAt}, workId, base) {
+    assertScopedWork(scope, workId, base?.classifierKey, base?.from, base?.until);
+    assertResumedWork(resumedAt, base?.until);
+    if (scope && (!base.replace || !base.revision)) { throw transitionConflict('Bounded replay requires a staged correction'); }
 }
 
 export async function assertScopedSegments(connection, machine, scope, timeScale, segments = []) {
@@ -80,6 +102,20 @@ function matchesScope(row, policy) {
     const scope = scopedReplay(row);
     return Boolean(scope && row.previous_classifier_key === policy.fromKey && scope.key === policy.toKey
         && scope.from === policy.from && scope.until === policy.until);
+}
+
+async function resumeTransition(connection, machine, key, row, policy) {
+    if (key !== policy.toKey || row?.classifier_key !== key || row.previous_classifier_key !== policy.fromKey
+        || Number(row.transition_from_ms) !== policy.from || Number(row.transition_until_ms) !== policy.until) {
+        throw transitionConflict('Classifier resume does not match the authorized replay');
+    }
+    if (resumedBoundary(row) === policy.until) { return; }
+    const result = await connection.query(`UPDATE history_classifiers SET transition_work_id=NULL
+        WHERE machine=$1 AND transition_work_id=$2
+        AND NOT EXISTS (SELECT 1 FROM history_work WHERE id=$2)
+        AND EXISTS (SELECT 1 FROM history_checkpoints WHERE machine=$1 AND classifier_key=$3 AND time_ms=$4 AND valid)`,
+    [machine,row.transition_work_id,key,policy.until]);
+    if (!result.rowCount) { throw transitionConflict('Classifier replay has not committed its final checkpoint'); }
 }
 
 async function rollbackTransition(connection, machine, key, row, policy) {
@@ -148,11 +184,7 @@ async function createReplayWork(connection, machine, key, { policy, source, time
     return id;
 }
 
-export async function applyTransition(connection, machine, key, row, { policy, source, timeScale, cutoff }) {
-    if (policy.action === 'rollback') {
-        await rollbackTransition(connection, machine, key, row, policy);
-        return;
-    }
+async function activateTransition(connection, machine, key, row, { policy, source, timeScale, cutoff }) {
     if (key !== policy.toKey) { throw transitionConflict('Classifier transition does not match the requested key'); }
     if (matchesScope(row, policy)) { return; }
     if (row?.classifier_key !== policy.fromKey || scopedReplay(row)) {
@@ -165,4 +197,11 @@ export async function applyTransition(connection, machine, key, row, { policy, s
     await connection.query(`UPDATE history_classifiers SET classifier_key=$2,previous_classifier_key=$3,
         transition_work_id=$4,transition_from_ms=$5,transition_until_ms=$6 WHERE machine=$1`,
     [machine, key, policy.fromKey, id, policy.from, policy.until]);
+}
+
+export function applyTransition(connection, machine, key, row, options) {
+    const { policy } = options;
+    if (policy.action === 'resume') { return resumeTransition(connection, machine, key, row, policy); }
+    if (policy.action === 'rollback') { return rollbackTransition(connection, machine, key, row, policy); }
+    return activateTransition(connection, machine, key, row, options);
 }

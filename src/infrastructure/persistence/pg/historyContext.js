@@ -36,9 +36,20 @@ async function dependencyEnd(pool, machine, {right, previous, held, classifierKe
     const fence = !classifierKey && timeScale===1 ? await historyFence(pool, machine) : null;
     return fence!==null && until<fence ? Math.min(extended, fence-1) : extended;
 }
+async function readResumedPage(pool, source, machine, {start,end}, checkpoint) {
+    const {rows:[row]} = await pool.query('SELECT min(bucket_ms) AS gap FROM history_topics WHERE machine=$1',[machine]);
+    const gap = Number(row.gap);
+    const observations = await source.read(machine,start,end,gap);
+    const {items} = observations;
+    if (!gap || !items.length || items.some((item,index) => { return item.time - (items[index-1]?.time ?? checkpoint.at) > gap; })) {
+        throw transitionConflict('Raw history continuity is missing after the classifier checkpoint');
+    }
+    return observations;
+}
+
 /** Read a finite dependency envelope in stored history, compacting unchanged heartbeat observations. */
 // eslint-disable-next-line max-statements, max-lines-per-function
-export default async function historyContext(pool,machine,from,until,{padding,cutoff,cursor = null,end: envelope = null,observations: source = historyObservationsPg(pool),classifierKey,timeScale=1,workId,workToken,workPolicy,claimScope = false,classifierOrigin,scope}) {
+export default async function historyContext(pool,machine,from,until,{padding,cutoff,cursor = null,end: envelope = null,observations: source = historyObservationsPg(pool),classifierKey,timeScale=1,workId,workToken,workPolicy,claimScope = false,classifierOrigin,scope,resumedAt = null}) {
     if (![from,until,padding].every(Number.isSafeInteger) || from>until || padding<0 || padding>86400000*timeScale) { throw new TypeError('Invalid history range'); }
     const range = { from,until,paddingMs:padding,cursor,end:envelope,...(classifierKey && {classifierKey}),...(timeScale!==1 && {timeScale}),...(workId && {workId,workToken}) };
     if ((cursor !== null && !Number.isSafeInteger(cursor)) || (envelope !== null && !Number.isSafeInteger(envelope))) { throw new TypeError('Invalid history cursor'); }
@@ -55,6 +66,10 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
         const pending = cursor === null || envelope === null ? {rowCount:0} : await pool.query(`SELECT 1 FROM history_work WHERE machine=$1 AND from_ms=$2 AND until_ms=$3 AND cursor_ms=$4 AND end_ms=$5 LIMIT 1`,[machine,from,until,cursor,envelope]);
         if (!pending.rowCount) { return {available:false,items:[],segments:[],annotations:[],context:range}; }
     }
+    const resumed = resumedAt !== null && claim && classifierKey;
+    if (resumed && (Number(claim.from_ms) !== from || Number(claim.until_ms) !== until)) {
+        throw transitionConflict('Resumed classifier work claim changed');
+    }
     const stored = scope ? claim?.classifier_checkpoint : null;
     const predecessor = stored?.predecessor;
     if (predecessor) { await assertPredecessor(source, machine, scope.from, predecessor); }
@@ -63,18 +78,22 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
     }
     let classifier = null;
     if (classifierKey && (!scope || cursor!==null)) {
-        classifier = await classifierSeed(pool,machine,cursor ?? from,classifierKey,{claim,cursor});
+        classifier = await classifierSeed(pool,machine,cursor ?? (resumed ? Math.max(from,resumedAt+1) : from),classifierKey,{claim,cursor});
+        if (resumed && (!classifier || classifier.at < resumedAt)) {
+            throw transitionConflict('A valid resumed classifier checkpoint is required');
+        }
     } else if (predecessor) {
         classifier = { at: stored.at, state: stored.state };
     }
     let left = cursor ?? from - padding;
     if (classifierKey && cursor === null) { left = scope?.from ?? (classifier ? classifier.at + 1 : await source.start(machine)); }
     if (scope) { left = Math.max(left, scope.from); }
-    const start = !scope && workPolicy === 'live' ? Math.max(left, from - padding) : left;
-    const boundary = scope?.until ?? (classifierKey && held!==null ? held : Math.max(held ?? until,await source.boundary(machine,from,until,padding)));
+    const start = !scope && !resumed && workPolicy === 'live' ? Math.max(left, from - padding) : left;
+    const boundedUntil = scope?.until ?? (resumed ? Number(claim.until_ms) : null);
+    const boundary = boundedUntil ?? (classifierKey && held!==null ? held : Math.max(held ?? until,await source.boundary(machine,from,until,padding)));
     const right = claimScope ? Math.min(until, boundary) : boundary;
     const previous = await pool.query(`SELECT kind,name,start_time,end_time,duration FROM segments WHERE machine=$1 AND kind='phase' AND start_time<=$2 ORDER BY start_time DESC LIMIT 1`,[machine,new Date(right/timeScale)]);
-    const end = scope?.until ?? await dependencyEnd(pool, machine, {right,previous:previous.rows,held,classifierKey,claimScope,until,timeScale});
+    const end = boundedUntil ?? await dependencyEnd(pool, machine, {right,previous:previous.rows,held,classifierKey,claimScope,until,timeScale});
     if(classifierKey && claim && held===null){
         await pool.query('UPDATE history_work SET end_ms=$3 WHERE id=$1 AND machine=$2',[workId,machine,end]);
         range.end=end;
@@ -88,7 +107,8 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
     const segments = await pool.query(`SELECT kind,name,start_time,end_time,duration,options,tags,properties,resolved,consumed FROM segments
         WHERE machine=$1 AND kind='phase' AND start_time<=$3 AND (end_time>=$2 OR (duration=0 AND start_time>=$2)) ORDER BY start_time LIMIT 10001`,[machine,new Date(origin/timeScale),new Date(pageEnd/timeScale)]);
     bounded(segments.rows);
-    const observations = await source.read(machine,start,pageEnd,padding);
+    const observations = resumed ? await readResumedPage(pool,source,machine,{start,end:pageEnd},classifier)
+        : await source.read(machine,start,pageEnd,padding);
     const annotations = await pool.query(`SELECT a.kind,a.name,a.start_time,a.end_time,a.duration,
         CASE WHEN s.machine IS NOT NULL THEN s.tags ELSE a.tags END AS tags,
         CASE WHEN s.machine IS NOT NULL THEN s.properties ELSE a.properties END AS properties,

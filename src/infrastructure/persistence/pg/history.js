@@ -8,7 +8,7 @@ import historyContext from './historyContext.js';
 import historyAdmission, {assertHistoryReady} from './historyAdmission.js';
 import {configureClassifier,saveCheckpoint} from './historyCheckpoint.js';
 import historyCorrection from './historyCorrection.js';
-import { assertScopedSegments, assertScopedWork, registeredClassifier, scopedReplay, transitionConflict,
+import { assertResumedWork, assertScopedSegments, assertScopedWork, checkReplayCommit, registeredClassifier, replayBounds, scopedReplay, transitionConflict,
     transitionPolicy } from './historyTransition.js';
 import historyConfigure from './historyConfigure.js';
 import segmentContinue from '../../../domain/segment/segmentContinue.js';
@@ -69,14 +69,14 @@ function context(pool,machine,from,until,options) {
 }
 async function snapshot(connection, machine, range, page, observationSource) {
     if (observationSource) {
-        const held=await ready(connection,machine,page.workPolicy === 'oldest'&&page.classifierKey&&page.workId&&{available:false,items:[],segments:[],annotations:[],context:{from:range.from,until:range.until,paddingMs:page.padding,...page}},page.scope?.until);
+        const held=await ready(connection,machine,page.workPolicy === 'oldest'&&page.classifierKey&&page.workId&&{available:false,items:[],segments:[],annotations:[],context:{from:range.from,until:range.until,paddingMs:page.padding,...page}},page.scope?.until ?? (page.resumedAt !== null && page.workId ? range.until : null));
         if (held) { return held; }
     }
     return context(connection,machine,range.from,range.until,{...page,observations:observationSource?.(connection)});
 }
-async function unchanged(client, machine, base, {observationSource,timeScale,workPolicy,claimScope,classifierOrigin,scope}) {
+async function unchanged(client, machine, base, {observationSource,timeScale,workPolicy,claimScope,classifierOrigin,scope,resumedAt}) {
     await client.query('LOCK TABLE segments IN SHARE ROW EXCLUSIVE MODE');
-    const latest = await context(client, machine, base.from, base.until, { padding: base.paddingMs, cutoff: -Infinity,cursor:base.cursor ?? null,end:base.end ?? null,classifierKey:base.classifierKey,workId:base.workId,workToken:base.workToken,timeScale,workPolicy,claimScope,classifierOrigin,scope,observations:observationSource?.(client) });
+    const latest = await context(client, machine, base.from, base.until, { padding: base.paddingMs, cutoff: -Infinity,cursor:base.cursor ?? null,end:base.end ?? null,classifierKey:base.classifierKey,workId:base.workId,workToken:base.workToken,timeScale,workPolicy,claimScope,classifierOrigin,scope,resumedAt,observations:observationSource?.(client) });
     if (latest.revision !== base.revision) {
         const error = Object.assign(new Error('History context changed'), {writeCode:'REVISION_CONFLICT'});
         error.statusCode = 409;
@@ -109,17 +109,16 @@ function commit(pool, machine, workId, segments, settings) {
     const {base, observationSource,timeScale,processorProperties,workPolicy,claimScope,continueStoredPhase,statementTimeoutMs} = settings;
     if (!Array.isArray(segments) || segments.length > 1000) { throw new TypeError('Bounded segments required'); }
     return transaction(pool, machine, async (client) => {
-        const scope = observationSource ? scopedReplay(await registeredClassifier(client, machine)) : undefined;
-        assertScopedWork(scope, workId, base?.classifierKey, base?.from, base?.until);
-        if (scope && (!base.replace || !base.revision)) { throw transitionConflict('Bounded replay requires a staged correction'); }
+        const {scope,resumedAt} = await replayBounds(client,machine,observationSource);
+        checkReplayCommit({scope,resumedAt}, workId, base);
         // eslint-disable-next-line max-statements -- Claim, correction, checkpoint and advancement share one atomic boundary.
         return historyWriteFence(client,machine,{base,workId,segments},async () => {
             const work = await client.query(`SELECT id,token,from_ms,until_ms,cursor_ms,end_ms${base?.replace?',generation,classifier_checkpoint':''} FROM history_work WHERE id=$1 AND machine=$2 FOR UPDATE`, [workId, machine]);
             if (!work.rowCount) { return { applied: false }; }
             checkClaim(work.rows[0],base,claimScope);
             if (segments.length && !base?.revision) { throw new TypeError('History context revision required'); }
-            if (observationSource) { const held=await ready(client,machine,workPolicy === 'live' ? null : {applied:false},scope?.until); if (held) { return held; } }
-            const latest = base?.revision ? await unchanged(client, machine, base, { ...settings, scope }) : null;
+            if (observationSource) { const held=await ready(client,machine,workPolicy === 'live' ? null : {applied:false},scope?.until ?? (resumedAt === null ? null : Number(work.rows[0].until_ms))); if (held) { return held; } }
+            const latest = base?.revision ? await unchanged(client, machine, base, { ...settings, scope, resumedAt }) : null;
             const rows = preserveApprovedOpening(base?.replace && workPolicy === 'live'
                 ? joinReplacePage(clipReplacePage(segments, latest, timeScale)) : segments, scope && base.replace ? work.rows[0] : undefined, timeScale);
             await assertScopedSegments(client, machine, scope, timeScale, rows);
@@ -173,15 +172,18 @@ function ownedProcessorProperties(properties) {
     return [...properties];
 }
 async function eligibleWork(pool, machine, { observationSource, timeScale, workPolicy }) {
-    const order = workPolicy === 'live' ? 'until_ms DESC,created_at DESC,id DESC LIMIT 1' : 'until_ms ASC,created_at,id LIMIT 8';
     machineName(machine);
-    const scope = observationSource ? scopedReplay(await registeredClassifier(pool, machine)) : undefined;
-    if (observationSource && await ready(pool,machine,workPolicy === 'live' ? null : {items:[]},scope?.until)) { return {items:[]}; }
+    const {scope,resumedAt} = await replayBounds(pool,machine,observationSource);
+    const order = resumedAt === null && workPolicy === 'live' ? 'until_ms DESC,created_at DESC,id DESC' : 'until_ms ASC,created_at,id';
+    const limit = resumedAt === null && workPolicy === 'oldest' ? 8 : 1;
+    if (observationSource && resumedAt === null && await ready(pool,machine,workPolicy === 'live' ? null : {items:[]},scope?.until)) { return {items:[]}; }
     const fence = await historyFence(pool, machine, timeScale);
     const result = await pool.query(`SELECT id,token,machine AS "streamId",from_ms AS "from",until_ms AS "until",cursor_ms AS cursor,end_ms AS end
         FROM history_work WHERE machine=$1 AND until_ms < $2 - COALESCE((SELECT bucket_ms FROM history_topics WHERE machine=$1 LIMIT 1), 30000 * $3)
             ${observationSource ? 'AND id=COALESCE((SELECT transition_work_id FROM history_classifiers WHERE machine=$1),id)' : ''}
-        AND ($4::uuid IS NULL OR id=$4) ORDER BY ${order}`, [machine, fence, timeScale, scope?.id ?? null]);
+        AND ($4::uuid IS NULL OR id=$4) AND ($5::bigint IS NULL OR until_ms>$5)
+        ORDER BY ${order} LIMIT $6`, [machine, fence, timeScale, scope?.id ?? null, resumedAt,limit]);
+    if (resumedAt !== null && result.rowCount) { await assertHistoryReady(pool,machine,Number(result.rows[0].until)); }
     return { items: result.rows.map((row) => { return { ...row, from: Number(row.from), until: Number(row.until),cursor:row.cursor === null ? null : Number(row.cursor),end:row.end === null ? null : Number(row.end) }; }) };
 }
 /** Local telemetry history and durable classification work; no cross-edge database dependency. */
@@ -210,7 +212,7 @@ export default function historyPg(pool, { retentionDays = 30, now = Date.now, ob
                 const policy = transition?.machine === machine ? transition : undefined;
                 const registered = source ? await registeredClassifier(client, machine) : undefined;
                 const scope = scopedReplay(registered);
-                if (policy) { await assertHistoryReady(client, machine, policy.action === 'activate' ? policy.until : null); }
+                if (policy) { await assertHistoryReady(client, machine, policy.action === 'rollback' ? null : policy.until); }
                 if (scope && classifierKey === undefined) { throw transitionConflict('Classifier key required during bounded replay'); }
                 const result = await historyConfigure(client, machine, topics, bucketMs * timeScale, {
                     retentionDays, observations: source, register: !policy && !scope,
@@ -227,9 +229,10 @@ export default function historyPg(pool, { retentionDays = 30, now = Date.now, ob
         context(machine, from, until, padding = 60000*timeScale, page = {}) {
             const options={padding,cutoff:cutoff(),...page,timeScale,workPolicy,claimScope,classifierOrigin};
             async function read(connection) {
-                const scope = observationSource ? scopedReplay(await registeredClassifier(connection, machine)) : undefined;
+                const {scope,resumedAt} = await replayBounds(connection,machine,observationSource);
                 assertScopedWork(scope, page.workId, page.classifierKey, from, until);
-                return snapshot(connection,machine,{from,until},{...options,scope},observationSource);
+                if (page.workId) { assertResumedWork(resumedAt, until); }
+                return snapshot(connection,machine,{from,until},{...options,scope,resumedAt},observationSource);
             }
             return page.classifierKey && page.workId ? transaction(pool,machine,read,{ statementTimeoutMs })
                 : pgHistorySession(pool, read, statementTimeoutMs);
