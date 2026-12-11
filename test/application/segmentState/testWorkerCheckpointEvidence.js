@@ -117,6 +117,27 @@ describe('Supervisor worker output evidence', function() {
         assert.equal(Object.hasOwn(proof,'bootstrapStart'),false);
     });
 
+    it('certifies the saved gap closure and the next pending batch at position 95', async function() {
+        const {call} = memoryEtcd();
+        const recovered = {...opening,name:'off',end_time:'1970-01-01T00:00:02Z',duration:1,recoveredTail:true};
+        const next = {...opening,name:'off',start_time:'1970-01-01T00:00:03Z',end_time:'1970-01-01T00:00:03Z'};
+        const pendingOutputs = [recovered,next].map((row,index) => {
+            return {id:{...pending.id,position:95,index},value:{publication:{admitted:true,rows:[row]}}};
+        });
+        const checkpoint = {...saved,position:95,pendingOutputs,state:{lastClosed:{left:[recovered]}}};
+        const store = await storeWithPending(call,checkpoint);
+        const closedId = 'c'.repeat(64);
+        const closed = {...event,name:'off',end:2000,status:'completed',duration:1,recoveredTail:true,
+            processorOutput:{outputId:closedId,generation:4}};
+        const recovery = {...input,position:95,outputId:closedId,event:closed};
+        await assert.rejects(store.evidence({...recovery,event:{...closed,recoveredTail:false}}),{code:'BAD_REQUEST'});
+        assert.deepEqual(await store.evidence(recovery),{certified:true});
+        assert.deepEqual(await store.evidence(recovery),{certified:true});
+        await store.commit({...owner,expectedRevision:1,checkpoint:{...checkpoint,revision:2,pendingOutputs:[pendingOutputs[1]]}});
+        await store.evidence({...input,position:95,index:1,event:{...event,name:'off',start:3000,end:3000}});
+        assert.deepEqual((await storedProof(call)).predecessor,{state:'off',start:1000,end:2000});
+    });
+
     it('retains independent correction coverage while refreshing its live producer generation', async function() {
         const {call} = memoryEtcd();
         const phase = {type:'segment',kind:'phase',machine:'icht2',name:'off',start:500,end:1000,status:'completed',duration:0.5};

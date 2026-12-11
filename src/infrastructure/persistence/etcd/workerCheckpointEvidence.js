@@ -29,11 +29,21 @@ function scopedOutput({ id }, { task, position, index }) {
         && id.task?.taskId === task.machineId && id.task.inputId === task.source && id.task.runId === task.runId;
 }
 
-function pendingPublication(checkpoint, identity) {
+function pendingRows(checkpoint, identity) {
     const output = checkpoint?.pendingOutputs?.find(item => { return scopedOutput(item, identity); });
     const publication = output?.value?.publication;
-    if (publication?.admitted !== true || !Array.isArray(publication.rows)) { throw conflict(); }
-    return publication.rows;
+    return publication?.admitted === true && Array.isArray(publication.rows) ? publication.rows : null;
+}
+
+function recoveryFields(row) {
+    const { recoveredTail, recoveredJoin } = row ?? {};
+    if (recoveredTail === undefined && recoveredJoin === undefined) { return undefined; }
+    if (!(row.duration > 0) || (recoveredTail !== undefined && recoveredJoin !== undefined)) { throw badEvidence(); }
+    if (recoveredTail === true) { return { recoveredTail }; }
+    const { leftEnd, rightStart } = recoveredJoin ?? {};
+    if (recoveredTail !== undefined || !Number.isSafeInteger(leftEnd) || !Number.isSafeInteger(rightStart)
+        || leftEnd > rightStart || Object.keys(recoveredJoin ?? {}).length !== 2) { throw badEvidence(); }
+    return { recoveredJoin: { leftEnd, rightStart } };
 }
 
 function withoutMetadata({ processorOutput, ...event }) {
@@ -44,7 +54,7 @@ function withoutMetadata({ processorOutput, ...event }) {
 function sourceMatches(row, event) {
     return row?.name === event.name && Date.parse(row.start_time) === event.start && Date.parse(row.end_time) === event.end
         && row.duration === event.duration && (row.kind ?? 'phase') === (event.kind ?? 'phase')
-        && row.recoveredJoin === undefined && row.recoveredTail === undefined;
+        && jsonDigest(recoveryFields(row) ?? null) === jsonDigest(recoveryFields(event) ?? null);
 }
 
 function wirePhase(row, machine) {
@@ -52,18 +62,22 @@ function wirePhase(row, machine) {
     if (type !== 'segment' || row.machine !== machine || (kind !== undefined && kind !== 'phase')
         || typeof name !== 'string' || !name.trim() || name.length > 160
         || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start
-        || row.recoveredJoin !== undefined || row.recoveredTail !== undefined || !Number.isFinite(duration) || duration < 0) {
+        || !Number.isFinite(duration) || duration < 0) {
         throw badEvidence();
     }
     if (duration === 0 ? status !== 'pending' : status !== 'completed' || end === start || Math.abs(1000 * duration - (end - start)) > 1) {
         throw badEvidence();
     }
+    const recovery = recoveryFields(row);
+    const join = recovery?.recoveredJoin;
+    if (join && (join.leftEnd <= start || join.rightStart >= end)) { throw badEvidence(); }
     return { start, end: duration === 0 ? null : end };
 }
 
 function ordinaryCoverage(event) {
     if (event.type === 'segment') { return wirePhase(event, event.machine); }
     if (!Array.isArray(event.pieces) || event.pieces.length < 2 || event.pieces.length > 32) { throw badEvidence(); }
+    if (event.pieces.some(recoveryFields)) { throw badEvidence(); }
     const pieces = event.pieces.map(piece => { return wirePhase(piece, event.machine); });
     if (pieces.at(-1).end !== null || pieces.slice(1).some((piece, index) => { return pieces[index].end !== piece.start; })) {
         throw badEvidence();
@@ -84,16 +98,32 @@ function newCoverage(event, rows, eventDigest) {
     return event.type === 'phase-correction' ? undefined : ordinaryCoverage(event);
 }
 
-function closedPredecessor(event, rows) {
+function earlierRecoveredTail(checkpoint, identity, start) {
+    if (identity.index === 0 || checkpoint.position !== identity.position) { return undefined; }
+    const previous = pendingRows(checkpoint, { ...identity, index: identity.index - 1 })?.at(-1);
+    if (previous) { return previous.recoveredTail === true ? previous : undefined; }
+    const recovered = Object.values(checkpoint.state?.lastClosed ?? {}).flat()
+        .filter(row => { return row?.recoveredTail === true && Date.parse(row.end_time) < start; })
+        .sort((a, b) => { return Date.parse(b.end_time) - Date.parse(a.end_time); });
+    return recovered.length === 1 || Date.parse(recovered[0]?.end_time) > Date.parse(recovered[1]?.end_time)
+        ? recovered[0] : undefined;
+}
+
+function closedPredecessor(event, rows, checkpoint, identity) {
     if (event.type !== 'segment' || event.status !== 'pending') { return undefined; }
     const index = rows.findIndex(row => { return sourceMatches(row, event); });
-    const prior = rows[index - 1];
+    const prior = index === 0 ? earlierRecoveredTail(checkpoint, identity, event.start) : rows[index - 1];
     if ((prior?.kind ?? 'phase') !== 'phase' || typeof prior?.name !== 'string' || !prior.name.trim()
-        || prior.recoveredJoin !== undefined || prior.recoveredTail !== undefined || !(prior.duration > 0)) { return undefined; }
+        || !(prior.duration > 0) || prior.recoveredJoin !== undefined) { return undefined; }
     const start = Date.parse(prior.start_time);
     const end = Date.parse(prior.end_time);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start || end >= event.start) { return undefined; }
     return { start, end, state: prior.name };
+}
+
+function predecessorEvidence(event, rows, checkpoint, identity) {
+    const predecessor = closedPredecessor(event, rows, checkpoint, identity);
+    return predecessor ? { predecessor } : {};
 }
 
 export function buildWorkerCheckpointEvidence({ identity, stored, prior, producerTargetId, witness }) {
@@ -101,18 +131,19 @@ export function buildWorkerCheckpointEvidence({ identity, stored, prior, produce
     if (witness?.revision !== generation || witness.checkpoint?.generation !== generation) {
         throw commandError('STALE_OWNERSHIP', 'Supervisor producer generation is no longer current');
     }
-    const rows = pendingPublication(stored, identity);
+    const rows = pendingRows(stored, identity) ?? [];
+    if (!rows.length) { throw conflict(); }
     const content = withoutMetadata(event);
     const eventDigest = jsonDigest(content);
     const checkpoint = { outputId, position, index };
     if (prior && (!matchesContent(prior, checkpoint, eventDigest) || prior.generation > generation
         || prior.producerRevision?.targetId !== producerTargetId)) { throw conflict(); }
     const coverage = newCoverage(content, rows, eventDigest);
-    const starts = position === 0 && index === 0 && event.type === 'segment' && sourceMatches(rows[0], event);
-    const predecessor = closedPredecessor(event, rows);
+    const recovery = event.type === 'segment' ? recoveryFields(content) : undefined;
+    const starts = !recovery && position === 0 && index === 0 && event.type === 'segment' && sourceMatches(rows[0], event);
     return {
         ...prior, generation, producerRevision: { targetId: producerTargetId, expectedRevision: generation },
         checkpoint, eventDigest, ...(coverage !== undefined && { coverage }), ...(starts && { bootstrapStart: coverage.start }),
-        ...(predecessor && { predecessor })
+        ...predecessorEvidence(event, rows, stored, identity), ...(recovery && { recovery })
     };
 }
