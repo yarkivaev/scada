@@ -66,8 +66,8 @@ export async function assertScopedSegments(connection, machine, scope, timeScale
     if (rowCount) { throw transitionConflict('A stored phase crosses the authorized replay boundary'); }
 }
 
-async function assertIdle(connection, machine, reservedWorkId = null) {
-    await assertHistoryReady(connection, machine);
+async function assertIdle(connection, machine, reservedWorkId, until) {
+    await assertHistoryReady(connection, machine, until);
     const { rowCount } = await connection.query(`SELECT 1 FROM history_work
         WHERE machine=$1 AND (started OR cursor_ms IS NOT NULL OR end_ms IS NOT NULL OR classifier_checkpoint IS NOT NULL
             OR correction_from IS NOT NULL OR correction_until IS NOT NULL)
@@ -158,7 +158,7 @@ export async function applyTransition(connection, machine, key, row, { policy, s
     if (row?.classifier_key !== policy.fromKey || scopedReplay(row)) {
         throw transitionConflict('Classifier transition does not match the registered key');
     }
-    await assertIdle(connection, machine);
+    await assertIdle(connection, machine, null, policy.until);
     await assertRetained(source, machine, policy, cutoff);
     await assertScopedSegments(connection, machine, policy, timeScale);
     const id = await createReplayWork(connection, machine, key, { policy, source, timeScale, cutoff });

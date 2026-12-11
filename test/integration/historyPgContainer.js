@@ -343,6 +343,11 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         await candidate.configure(machine, topics, 30000, 'candidate');
         const [job] = (await candidate.work(machine)).items;
         const request = { classifierKey: 'candidate', workId: job.id, workToken: job.token };
+        await pool.query(`INSERT INTO history_admissions(event_id,topic,time_ms) VALUES
+            ('approved-opening-late',$1,$2),('approved-opening-inside',$1,$3)`,[topics[0].topic,until+1,until]);
+        await assert.rejects(candidate.work(machine), /Unfinished external telemetry admission/u);
+        await pool.query("DELETE FROM history_admissions WHERE event_id='approved-opening-inside'");
+        assert.equal((await candidate.work(machine)).items[0].id,job.id);
         const page = await candidate.context(machine, from, until, 0, request);
         const replay = { kind: 'phase', name: 'on', start_time: new Date(at), end_time: new Date(until), duration: 2.047 };
         assert.equal((await candidate.commit(machine, job.id, [replay], {

@@ -20,8 +20,8 @@ export const historyProtocol = 'stateful-correction-v1';
 function machineName(machine) {
     if (typeof machine !== 'string' || !machine || machine.length > 200) { throw new TypeError('machine required'); }
 }
-async function ready(connection, machine, hold = null) {
-    try { await assertHistoryReady(connection, machine); return null; }
+async function ready(connection, machine, hold, until) {
+    try { await assertHistoryReady(connection, machine, until); return null; }
     catch (error) { if (error.statusCode===409 && hold) { return hold; } throw error; }
 }
 function transaction(pool, machine, action, { topology = false, statementTimeoutMs } = {}) {
@@ -69,7 +69,7 @@ function context(pool,machine,from,until,options) {
 }
 async function snapshot(connection, machine, range, page, observationSource) {
     if (observationSource) {
-        const held=await ready(connection,machine,page.workPolicy === 'oldest'&&page.classifierKey&&page.workId&&{available:false,items:[],segments:[],annotations:[],context:{from:range.from,until:range.until,paddingMs:page.padding,...page}});
+        const held=await ready(connection,machine,page.workPolicy === 'oldest'&&page.classifierKey&&page.workId&&{available:false,items:[],segments:[],annotations:[],context:{from:range.from,until:range.until,paddingMs:page.padding,...page}},page.scope?.until);
         if (held) { return held; }
     }
     return context(connection,machine,range.from,range.until,{...page,observations:observationSource?.(connection)});
@@ -118,7 +118,7 @@ function commit(pool, machine, workId, segments, settings) {
             if (!work.rowCount) { return { applied: false }; }
             checkClaim(work.rows[0],base,claimScope);
             if (segments.length && !base?.revision) { throw new TypeError('History context revision required'); }
-            if (observationSource) { const held=await ready(client,machine,workPolicy === 'live' ? null : {applied:false}); if (held) { return held; } }
+            if (observationSource) { const held=await ready(client,machine,workPolicy === 'live' ? null : {applied:false},scope?.until); if (held) { return held; } }
             const latest = base?.revision ? await unchanged(client, machine, base, { ...settings, scope }) : null;
             const rows = preserveApprovedOpening(base?.replace && workPolicy === 'live'
                 ? joinReplacePage(clipReplacePage(segments, latest, timeScale)) : segments, scope && base.replace ? work.rows[0] : undefined, timeScale);
@@ -175,12 +175,13 @@ function ownedProcessorProperties(properties) {
 async function eligibleWork(pool, machine, { observationSource, timeScale, workPolicy }) {
     const order = workPolicy === 'live' ? 'until_ms DESC,created_at DESC,id DESC LIMIT 1' : 'until_ms ASC,created_at,id LIMIT 8';
     machineName(machine);
-    if (observationSource && await ready(pool,machine,workPolicy === 'live' ? null : {items:[]})) { return {items:[]}; }
+    const scope = observationSource ? scopedReplay(await registeredClassifier(pool, machine)) : undefined;
+    if (observationSource && await ready(pool,machine,workPolicy === 'live' ? null : {items:[]},scope?.until)) { return {items:[]}; }
     const fence = await historyFence(pool, machine, timeScale);
     const result = await pool.query(`SELECT id,token,machine AS "streamId",from_ms AS "from",until_ms AS "until",cursor_ms AS cursor,end_ms AS end
         FROM history_work WHERE machine=$1 AND until_ms < $2 - COALESCE((SELECT bucket_ms FROM history_topics WHERE machine=$1 LIMIT 1), 30000 * $3)
             ${observationSource ? 'AND id=COALESCE((SELECT transition_work_id FROM history_classifiers WHERE machine=$1),id)' : ''}
-        ORDER BY ${order}`, [machine, fence, timeScale]);
+        AND ($4::uuid IS NULL OR id=$4) ORDER BY ${order}`, [machine, fence, timeScale, scope?.id ?? null]);
     return { items: result.rows.map((row) => { return { ...row, from: Number(row.from), until: Number(row.until),cursor:row.cursor === null ? null : Number(row.cursor),end:row.end === null ? null : Number(row.end) }; }) };
 }
 /** Local telemetry history and durable classification work; no cross-edge database dependency. */
@@ -209,7 +210,7 @@ export default function historyPg(pool, { retentionDays = 30, now = Date.now, ob
                 const policy = transition?.machine === machine ? transition : undefined;
                 const registered = source ? await registeredClassifier(client, machine) : undefined;
                 const scope = scopedReplay(registered);
-                if (policy) { await assertHistoryReady(client, machine); }
+                if (policy) { await assertHistoryReady(client, machine, policy.action === 'activate' ? policy.until : null); }
                 if (scope && classifierKey === undefined) { throw transitionConflict('Classifier key required during bounded replay'); }
                 const result = await historyConfigure(client, machine, topics, bucketMs * timeScale, {
                     retentionDays, observations: source, register: !policy && !scope,
