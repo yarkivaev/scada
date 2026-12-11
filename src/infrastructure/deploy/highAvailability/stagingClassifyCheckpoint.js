@@ -26,13 +26,13 @@ export function configure(rules, applyNamespace = rules.namespace) {
         || typeof config.targetId !== 'string' || !/^icht2\/rehearsal\/[\w-]+$/u.test(config.targetId)) {
         throw new TypeError('Checkpoint rehearsal requires the exact candidate image digest and isolated target ID');
     }
-    const group = rules.groups.find(row => { return row.id === groupId; });
-    if (rules.groups.length !== 1 || group?.preference.length !== nodes.length
-        || nodes.some(node => { return !group.preference.includes(node); })
-        || Object.keys(rules.local).length !== nodes.length) {
-        throw new TypeError('Checkpoint rehearsal requires the two dedicated IChT-2 rehearsal nodes');
+    const preference = rules.groups.find(row => { return row.id === groupId; })?.preference ?? [];
+    const pinned = preference.length === 1 && preference[0] === nodes[0];
+    const handoff = preference.length === nodes.length && nodes.every(node => { return preference.includes(node); });
+    if (rules.groups.length !== 1 || (!pinned && !handoff) || Object.keys(rules.local).length !== preference.length) {
+        throw new TypeError('Checkpoint rehearsal requires the primary IChT-2 rehearsal node or both dedicated rehearsal nodes');
     }
-    const deployments = Object.fromEntries(nodes.map(node => { return [node, deploymentFor(rules.local, node)]; }));
+    const deployments = Object.fromEntries(preference.map(node => { return [node, deploymentFor(rules.local, node)]; }));
     return { namespace, groupId, deployments, targetId: config.targetId, image: config.image };
 }
 

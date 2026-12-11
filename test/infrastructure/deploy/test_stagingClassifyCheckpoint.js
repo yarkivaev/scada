@@ -151,6 +151,31 @@ describe('IChT-2 staging checkpoint ownership', () => {
         assert.equal(state.patches.at(-1).replicas, 0);
     });
 
+    it('keeps the original checkpoint assignment when only an ineligible node reports during an outage', async () => {
+        const state = classifyFixture();
+        const pinned = { ...rules, groups: [{ id: 'icht2', preference: [primary] }], local: { [primary]: rules.local[primary] } };
+        const watcher = { ...state.context, rules: pinned, local: {} };
+        const home = { ...watcher, env: { ...watcher.env, CONTROL_NODE_ID: primary }, local: pinned.local[primary] };
+        const box = {};
+        state.reports([primary, standby]);
+        await cycle(box, home);
+        const assignment = box.record.icht2;
+        assert.deepEqual(assignment, { active: primary, pending: null, generation: 1, checkpointStore: 'edge-etcd' });
+        assert.equal(state.patches.at(-1).replicas, 1);
+        state.patches.length = 0;
+        state.reports([standby]);
+        await cycle(box, watcher);
+        assert.deepEqual(box.record.icht2, assignment);
+        assert.deepEqual(state.patches, []);
+        state.reports([primary, standby]);
+        await cycle(box, home);
+        assert.deepEqual(box.record.icht2, assignment);
+        assert.equal(state.patches.at(-1).name, deployment);
+        assert.equal(state.patches.at(-1).replicas, 1);
+        assert.throws(() => { configure({ ...pinned, local: rules.local }); }, /rehearsal nodes/u);
+        assert.throws(() => { configure({ ...pinned, groups: [{ id: 'icht2', preference: [standby] }] }); }, /rehearsal nodes/u);
+    });
+
     it('skips a Kubernetes patch when the active assignment changed during broker reconciliation', async () => {
         const state = classifyFixture();
         state.reports([standby]);

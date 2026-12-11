@@ -6,6 +6,11 @@ control node IDs. Each controller manages the workload in its own Kubernetes
 context. For two hosts in one context, use distinct Deployment names in the
 rules and bind each Deployment and its gateway to the intended host.
 
+For the same-host outage rehearsal, keep only `edge-icht-2-rehearsal` in
+the group preference and in the local deployments. Start with a fresh
+control prefix. The assignment stays with that node while it is offline,
+and the worker resumes from its durable checkpoint when that node returns.
+
 Replace the Supervisor image placeholder in `rules.json` and `supervisor.yaml` with the identical immutable
 candidate Supervisor image reference, including the full SHA-256 digest.
 Predeclare the namespace, Deployment, broker queues, the Supervisor config
