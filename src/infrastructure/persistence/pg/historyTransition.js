@@ -1,26 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { assertHistoryReady } from './historyAdmission.js';
+import { anchorPolicy,checkpointState,saveResumeAnchor,transitionConflict } from './historyReplayAnchor.js';
 
-export function transitionConflict(message) {
-    return Object.assign(new Error(message), { statusCode: 409 });
-}
+export { transitionConflict } from './historyReplayAnchor.js';
 
 function predecessorPolicy(input, from, timeScale) {
     const { at, observationDigest, state, preserveOpening } = input ?? {};
     if (!Number.isSafeInteger(at) || at < 0 || at >= from || from-at > 60000*timeScale
         || typeof observationDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(observationDigest)
-        || (preserveOpening !== undefined && preserveOpening !== true)
-        || !state || typeof state !== 'object' || Array.isArray(state)) {
+        || (preserveOpening !== undefined && preserveOpening !== true)) {
         throw new TypeError('An approved predecessor requires adjacent coordinates, an observation digest and classifier state');
     }
-    const encoded = JSON.stringify(state);
-    if (Buffer.byteLength(encoded)>1048576) { throw new TypeError('Approved classifier state exceeds checkpoint capacity'); }
-    return { at, observationDigest, state: JSON.parse(encoded), ...(preserveOpening && { preserveOpening }) };
+    return { at, observationDigest, state:checkpointState(state), ...(preserveOpening && { preserveOpening }) };
 }
 
 export function transitionPolicy(input, timeScale) {
     if (input === undefined) { return undefined; }
-    const { machine, fromKey, toKey, from, until, action, predecessor } = input ?? {};
+    const { machine, fromKey, toKey, from, until, action, predecessor, anchor } = input ?? {};
     const names = [machine, fromKey, toKey];
     if (names.some((value) => { return typeof value !== 'string' || !value.trim() || value.length > 200; })
         || fromKey === toKey || !['activate', 'rollback', 'resume'].includes(action)
@@ -29,12 +25,13 @@ export function transitionPolicy(input, timeScale) {
         throw new TypeError('Classifier transition requires a machine, distinct keys and an explicit replay interval');
     }
     return Object.freeze({ machine, fromKey, toKey, from, until, action,
-        ...(action === 'activate' && predecessor !== undefined && { predecessor: predecessorPolicy(predecessor, from, timeScale) }) });
+        ...(action === 'activate' && predecessor !== undefined && { predecessor: predecessorPolicy(predecessor, from, timeScale) }),
+        ...(action === 'resume' && anchor !== undefined && {anchor:anchorPolicy(anchor,until,timeScale)}) });
 }
 
 export async function registeredClassifier(connection, machine) {
     const { rows } = await connection.query(
-        'SELECT classifier_key,previous_classifier_key,transition_work_id,transition_from_ms,transition_until_ms FROM history_classifiers WHERE machine=$1',
+        'SELECT classifier_key,previous_classifier_key,transition_work_id,transition_from_ms,transition_until_ms,resume_after_ms FROM history_classifiers WHERE machine=$1',
         [machine]
     );
     return rows[0];
@@ -45,14 +42,9 @@ export function scopedReplay(row) {
     return { id: row.transition_work_id, key: row.classifier_key, from: Number(row.transition_from_ms), until: Number(row.transition_until_ms) };
 }
 
-function resumedBoundary(row) {
-    return row?.previous_classifier_key && !row.transition_work_id && row.transition_until_ms !== null
-        ? Number(row.transition_until_ms) : null;
-}
-
 export async function replayBounds(connection, machine, observationSource) {
     const row = observationSource ? await registeredClassifier(connection, machine) : undefined;
-    return { scope: scopedReplay(row), resumedAt: resumedBoundary(row) };
+    return { scope: scopedReplay(row), resumedAt: row?.resume_after_ms ? Number(row.resume_after_ms) : null };
 }
 
 export function assertResumedWork(boundary, until) {
@@ -104,18 +96,21 @@ function matchesScope(row, policy) {
         && scope.from === policy.from && scope.until === policy.until);
 }
 
-async function resumeTransition(connection, machine, key, row, policy) {
+async function resumeTransition(connection, machine, key, row, options) {
+    const {policy} = options;
     if (key !== policy.toKey || row?.classifier_key !== key || row.previous_classifier_key !== policy.fromKey
         || Number(row.transition_from_ms) !== policy.from || Number(row.transition_until_ms) !== policy.until) {
         throw transitionConflict('Classifier resume does not match the authorized replay');
     }
-    if (resumedBoundary(row) === policy.until) { return; }
-    const result = await connection.query(`UPDATE history_classifiers SET transition_work_id=NULL
+    const after = policy.anchor?.at ?? policy.until;
+    if (Number(row.resume_after_ms) === after && !row.transition_work_id) { return; }
+    const result = await connection.query(`UPDATE history_classifiers SET transition_work_id=NULL,resume_after_ms=$5
         WHERE machine=$1 AND transition_work_id=$2
         AND NOT EXISTS (SELECT 1 FROM history_work WHERE id=$2)
         AND EXISTS (SELECT 1 FROM history_checkpoints WHERE machine=$1 AND classifier_key=$3 AND time_ms=$4 AND valid)`,
-    [machine,row.transition_work_id,key,policy.until]);
+    [machine,row.transition_work_id,key,policy.until,after]);
     if (!result.rowCount) { throw transitionConflict('Classifier replay has not committed its final checkpoint'); }
+    if (policy.anchor) { await saveResumeAnchor(connection,machine,key,options); }
 }
 
 async function rollbackTransition(connection, machine, key, row, policy) {
@@ -125,7 +120,7 @@ async function rollbackTransition(connection, machine, key, row, policy) {
     await assertIdle(connection, machine, row.transition_work_id);
     await connection.query('DELETE FROM history_work WHERE id=$1 AND machine=$2', [row.transition_work_id, machine]);
     await connection.query(`UPDATE history_classifiers SET classifier_key=$2,previous_classifier_key=NULL,
-        transition_work_id=NULL,transition_from_ms=NULL,transition_until_ms=NULL WHERE machine=$1`, [machine, key]);
+        transition_work_id=NULL,transition_from_ms=NULL,transition_until_ms=NULL,resume_after_ms=NULL WHERE machine=$1`, [machine, key]);
 }
 
 async function assertRetained(source, machine, policy, cutoff) {
@@ -195,13 +190,13 @@ async function activateTransition(connection, machine, key, row, { policy, sourc
     await assertScopedSegments(connection, machine, policy, timeScale);
     const id = await createReplayWork(connection, machine, key, { policy, source, timeScale, cutoff });
     await connection.query(`UPDATE history_classifiers SET classifier_key=$2,previous_classifier_key=$3,
-        transition_work_id=$4,transition_from_ms=$5,transition_until_ms=$6 WHERE machine=$1`,
+        transition_work_id=$4,transition_from_ms=$5,transition_until_ms=$6,resume_after_ms=NULL WHERE machine=$1`,
     [machine, key, policy.fromKey, id, policy.from, policy.until]);
 }
 
 export function applyTransition(connection, machine, key, row, options) {
     const { policy } = options;
-    if (policy.action === 'resume') { return resumeTransition(connection, machine, key, row, policy); }
+    if (policy.action === 'resume') { return resumeTransition(connection, machine, key, row, options); }
     if (policy.action === 'rollback') { return rollbackTransition(connection, machine, key, row, policy); }
     return activateTransition(connection, machine, key, row, options);
 }

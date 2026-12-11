@@ -19,7 +19,7 @@ async function checkStorage(client, connection, postgresMachines) {
     }
     await connection.query('SELECT 1 FROM history_admissions LIMIT 0');
     await connection.query('SELECT 1 FROM history_checkpoints LIMIT 0');
-    await connection.query('SELECT previous_classifier_key,transition_work_id,transition_from_ms,transition_until_ms FROM history_classifiers LIMIT 0');
+    await connection.query('SELECT previous_classifier_key,transition_work_id,transition_from_ms,transition_until_ms,resume_after_ms FROM history_classifiers LIMIT 0');
     await connection.query('SELECT 1 FROM history_corrections LIMIT 0');
     await connection.query('SELECT 1 FROM history_staged_checkpoints LIMIT 0');
     await connection.query('SELECT 1 FROM history_retention LIMIT 0');

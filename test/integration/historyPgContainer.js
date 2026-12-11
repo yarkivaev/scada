@@ -46,6 +46,7 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         await pool.query(await readFile(new URL('../../db/migrations/E0010__history_admissions.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0011__history_classifier_checkpoints.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0033__history_classifier_transition.sql', import.meta.url), 'utf8'));
+        await pool.query(await readFile(new URL('../../db/migrations/E0034__history_classifier_resume_boundary.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0013__history_staged_corrections.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0015__history_retention_frontier.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0017__history_live_covering.sql', import.meta.url), 'utf8'));
@@ -390,6 +391,51 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
             VALUES(gen_random_uuid(),$1,$2,$2) RETURNING id,token`,[machine,time+65000]);
         await assert.rejects(resumed.context(machine,time+65000,time+65000,0,
             {classifierKey:'candidate',workId:beyondGap.id,workToken:beyondGap.token}),/continuity is missing/u);
+    });
+
+    it('resumes after a gap at a verified new checkpoint and preserves older work', async () => {
+        const machine='resume-after-gap';
+        const time=Math.floor(Date.now()/30000)*30000-120000;
+        const from=time+1000;
+        const until=time+2000;
+        const anchorFrom=time+40000;
+        const anchorAt=time+71000;
+        const observations=stagedSource(time,[1000,2000,40000,55000,71000,72000],()=>{return 0;});
+        const topics=[{topic:'resume/power',channel:'power'}];
+        await historyPg(pool,{observations}).configure(machine,topics,30000,'candidate');
+        await pool.query(`UPDATE history_classifiers SET previous_classifier_key='prior',
+            transition_work_id=gen_random_uuid(),transition_from_ms=$2,transition_until_ms=$3 WHERE machine=$1`,[machine,from,until]);
+        await pool.query(`INSERT INTO history_checkpoints(machine,classifier_key,time_ms,state,valid)
+            VALUES($1,'candidate',$2,'{"finished":true}',true)`,[machine,until]);
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+            VALUES($1,'phase','off',$2,$2,0)`,[machine,new Date(until)]);
+        await pool.query(`INSERT INTO history_work(id,machine,from_ms,until_ms) VALUES
+            (gen_random_uuid(),$1,$2,$2),(gen_random_uuid(),$1,$3,$3)`,[machine,anchorFrom,anchorAt+1000]);
+        const resume=(observationDigest)=>{return historyPg(pool,{observations,workPolicy:'live',classifierTransition:{
+            machine,fromKey:'prior',toKey:'candidate',from,until,action:'resume',
+            anchor:{from:anchorFrom,at:anchorAt,observationDigest,state:{observedIdle:true}}
+        }});};
+        const coordinates=[anchorFrom,time+55000,anchorAt].map((at)=>{return [at,'power',0];});
+        await assert.rejects(resume('0'.repeat(64)).configure(machine,topics,30000,'candidate'),/anchor observations have changed/u);
+        assert.equal((await pool.query('SELECT resume_after_ms FROM history_classifiers WHERE machine=$1',[machine])).rows[0].resume_after_ms,null);
+        const digest=createHash('sha256').update(JSON.stringify(coordinates)).digest('hex');
+        const resumed=resume(digest);
+        await resumed.configure(machine,topics,30000,'candidate');
+        await resumed.configure(machine,topics,30000,'candidate');
+        const {rows:[row]}=await pool.query(`SELECT transition_until_ms,resume_after_ms,
+            (SELECT count(*)::int FROM history_work WHERE machine=$1 AND until_ms=$2) AS preserved
+            FROM history_classifiers WHERE machine=$1`,[machine,anchorFrom]);
+        assert.deepEqual([Number(row.transition_until_ms),Number(row.resume_after_ms),row.preserved],[until,anchorAt,1]);
+        const [work]=(await resumed.work(machine)).items;
+        assert.equal(work.from,anchorAt+1000);
+        const snapshot=await resumed.context(machine,work.from,work.until,0,
+            {classifierKey:'candidate',workId:work.id,workToken:work.token});
+        assert.deepEqual(snapshot.classifierSeed,{at:anchorAt,state:{observedIdle:true}});
+        assert.deepEqual(snapshot.items.map(({time:timestamp})=>{return timestamp;}),[anchorAt+1000]);
+        assert.equal((await resumed.commit(machine,work.id,[],{...snapshot.context,revision:snapshot.revision,replace:true,
+            checkpoint:{key:'candidate',at:anchorAt+1000,state:{observedIdle:true}}})).applied,true);
+        const preserved=await pool.query('SELECT start_time,end_time FROM segments WHERE machine=$1',[machine]);
+        assert.deepEqual(preserved.rows,[{start_time:new Date(until),end_time:new Date(until)}]);
     });
 
     it('invalidates late-data checkpoints and retires bounded replay only at an equal classifier state', async () => {

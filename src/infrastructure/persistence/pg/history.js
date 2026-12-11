@@ -212,7 +212,7 @@ export default function historyPg(pool, { retentionDays = 30, now = Date.now, ob
                 const policy = transition?.machine === machine ? transition : undefined;
                 const registered = source ? await registeredClassifier(client, machine) : undefined;
                 const scope = scopedReplay(registered);
-                if (policy) { await assertHistoryReady(client, machine, policy.action === 'rollback' ? null : policy.until); }
+                if (policy) { await assertHistoryReady(client, machine, policy.action === 'rollback' ? null : policy.anchor?.at ?? policy.until); }
                 if (scope && classifierKey === undefined) { throw transitionConflict('Classifier key required during bounded replay'); }
                 const result = await historyConfigure(client, machine, topics, bucketMs * timeScale, {
                     retentionDays, observations: source, register: !policy && !scope,
