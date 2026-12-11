@@ -154,7 +154,8 @@ final class ConfigLoad(
       raw.getConfigList("segments").asScala.toList.map(segmentDef),
       if raw.hasPath("tags") then raw.getConfigList("tags").asScala.toList.map(tagDef) else Nil,
       raw.getInt("window"),
-      profile.mode(raw)
+      profile.mode(raw),
+      raw.hasPath("close-transition-at-next-observation") && raw.getBoolean("close-transition-at-next-observation")
     )
 
   private def segmentDef(raw: Config): SegmentDef =

@@ -192,7 +192,8 @@ final class ClassifyStreams private (
         case _ => IO.pure(None)
 
   private def project(snapshot: StreamState, id: Long): ClassifyTape.Projection =
-    ClassifyTape.project(classifier, snapshot.tapes.getOrElse(id, History.empty), snapshot.prefixes.flatMap(_.get(id)))
+    ClassifyTape.project(classifier, snapshot.tapes.getOrElse(id, History.empty), snapshot.prefixes.flatMap(_.get(id)),
+      Option.when(machine.closeTransitionAtNextObservation)(machine.window))
 
   private def prepare(snapshot: StreamState, cursor: Cursor, timeline: Option[TimelineSnapshot],
       liveEdge: Option[Long] = watermark, projected: Option[ClassifyTape.Projection] = None,

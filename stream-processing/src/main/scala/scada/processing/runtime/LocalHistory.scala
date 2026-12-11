@@ -30,7 +30,14 @@ final case class HistoryPool(cursors: LocalStreams, states: Map[Long,HistoryStat
 object LocalHistory:
   def classify(machine: MachineConfig, points: Vector[Observation], seed: Option[HistorySeed] = None,
       continuity: Vector[HistoryRange] = Vector.empty): Vector[HistorySegment] =
-    ObservedSegmentation(machine.segments, machine.window, continuity).run(grouped(points), seed)
+    val classifier = ObservedSegmentation(machine.segments, machine.window, continuity)
+    val transitionWindow = Option.when(machine.closeTransitionAtNextObservation)(machine.window)
+    val completed = Vector.newBuilder[HistorySegment]
+    val terminal = grouped(points).foldLeft(classifier.initial(seed)): (state, sample) =>
+      val next = ObservedPhaseStep(classifier, state, sample, transitionWindow)
+      completed ++= next.outputs
+      next.state
+    completed.result() ++ terminal.segment.map(segment)
 
   private[runtime] final case class Calculated(segments: Vector[HistorySegment], state: Option[HistoryState])
 
@@ -48,7 +55,7 @@ object LocalHistory:
     val processor = new Processor[Unit, State, Sample, HistorySegment]:
       def step(config: Unit, state: State, sample: Sample)
           : Either[ProcessingError, StepResult[State, HistorySegment]] =
-        val result = classifier.step(state, sample)
+        val result = ObservedPhaseStep(classifier, state, sample, Option.when(machine.closeTransitionAtNextObservation)(machine.window))
         Right(StepResult(result.state, result.outputs))
     val samples = grouped(points)
     input.run(processor, (), classifier.initial(seed), samples).map: result =>
