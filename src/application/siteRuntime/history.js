@@ -25,5 +25,6 @@ export function historySettings(env, requiredProtocol = historyProtocol, { defau
         throw new Error('Invalid local history retention');
     }
     if (env.HISTORY_AMQP_ENABLED === 'true') { throw new Error('ClickHouse history cannot run a second raw PostgreSQL receiver'); }
-    return { retentionDays };
+    const transition = env.HISTORY_CLASSIFIER_TRANSITION;
+    return { retentionDays, ...(transition === undefined ? {} : { classifierTransition: JSON.parse(transition) }) };
 }

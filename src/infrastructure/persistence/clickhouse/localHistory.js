@@ -43,7 +43,7 @@ async function historyWatermark(pool, observations) {
  * It does not change the history reads, writes, or registration protocol.
  */
 export default function clickhouseLocalHistory(client, pool, { retentionDays = 30, now = Date.now, processorProperties = [],
-    workPolicy, postgresMachines } = {}) {
+    workPolicy, postgresMachines, classifierTransition } = {}) {
     if (postgresMachines !== undefined && (!Array.isArray(postgresMachines) || !postgresMachines.length
         || postgresMachines.some((machine) => { return typeof machine !== 'string' || !machine.trim(); })
         || new Set(postgresMachines).size !== postgresMachines.length)) {
@@ -53,7 +53,7 @@ export default function clickhouseLocalHistory(client, pool, { retentionDays = 3
     function observations(connection) { return historyObservations(client, connection, { now }); }
     function ready(connection = pool) { return checkStorage(client, connection); }
     const history = historyPg(pool, {
-        retentionDays, now, timeScale: 1000, processorProperties, observations, workPolicy,
+        retentionDays, now, timeScale: 1000, processorProperties, observations, workPolicy, classifierTransition,
         timestamp(value) { return Number(micros(value)); }
     });
     return {

@@ -1,14 +1,28 @@
-/** First registration/new topics import existing durable telemetry before enabling history polling. */
-export default async function historyConfigure(client,machine,topics,bucketMs,{retentionDays,observations}) {
-    const previous = await client.query('SELECT topic FROM history_topics WHERE machine=$1',[machine]);
-    const known = new Set(previous.rows.map((row) => { return row.topic; }));
+function verifyMapping(previous, topics, bucketMs, retentionDays) {
+    const same = previous.length === topics.length && previous.every((row) => {
+        return Number(row.bucket_ms) === bucketMs && Number(row.retention_days) === retentionDays
+            && topics.some((item) => { return item.topic === row.topic && item.channel === row.channel; });
+    });
+    if (!same) { throw Object.assign(new Error('Classifier replay topic mapping changed'), { statusCode: 409 }); }
+}
+
+async function replaceTopics(client, machine, topics, bucketMs, retentionDays) {
     await client.query('DELETE FROM history_topics WHERE machine=$1',[machine]);
     for (const item of topics) {
         if (typeof item.topic !== 'string' || !item.topic || typeof item.channel !== 'string' || !item.channel) { throw new TypeError('Invalid history topic'); }
         // eslint-disable-next-line no-await-in-loop
         await client.query('INSERT INTO history_topics(machine,topic,channel,bucket_ms,retention_days) VALUES($1,$2,$3,$4,$5)',[machine,item.topic,item.channel,bucketMs,retentionDays]);
     }
+}
+
+/** First registration/new topics import existing durable telemetry before enabling history polling. */
+export default async function historyConfigure(client,machine,topics,bucketMs,{retentionDays,observations,register=true,verifyTopics=false}) {
+    const previous = await client.query('SELECT topic,channel,bucket_ms,retention_days FROM history_topics WHERE machine=$1',[machine]);
+    if (verifyTopics) { verifyMapping(previous.rows, topics, bucketMs, retentionDays); return { configured: topics.length }; }
+    const known = new Set(previous.rows.map((row) => { return row.topic; }));
+    await replaceTopics(client, machine, topics, bucketMs, retentionDays);
     const added = topics.filter((item) => { return !known.has(item.topic); }).map((item) => { return item.topic; });
+    if (!register) { return { configured: topics.length }; }
     if (observations?.registered) {
         await observations.registered(machine,added,{bucketMs,retentionDays});
     } else if (added.length) {

@@ -16,6 +16,7 @@ async function unseeded(pool, machines) {
 async function watermark(pool, cutoff, scope) {
     const result = await pool.query(`SELECT least($1::bigint,
         COALESCE((SELECT min(from_ms-86400000000) FROM history_work WHERE $2::text[] IS NULL OR machine=ANY($2)),$1),
+        COALESCE((SELECT min(transition_from_ms) FROM history_classifiers WHERE $2::text[] IS NULL OR machine=ANY($2)),$1),
         COALESCE((SELECT min(a.time_ms) FROM history_admissions a WHERE $3::text[] IS NULL OR a.topic=ANY($3)
             OR NOT EXISTS (SELECT 1 FROM history_topics t WHERE t.topic=a.topic)),$1),
         COALESCE((SELECT min(seed.time_ms) FROM history_work w JOIN history_classifiers k ON k.machine=w.machine
@@ -38,7 +39,8 @@ function compactCheckpoints(pool, fence, machines) {
         WHERE $2::text[] IS NULL OR w.machine=ANY($2)
     ) DELETE FROM history_checkpoints c USING ranked r
         WHERE ($2::text[] IS NULL OR c.machine=ANY($2)) AND c.machine=r.machine AND c.classifier_key=r.classifier_key AND c.time_ms=r.time_ms AND (r.n>1 OR c.time_ms<$1)
-        AND NOT EXISTS(SELECT 1 FROM protected p WHERE p.machine=c.machine AND p.classifier_key=c.classifier_key AND p.time_ms=c.time_ms)`, [fence, machines]);
+        AND NOT EXISTS(SELECT 1 FROM protected p WHERE p.machine=c.machine AND p.classifier_key=c.classifier_key AND p.time_ms=c.time_ms)
+        AND NOT EXISTS(SELECT 1 FROM history_classifiers k WHERE k.machine=c.machine AND k.previous_classifier_key=c.classifier_key)`, [fence, machines]);
 }
 export function rawOperation(operation, scoped) {
     if (!scoped) { return operation({}); }

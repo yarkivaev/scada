@@ -7,7 +7,7 @@ describe('historical context with external observations', function() {
     const pool = {async query(sql) {
         if (/history_observations/u.test(sql)) { throw new Error('Raw observation table must not be read for external history'); }
         if (/AS open_ms/u.test(sql)) { return {rows:[{open_ms:30000}],rowCount:1}; }
-        if (/FROM segments|FROM history_annotations|FROM history_admissions/u.test(sql)) { return {rows:[],rowCount:0}; }
+        if (/FROM segments|FROM history_annotations|FROM history_admissions|FROM history_classifiers/u.test(sql)) { return {rows:[],rowCount:0}; }
         throw new Error(`Unexpected domain-state query: ${sql}`);
     }};
     const source = {
@@ -35,6 +35,7 @@ describe('historical context with external observations', function() {
         const connection={
             async query(sql) {
                 if (sql==='BEGIN'||sql.startsWith('SELECT pg_advisory')||sql==='COMMIT'||sql==='ROLLBACK') { return {rows:[],rowCount:0}; }
+                if (sql.includes('FROM history_classifiers')) { return {rowCount:0,rows:[]}; }
                 if (sql.includes('FROM history_admissions')) { return {rowCount:1,rows:[{}]}; }
                 if (sql.includes('FROM history_work')) { return {rowCount:1,rows:[{id:'w1',token:'t1',from_ms:1000,until_ms:2000,cursor_ms:null,end_ms:null}]}; }
                 throw new Error(`Unexpected domain-state query: ${sql}`);
