@@ -59,19 +59,21 @@ function processorOutputs(env) {
     };
 }
 
-function pipelineDestinations(env) {
+function pipelineDestinations(env, segmentsOnly) {
     const destinations = {
         segmentsDestination: env.SEGMENTS_STOMP_DESTINATION || segmentsIngestDestination,
         decisionsDestination: env.DECISIONS_STOMP_DESTINATION,
         alertsDestination: env.ALERTS_STOMP_DESTINATION
     };
     if (env.STOMP_PREDECLARED_TOPOLOGY === 'true') {
-        for (const name of ['SEGMENTS_STOMP_DESTINATION', 'DECISIONS_STOMP_DESTINATION', 'ALERTS_STOMP_DESTINATION']) {
+        const required = ['SEGMENTS_STOMP_DESTINATION'];
+        if (!segmentsOnly) { required.push('DECISIONS_STOMP_DESTINATION', 'ALERTS_STOMP_DESTINATION'); }
+        for (const name of required) {
             if (!/^\/amq\/queue\/[^\s/]+$/u.test(env[name] ?? '')) {
                 throw new Error(`${name} must select a predeclared /amq/queue/ destination`);
             }
         }
-        if (new Set(Object.values(destinations)).size !== 3) {
+        if (new Set(required.map((name) => {return env[name]})).size !== required.length) {
             throw new Error('Predeclared segment, decision and alert destinations must be distinct');
         }
     }
@@ -85,6 +87,7 @@ export function readDeploymentConfig(env) {
         throw new Error('STOMP_PREFETCH must be a positive safe integer');
     }
     const dbPoolMax = milliseconds(env, 'SEGMENTS_DB_POOL_MAX', 10);
+    const segmentsOnly = env.SINK_PIPELINES === 'segments';
     return {
         dbPoolMax,
         stomp: env.STOMP_URL,
@@ -100,6 +103,7 @@ export function readDeploymentConfig(env) {
         migrationsDir: path.join(root, 'db', 'migrations'),
         requestTimeoutMs: parseRequestTimeoutMs(env.REQUEST_TIMEOUT_MS),
         pipelines: env.COLLECTOR_MODE !== 'external' && env.SINK_PIPELINES !== 'false',
+        segmentsOnly,
         pipeline: {
             acceptReplicaSegments: env.SINK_DB_PROFILE === 'central' || env.SEGMENT_REPLICA_WRITES === 'true',
             ...processorOutputs(env),
@@ -119,7 +123,7 @@ export function readDeploymentConfig(env) {
             timeout: parseInt(env.CIRCUIT_TIMEOUT || '60', 10),
             poll: parseInt(env.POLL_INTERVAL || '5', 10),
             segmentWindow: parseInt(env.SEGMENT_WINDOW_SECONDS || '15', 10),
-            ...pipelineDestinations(env),
+            ...pipelineDestinations(env, segmentsOnly),
             login: env.STOMP_LOGIN || 'guest',
             passcode: env.STOMP_PASSCODE || 'guest',
             host: env.STOMP_HOST || '/'
@@ -128,8 +132,10 @@ export function readDeploymentConfig(env) {
 }
 
 function startPipelines(cfg, pool, health, recipient) {
-    const pipelines = [segmentPipeline(cfg.stomp, cfg.postgres, pool, cfg.pipeline, recipient),
-        decisionPipeline(cfg.stomp, pool, cfg.pipeline), alertPipeline(cfg.stomp, pool, cfg.pipeline)];
+    const pipelines = [segmentPipeline(cfg.stomp, cfg.postgres, pool, cfg.pipeline, recipient)];
+    if (!cfg.segmentsOnly) {
+        pipelines.push(decisionPipeline(cfg.stomp, pool, cfg.pipeline), alertPipeline(cfg.stomp, pool, cfg.pipeline));
+    }
     health.track(pipelines);
     return Promise.all(pipelines.map((pipeline) => { return pipeline.start(); }));
 }

@@ -80,3 +80,19 @@ it('requires all three distinct named queues in controller-managed STOMP mode', 
     }
     assert.throws(() => {return readDeploymentConfig({ ...managed, ALERTS_STOMP_DESTINATION: managed.DECISIONS_STOMP_DESTINATION })}, /distinct/u);
 });
+
+it('allows a segment-only sink with a single predeclared queue', () => {
+    const env = {
+        SINK_PIPELINES: 'segments',
+        STOMP_PREDECLARED_TOPOLOGY: 'true',
+        SEGMENTS_STOMP_DESTINATION: '/amq/queue/segments'
+    };
+    const config = readDeploymentConfig(env);
+    assert.equal(config.pipelines, true);
+    assert.equal(config.segmentsOnly, true);
+    assert.equal(config.pipeline.segmentsDestination, env.SEGMENTS_STOMP_DESTINATION);
+    assert.equal(readDeploymentConfig({ ...env, COLLECTOR_MODE: 'external' }).pipelines, false);
+    assert.equal(readDeploymentConfig({}).segmentsOnly, false);
+    assert.throws(() => {return readDeploymentConfig({ ...env, SEGMENTS_STOMP_DESTINATION: '/queue/segments' })},
+        /SEGMENTS_STOMP_DESTINATION/u);
+});

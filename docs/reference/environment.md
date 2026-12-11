@@ -13,7 +13,7 @@ Configure supervisor-sink and siteServer with these variables. Collector setting
 | `POSTGRES_ADMIN_URL` | Admin user for apply-mode migrations; omit in verify mode |
 | `SUPERVISOR_MIGRATIONS` | `apply` (default) or `verify`; other values fail startup |
 | `SINK_DB_PROFILE` | `central` or `edge` |
-| `SINK_PIPELINES` | `false` skips the STOMP segment, decision and alert consumers. A configured edge timeline relay and raw history receiver can still run. |
+| `SINK_PIPELINES` | `segments` starts only the segment consumer. With `STOMP_PREDECLARED_TOPOLOGY=true`, this mode requires only `SEGMENTS_STOMP_DESTINATION`. `false` skips all three STOMP consumers. A configured edge timeline relay and raw history receiver can still run. |
 | `SEGMENT_REPAIR_HISTORY_ON_START` | `false` preserves closed historical boundaries at ingest startup. Omitted or `true` retains the existing same-name gap repair. Live ingest and silent-open handling remain active. |
 | `HISTORY_REPLICA_AMQP_URL` | AMQP URL for an edge timeline outbox relay. Falls back to `HISTORY_AMQP_URL`. |
 | `SEGMENT_REPLICA_WRITES` | Set to `true` on edge replica sinks. Central sinks accept replica writes by default. The segment consumer must be active. |
