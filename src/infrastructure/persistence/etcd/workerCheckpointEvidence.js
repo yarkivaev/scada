@@ -29,10 +29,21 @@ function scopedOutput({ id }, { task, position, index }) {
         && id.task?.taskId === task.machineId && id.task.inputId === task.source && id.task.runId === task.runId;
 }
 
-function pendingRows(checkpoint, identity) {
-    const output = checkpoint?.pendingOutputs?.find(item => { return scopedOutput(item, identity); });
-    const publication = output?.value?.publication;
-    return publication?.admitted === true && Array.isArray(publication.rows) ? publication.rows : null;
+function pendingCommand(checkpoint, identity) {
+    return checkpoint?.pendingOutputs?.find(item => { return scopedOutput(item, identity); })?.value;
+}
+
+function publicationRows(command) {
+    const { publication } = command ?? {};
+    if (publication?.admitted !== true || !Array.isArray(publication.rows)) { return []; }
+    return publication.rows;
+}
+
+function recoveredObservation(command) {
+    const { eventId, channel, time, value } = command?.point ?? {};
+    if (typeof eventId !== 'string' || !eventId || typeof channel !== 'string' || !channel
+        || !Number.isSafeInteger(time) || !Number.isFinite(value)) { return {}; }
+    return { observation: { eventId, channel, timeMs: time, value } };
 }
 
 function recoveryFields(row) {
@@ -100,7 +111,7 @@ function newCoverage(event, rows, eventDigest) {
 
 function earlierRecoveredTail(checkpoint, identity, start) {
     if (identity.index === 0 || checkpoint.position !== identity.position) { return undefined; }
-    const previous = pendingRows(checkpoint, { ...identity, index: identity.index - 1 })?.at(-1);
+    const previous = publicationRows(pendingCommand(checkpoint, { ...identity, index: identity.index - 1 })).at(-1);
     if (previous) { return previous.recoveredTail === true ? previous : undefined; }
     const recovered = Object.values(checkpoint.state?.lastClosed ?? {}).flat()
         .filter(row => { return row?.recoveredTail === true && Date.parse(row.end_time) < start; })
@@ -131,7 +142,7 @@ export function buildWorkerCheckpointEvidence({ identity, stored, prior, produce
     if (witness?.revision !== generation || witness.checkpoint?.generation !== generation) {
         throw commandError('STALE_OWNERSHIP', 'Supervisor producer generation is no longer current');
     }
-    const rows = pendingRows(stored, identity) ?? [];
+    const rows = publicationRows(pendingCommand(stored, identity));
     if (!rows.length) { throw conflict(); }
     const content = withoutMetadata(event);
     const eventDigest = jsonDigest(content);
@@ -144,6 +155,6 @@ export function buildWorkerCheckpointEvidence({ identity, stored, prior, produce
     return {
         ...prior, generation, producerRevision: { targetId: producerTargetId, expectedRevision: generation },
         checkpoint, eventDigest, ...(coverage !== undefined && { coverage }), ...(starts && { bootstrapStart: coverage.start }),
-        ...predecessorEvidence(event, rows, stored, identity), ...(recovery && { recovery })
+        ...predecessorEvidence(event, rows, stored, identity), ...(recovery && { recovery, ...recoveredObservation(pendingCommand(stored, identity)) })
     };
 }
