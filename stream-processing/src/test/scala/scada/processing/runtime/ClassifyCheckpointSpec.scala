@@ -161,6 +161,25 @@ final class ClassifyCheckpointSpec extends CatsEffectSuite:
       published <- writes.get
     yield assertEquals(published, Vector(Vector("off", "on"), Vector("on")))
 
+  test("the checkpoint route acknowledges steady samples without republishing the same open phase"):
+    val profile = MachineConfig(MachineId("stable-tail"),
+      List(SegmentDef("on", Condition.Above("power", 10)), SegmentDef("off", Condition.Below("power", 10))), Nil, 15)
+    for
+      writes <- Ref.of[IO, Vector[Vector[String]]](Vector.empty)
+      acks <- Ref.of[IO, Int](0)
+      worker <- ClassifyStreams.open(profile, Vector.empty, ClassifyPorts(_ => IO.unit, (rows, _) =>
+        writes.update(_ :+ rows.flatMap(_.hcursor.get[String]("name").toOption)), coalescePending = true))
+      _ <- worker.consumeBroker(Stream.emit(Observation("first", "power", 1000L, 42) -> acks.update(_ + 1))).compile.drain
+      _ <- worker.consumeBroker(Stream.emit(Observation("second", "power", 2000L, 42) -> acks.update(_ + 1))).compile.drain
+      steady <- writes.get
+      _ <- worker.consumeBroker(Stream.emit(Observation("third", "power", 3000L, 0) -> acks.update(_ + 1))).compile.drain
+      after <- writes.get
+      count <- acks.get
+    yield
+      assertEquals(steady, Vector(Vector("on")))
+      assertEquals(after, Vector(Vector("on"), Vector("on", "off")))
+      assertEquals(count, 3)
+
   test("late input publishes an atomic replacement when the beginning or end of a closed phase moves"):
     val profile = MachineConfig(MachineId("late-range"),
       List(SegmentDef("on", Condition.Above("power", 10)), SegmentDef("off", Condition.Below("power", 10))), Nil, 15)

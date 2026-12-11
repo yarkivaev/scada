@@ -75,7 +75,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
                   val envelope = row.hcursor.get[String]("type").toOption
                   if envelope.exists(Set("split-family", "phase-correction")) then row else HistoryBus.message(machine.id, row)
                 publisher.applyMessages(machine.id.raw, messages)
-              }, outputScope = Some(scope), defer = observations =>
+              }, outputScope = Some(scope), coalescePending = checkpoint.isDefined, defer = observations =>
                 database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations, predeclared = checkpoint.isDefined))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
                   Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))

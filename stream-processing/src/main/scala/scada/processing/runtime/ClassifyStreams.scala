@@ -94,14 +94,16 @@ final class ClassifyStreams private (
             val previous = known.getOrElse(cursor.id, Set.empty)
             val correction = Option.when(revised(cursor.id) && continuation.isEmpty)(previous ++ open.get(cursor.id))
               .flatMap(ClassifyCorrection.plan(machine.id, _, publication.rows))
-            val rows = correction.getOrElse(publication.rows.filterNot(previous))
+            val rows = correction.getOrElse(publication.rows.filterNot(row =>
+              previous(row) || (ports.coalescePending && open.get(cursor.id).exists(ClassifyStreams.samePending(_, row)))))
             val command = Command(point, RoutedPoint(cursor, true), Some(publication.copy(rows = rows)))
             val closed = publication.rows.iterator.filter(_.hcursor.get[Double]("duration").exists(_ > 0)).toSet
             val updated = if publication.admitted then known.updated(cursor.id, closed) else known
             val pendingRow = publication.rows.find(_.hcursor.get[Double]("duration").contains(0.0))
             val nextOpen = if !publication.admitted then open else
               pendingRow.fold(open - cursor.id)(row => open.updated(cursor.id, row))
-            (updated, nextOpen, commands :+ command)
+            val nextCommands = if ports.coalescePending && rows.isEmpty then commands else commands :+ command
+            (updated, nextOpen, nextCommands)
     val active = cursors.takeRight(ClassifyStreams.activeTapes)
     val capacity = ClassifyStreams.replayRows / active.size.max(1)
     val compacted = active.foldLeft(ClassifyStreams.retain(next.copy(lastClosed = Some(published), lastPending = Some(pendingPhases), heads = Some(heads)), active)): (snapshot, cursor) =>
@@ -238,7 +240,8 @@ final case class ClassifyPorts(
     atRevision: (Option[String], IO[Unit]) => IO[Unit] = (_, action) => action,
     admit: (Vector[Json], Boolean) => Boolean = (_, _) => true,
     outputScope: Option[OutputScope] = None,
-    defer: Vector[Observation] => IO[Unit] = _ => IO.raiseError(IllegalStateException("A late observation store is required"))
+    defer: Vector[Observation] => IO[Unit] = _ => IO.raiseError(IllegalStateException("A late observation store is required")),
+    coalescePending: Boolean = false
 )
 final case class StreamState(
     pool: HistoryPool, tapes: Map[Long, History], stored: Vector[Json],
@@ -254,6 +257,10 @@ final case class StreamState(
 final case class RoutedPoint(cursor: Cursor, changed: Boolean)
 
 object ClassifyStreams:
+  private def samePending(previous: Json, current: Json): Boolean =
+    current.hcursor.get[Double]("duration").contains(0.0) &&
+      previous.mapObject(_.remove("end_time")) == current.mapObject(_.remove("end_time"))
+
   private[runtime] val brokerPrefetch = 1024
   private val activeTapes = 64
   private val replayRows = 1024
