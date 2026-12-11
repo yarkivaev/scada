@@ -4,7 +4,9 @@ import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import amqp from 'amqplib';
 import { controlClient } from '../../src/application/control/index.js';
 import { etcdSegmentStore, segmentAuthority } from '../../src/application/segmentState/index.js';
@@ -17,7 +19,6 @@ const decisions = 'scada.checkpoint-handoff.decisions';
 const route = 'fixture.power';
 const start = 1720000000000;
 const token = process.env.SCADA_EDGE_CHECKPOINT_TEST_TOKEN;
-const gateway = process.env.SCADA_EDGE_CHECKPOINT_TEST_URL;
 const target = process.env.SCADA_EDGE_CHECKPOINT_TEST_TARGET;
 const addresses = new URL(process.env.SEGMENT_STATE_TEST_AMQP_URL);
 const username = decodeURIComponent(addresses.username);
@@ -41,7 +42,7 @@ async function until(check, message, attempts = 100) {
     throw new Error(message);
 }
 
-async function appoint(generation) {
+async function appoint(gateway, generation) {
     const response = await fetch(`${gateway}/fixture/owner`, { method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ generation }) });
     assert.equal(response.status, 204);
@@ -61,7 +62,17 @@ function classifierConfig() {
     };
 }
 
-async function startWorker(config, generation) {
+async function gatewayAddress(child) {
+    const lines = createInterface({ input: child.stdout });
+    try {
+        const [address] = await once(lines, 'line', { signal: AbortSignal.timeout(10000) });
+        return new URL(address).origin;
+    } finally {
+        lines.close();
+    }
+}
+
+async function startWorker(config, generation, gateway) {
     const legacy = generation === 3;
     const checkpoint = legacy ? 'SCADA_BROKER_CHECKPOINT_' : 'SCADA_STREAM_PROCESSOR_CHECKPOINT_';
     const destination = legacy ? 'SUPERVISOR_SEGMENT_COMMAND_DESTINATION' : 'SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION';
@@ -77,7 +88,7 @@ async function startWorker(config, generation) {
     return child;
 }
 
-async function stopWorker(child, signal) {
+async function stopProcess(child, signal) {
     if (child?.exitCode === null && child.signalCode === null) {
         const done = once(child, 'exit');
         child.kill(signal);
@@ -130,7 +141,7 @@ async function workerOwner() {
     return await checkpointRecord(checkpointPaths.owner);
 }
 
-async function assertFenced({ generation, sessionId }) {
+async function assertFenced(gateway, { generation, sessionId }) {
     const { revision, checkpoint } = await checkpointRecord(checkpointPaths.checkpoint);
     const response = await fetch(`${gateway}/v1/edge-checkpoint/commit`, { method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -166,15 +177,20 @@ const channel = await broker.createConfirmChannel();
 let first;
 let second;
 let restarted;
+let gatewayProcess;
 let writer;
+const gatewayScript = fileURLToPath(new URL('./edgeCheckpointServer.js', import.meta.url));
+const gatewayOptions = { stdio: ['ignore', 'pipe', 'inherit'] };
 try {
     await Promise.all([input, output, decisions].map(queue => {
         return channel.assertQueue(queue, { durable: true, ...(queue === input && { arguments: { 'x-single-active-consumer': true } }) });
     }));
     const config = join(scratch, 'application.json');
     await writeFile(config, JSON.stringify(classifierConfig()), { mode: 0o600 });
-    await appoint(3);
-    first = await startWorker(config, 3);
+    gatewayProcess = spawn(process.execPath, [gatewayScript], gatewayOptions);
+    const gateway = await gatewayAddress(gatewayProcess);
+    await appoint(gateway, 3);
+    first = await startWorker(config, 3, gateway);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Initial worker did not subscribe');
     await send(channel, 'opening', start, 42);
     const opened = await collect(channel, row => { return row.name === 'hot' && row.duration === 0; });
@@ -184,10 +200,10 @@ try {
     const segmentId = await applyPublished(opened, writer, 0);
     await send(channel, 'still-open', start + 2000, 43);
     await until(() => { return acknowledged(2); }, 'The first Supervisor did not ACK the open phase observations');
-    await stopWorker(first, 'SIGKILL');
+    await stopProcess(first, 'SIGKILL');
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 0; }, 'Stopped worker is still subscribed');
-    await appoint(4);
-    second = await startWorker(config, 4);
+    await appoint(gateway, 4);
+    second = await startWorker(config, 4, gateway);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 1; }, 'Successor did not subscribe');
     await send(channel, 'opening', start, 42);
     await send(channel, 'continued', start + 3000, 44);
@@ -200,7 +216,8 @@ try {
     assert.equal(owner.generation, 4);
     const durable = await checkpointRecord(checkpointPaths.checkpoint);
     const pendingOutputCount = (await channel.checkQueue(output)).messageCount;
-    await stopWorker(second, 'SIGKILL');
+    await Promise.all([second, gatewayProcess].map(child => { return stopProcess(child, 'SIGKILL'); }));
+    await assert.rejects(() => { return fetch(`${gateway}/fixture/owner`); }, TypeError);
     await until(async () => { return (await channel.checkQueue(input)).consumerCount === 0; }, 'Failed worker is still subscribed');
     await send(channel, 'closing', start + 4000, 0);
     await send(channel, 'idle', start + 5000, 0);
@@ -213,9 +230,11 @@ try {
     assert.equal((await channel.checkQueue(output)).messageCount, pendingOutputCount);
     assert.equal((await authority.readTarget(phaseTarget)).revision, 1);
     assert.deepEqual(await checkpointRecord(checkpointPaths.checkpoint), durable);
-    restarted = await startWorker(config, 4);
+    gatewayProcess = spawn(process.execPath, [gatewayScript], gatewayOptions);
+    const recoveredGateway = await gatewayAddress(gatewayProcess);
+    restarted = await startWorker(config, 4, recoveredGateway);
     await until(() => { return acknowledged(6); }, 'The restarted owner did not ACK the queued transition to idle');
-    await assertFenced(owner);
+    await assertFenced(recoveredGateway, owner);
     const closed = await collect(channel, row => { return row.name === 'hot' && row.duration > 0; });
     assert.equal(closed.start, start);
     assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000, 'closure falls between the last hot and first idle sample');
@@ -228,9 +247,9 @@ try {
     assert.notEqual(idleId, segmentId);
     assert.equal((await authority.readTarget(phaseTarget)).revision, 3);
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
-    process.stdout.write('Phase worker resumed its acknowledged open phase after switching generation and restarting on the same host\n');
+    process.stdout.write('Pinned phase worker and checkpoint gateway recovered an acknowledged open phase on the original node\n');
 } finally {
-    await Promise.all([first, second, restarted].map(child => { return stopWorker(child, 'SIGKILL'); }));
+    await Promise.all([first, second, restarted, gatewayProcess].map(child => { return stopProcess(child, 'SIGKILL'); }));
     if (writer) { await store.release(writer); }
     await broker.close();
     await rm(scratch, { recursive: true, force: true });

@@ -5,8 +5,6 @@ test "$(uname -s)" = Linux || { echo 'Run these fixtures on the Linux GitLab VM'
 
 etcd_container=
 checkpoint_control_container=
-checkpoint_gateway=
-checkpoint_gateway_address=
 postgres_container=
 rabbitmq_container=
 rabbitmq_plugins=
@@ -17,8 +15,6 @@ cleanup() {
     fi
     if [ -n "$rabbitmq_container" ]; then docker rm -f "$rabbitmq_container" >/dev/null || true; fi
     if [ -n "$rabbitmq_plugins" ]; then rm -f "$rabbitmq_plugins"; fi
-    if [ -n "$checkpoint_gateway" ]; then kill "$checkpoint_gateway" 2>/dev/null || true; fi
-    if [ -n "$checkpoint_gateway_address" ]; then rm -f "$checkpoint_gateway_address"; fi
     for container in "$postgres_container" "$checkpoint_control_container" "$etcd_container"; do
         if [ -n "$container" ]; then docker stop -t 3 "$container" >/dev/null || true; fi
     done
@@ -100,12 +96,6 @@ SCADA_EDGE_CHECKPOINT_TEST_TARGET=fixture/phase
 export EDGE_CHECKPOINT_CONTROL_TEST_URL SCADA_EDGE_CHECKPOINT_TEST_TOKEN SCADA_EDGE_CHECKPOINT_TEST_TARGET
 wait_for curl -fsS --max-time 2 "$EDGE_CHECKPOINT_CONTROL_TEST_URL/health"
 node test/integration/streamProcessorE2e.js
-checkpoint_gateway_address=$(mktemp)
-node test/integration/edgeCheckpointServer.js > "$checkpoint_gateway_address" &
-checkpoint_gateway=$!
-wait_for test -s "$checkpoint_gateway_address"
-SCADA_EDGE_CHECKPOINT_TEST_URL=$(cat "$checkpoint_gateway_address")
-export SCADA_EDGE_CHECKPOINT_TEST_URL
 export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC
 cd stream-processing
 ./resolve-dependencies.sh
