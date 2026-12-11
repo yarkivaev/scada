@@ -36,6 +36,9 @@ final class ClassifyStreams private (
 ):
   import ClassifyStreams.{Command, Input, Publication, version}
 
+  // Accessed only under lock. A new owner must publish its first open phase
+  // even when an older owner already published the same bounds.
+  private val announcedPending = scala.collection.mutable.Set.empty[Long]
   private val classifier = ObservedSegmentation(machine.segments, machine.window, Vector.empty)
 
   private val processor = new Processor[Unit, StreamState, Input, Command]:
@@ -46,9 +49,9 @@ final class ClassifyStreams private (
           val (next, routed) = ClassifyStreams.route(state, point, now, machine.window.toLong * 2000)
           val publication = Option.when(routed.changed)(prepare(next, routed.cursor, timeline))
           Right(StepResult(next, Vector(Command(point, routed, publication))))
-        case Input.BrokerBatch(points, now) => Right(classifyBatch(state, points, now))
+        case Input.BrokerBatch(points, now, announced) => Right(classifyBatch(state, points, now, announced))
 
-  private def classifyBatch(state: StreamState, points: Vector[Observation], now: Long): StepResult[StreamState, Command] =
+  private def classifyBatch(state: StreamState, points: Vector[Observation], now: Long, announced: Set[Long]): StepResult[StreamState, Command] =
     val recent = state.recentEvents.getOrElse(Vector.empty)
     val seen = recent.toSet
     val fresh = points.distinctBy(_.eventId).filterNot(point => seen(point.eventId))
@@ -95,7 +98,7 @@ final class ClassifyStreams private (
             val correction = Option.when(revised(cursor.id) && continuation.isEmpty)(previous ++ open.get(cursor.id))
               .flatMap(ClassifyCorrection.plan(machine.id, _, publication.rows))
             val rows = correction.getOrElse(publication.rows.filterNot(row =>
-              previous(row) || (ports.coalescePending && open.get(cursor.id).exists(ClassifyStreams.samePending(_, row)))))
+              previous(row) || (announced(cursor.id) && open.get(cursor.id).exists(ClassifyStreams.samePending(_, row)))))
             val command = Command(point, RoutedPoint(cursor, true), Some(publication.copy(rows = rows)))
             val closed = publication.rows.iterator.filter(_.hcursor.get[Double]("duration").exists(_ > 0)).toSet
             val updated = if publication.admitted then known.updated(cursor.id, closed) else known
@@ -123,7 +126,9 @@ final class ClassifyStreams private (
 
   private def publish(output: io.yarkivaev.streamworker.Output[Command]): IO[Unit] =
     val attempt = output.value.publication.filter(_.admitted).traverse_ { publication =>
-      ports.atRevision(publication.revision, ports.announce(publication.rows, publication.historical))
+      ports.atRevision(publication.revision, ports.announce(publication.rows, publication.historical)) *>
+        IO.whenA(ports.coalescePending && publication.rows.exists(_.hcursor.get[Double]("duration").contains(0.0)))(
+          IO { announcedPending.add(output.value.routed.cursor.id); () })
     } *> output.value.deferred.traverse_(points => journal.fold(ports.defer(points))(_.defer(points)))
     ports.outputScope.fold(attempt)(_.within(output.id)(attempt))
 
@@ -146,7 +151,7 @@ final class ClassifyStreams private (
           now <- ports.clock
           _ <- brokerWorker.run(task, version, (), ownership): cursor =>
             val position = cursor.fold(0L)(Math.incrementExact)
-            Stream.emit(Delivery(position, Input.BrokerBatch(ready, now), IO.unit))
+            Stream.emit(Delivery(position, Input.BrokerBatch(ready, now, announcedPending.toSet), IO.unit))
         yield ()
       } *> batch.toVector.traverse_(_._2)
   def flush: IO[Unit] =
@@ -267,7 +272,7 @@ object ClassifyStreams:
   private[runtime] def prefetch(machines: Int): Int = (2 * brokerPrefetch / machines.max(1)).max(1).min(brokerPrefetch)
   private enum Input:
     case Single(point: Observation, now: Long, timeline: Option[TimelineSnapshot])
-    case BrokerBatch(points: Vector[Observation], now: Long)
+    case BrokerBatch(points: Vector[Observation], now: Long, announced: Set[Long])
   private final case class Publication(revision: Option[String], rows: Vector[Json], historical: Boolean, admitted: Boolean)
   private final case class Command(point: Observation, routed: RoutedPoint, publication: Option[Publication],
       deferred: Option[Vector[Observation]] = None)
