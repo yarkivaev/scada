@@ -6,15 +6,16 @@ export function transitionConflict(message) {
 }
 
 function predecessorPolicy(input, from, timeScale) {
-    const { at, observationDigest, state } = input ?? {};
+    const { at, observationDigest, state, preserveOpening } = input ?? {};
     if (!Number.isSafeInteger(at) || at < 0 || at >= from || from-at > 60000*timeScale
         || typeof observationDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(observationDigest)
+        || (preserveOpening !== undefined && preserveOpening !== true)
         || !state || typeof state !== 'object' || Array.isArray(state)) {
         throw new TypeError('An approved predecessor requires adjacent coordinates, an observation digest and classifier state');
     }
     const encoded = JSON.stringify(state);
     if (Buffer.byteLength(encoded)>1048576) { throw new TypeError('Approved classifier state exceeds checkpoint capacity'); }
-    return { at, observationDigest, state: JSON.parse(encoded) };
+    return { at, observationDigest, state: JSON.parse(encoded), ...(preserveOpening && { preserveOpening }) };
 }
 
 export function transitionPolicy(input, timeScale) {
@@ -103,16 +104,27 @@ async function assertRetained(source, machine, policy, cutoff) {
     }
 }
 
+function observedChannels(items) {
+    return items.map(({ channel, value }) => { return [channel, value]; })
+        .sort(([left], [right]) => { return left < right ? -1 : Number(left > right); });
+}
+
 /** An approved state must be immediately before the bounded scope, over the retained canonical inputs. */
-export async function assertPredecessor(source, machine, from, { at, observationDigest }) {
+export async function assertPredecessor(source, machine, from, { at, observationDigest, preserveOpening }) {
     const { items } = await source.read(machine, at, from-1, 0);
     if (!items.length || items.some((item) => { return item.time !== at; })) {
         throw transitionConflict('Approved classifier predecessor no longer borders the replay');
     }
-    const coordinates = items.map(({ channel, value }) => { return [channel, value]; })
-        .sort(([left], [right]) => { return left < right ? -1 : Number(left > right); });
+    const coordinates = observedChannels(items);
     const actual = createHash('sha256').update(JSON.stringify([at, coordinates])).digest('hex');
     if (actual !== observationDigest) { throw transitionConflict('Approved classifier predecessor observations changed'); }
+    if (preserveOpening) {
+        const { items: opening } = await source.read(machine, from, from, 0);
+        if (opening.some((item) => { return item.time !== from; })
+            || JSON.stringify(observedChannels(opening)) !== JSON.stringify(coordinates)) {
+            throw transitionConflict('The retained observations do not prove the same opening');
+        }
+    }
 }
 
 async function createReplayWork(connection, machine, key, { policy, source, timeScale, cutoff }) {
@@ -125,7 +137,8 @@ async function createReplayWork(connection, machine, key, { policy, source, time
             WHERE machine=$1 AND kind='phase' AND start_time=$2 AND duration=0`, [machine, new Date(policy.from/timeScale)]);
         if (opening.rowCount!==1) { throw transitionConflict('Approved classifier predecessor requires a stored open phase at the replay boundary'); }
         const checkpoint = { key, at: approved.at, state: approved.state,
-            predecessor: { at: approved.at, observationDigest: approved.observationDigest, opening: opening.rows[0].name } };
+            predecessor: { at: approved.at, observationDigest: approved.observationDigest, opening: opening.rows[0].name,
+                ...(approved.preserveOpening && { preserveOpening: true }) } };
         await connection.query('INSERT INTO history_work(id,machine,from_ms,until_ms,classifier_checkpoint) VALUES($1,$2,$3,$4,$5)',
             [id, machine, policy.from, policy.until, checkpoint]);
     } else {

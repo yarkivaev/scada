@@ -321,6 +321,41 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
             [['prior', time], ['candidate', time+3000], ['candidate', until]]);
     });
 
+    it('keeps the approved opening and operator annotation when adjacent inputs prove the same phase', async () => {
+        const machine = 'approved-opening';
+        const time = Math.floor(Date.now()/30000)*30000-120000;
+        const from = time+1000; const until = time+3000; const at = from-47;
+        let boundary = 1;
+        const observations = stagedSource(time, [953, 1000, 3000], (offset) => { return offset===1000 ? boundary : 1; });
+        const topics = [{ topic: 'approved/power', channel: 'power' }];
+        const observationDigest = createHash('sha256').update(JSON.stringify([at, [['power', 1]]])).digest('hex');
+        const predecessor = { at, observationDigest, preserveOpening: true, state: { onSince: at } };
+        const prior = historyPg(pool, { observations });
+        const candidate = historyPg(pool, { observations, workPolicy: 'live',
+            classifierTransition: { machine, fromKey: 'prior', toKey: 'candidate', from, until, predecessor, action: 'activate' } });
+        await prior.configure(machine, topics, 30000, 'prior');
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,tags) VALUES
+            ($1,'phase','off',$2,$3,1,'["previous"]'),($1,'phase','on',$3,$3,0,'["operator"]')`,
+            [machine, new Date(time), new Date(from)]);
+        boundary = 0;
+        await assert.rejects(candidate.configure(machine, topics, 30000, 'candidate'), /do not prove the same opening/u);
+        boundary = 1;
+        await candidate.configure(machine, topics, 30000, 'candidate');
+        const [job] = (await candidate.work(machine)).items;
+        const request = { classifierKey: 'candidate', workId: job.id, workToken: job.token };
+        const page = await candidate.context(machine, from, until, 0, request);
+        const replay = { kind: 'phase', name: 'on', start_time: new Date(at), end_time: new Date(until), duration: 2.047 };
+        assert.equal((await candidate.commit(machine, job.id, [replay], {
+            ...page.context, revision: page.revision, replace: true, checkpoint: { key: 'candidate', at: until, state: { closed: true } }
+        })).applied, true);
+        const { rows } = await pool.query('SELECT name,start_time,end_time,duration,tags FROM segments WHERE machine=$1 ORDER BY start_time', [machine]);
+        assert.deepEqual(rows.map((row) => {
+            return [row.name, row.start_time.getTime(), row.end_time.getTime(), Number(row.duration), JSON.parse(row.tags)];
+        }), [
+            ['off', time, from, 1, ['previous']], ['on', from, until, 2, ['operator']]
+        ]);
+    });
+
     it('invalidates late-data checkpoints and retires bounded replay only at an equal classifier state', async () => {
         const machine='checkpoint-convergence';
         const time=Math.floor(Date.now()/30000)*30000-60000;

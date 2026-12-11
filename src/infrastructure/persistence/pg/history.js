@@ -1,6 +1,6 @@
 /* eslint max-lines: [error, { max: 230, skipBlankLines: true, skipComments: true }] -- Keep the history transaction and its public entry points together. */
 import { historyWriteFence } from './segmentWriteFence.js';
-import nativeHistoryBounds, { clipReplacePage, joinReplacePage, nativeTailProtocol } from './historyNativeBounds.js';
+import nativeHistoryBounds, { clipReplacePage, joinReplacePage, nativeTailProtocol, preserveApprovedOpening } from './historyNativeBounds.js';
 import historyAbsorb, {historyDedupe, span} from './historyAbsorb.js';
 import historyFence from './historyFence.js';
 import historyPurge from './historyPurge.js';
@@ -120,8 +120,8 @@ function commit(pool, machine, workId, segments, settings) {
             if (segments.length && !base?.revision) { throw new TypeError('History context revision required'); }
             if (observationSource) { const held=await ready(client,machine,workPolicy === 'live' ? null : {applied:false}); if (held) { return held; } }
             const latest = base?.revision ? await unchanged(client, machine, base, { ...settings, scope }) : null;
-            const rows = base?.replace && workPolicy === 'live'
-                ? joinReplacePage(clipReplacePage(segments, latest, timeScale)) : segments;
+            const rows = preserveApprovedOpening(base?.replace && workPolicy === 'live'
+                ? joinReplacePage(clipReplacePage(segments, latest, timeScale)) : segments, scope && base.replace ? work.rows[0] : undefined, timeScale);
             await assertScopedSegments(client, machine, scope, timeScale, rows);
             const exteriors = nativeHistoryBounds(rows, latest, base, timeScale);
             for (const item of exteriors) {

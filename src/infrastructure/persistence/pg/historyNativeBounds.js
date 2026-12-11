@@ -30,6 +30,25 @@ function retainExterior(segments, current, owners, until) {
         }
     }
 }
+/** Use the stored phase key only for the opening proved by a scoped replay. */
+export function preserveApprovedOpening(rows, work, timeScale) {
+    const predecessor = work?.classifier_checkpoint?.predecessor;
+    if (!predecessor?.preserveOpening) { return rows; }
+    const start = Number(work.from_ms) / timeScale;
+    const matches = rows.filter((item) => {
+        return kind(item) === 'phase' && item.name === predecessor.opening
+            && instant(item.start_time) * timeScale === predecessor.at && instant(item.end_time) >= start;
+    });
+    if (matches.length !== 1 || rows.some((item) => { return kind(item) === 'phase' && instant(item.start_time) === start; })) {
+        return rows;
+    }
+    const opening = matches[0];
+    return rows.map((item) => {
+        return item === opening ? { ...item, start_time: new Date(start).toISOString(),
+            duration: item.duration === 0 ? 0 : (instant(item.end_time) - start) / 1000 } : item;
+    });
+}
+
 /** Replace pages keep only the observed until; the open tail continues through the checkpoint. */
 export function clipReplacePage(segments, latest, timeScale) {
     if (!latest?.context?.page) { return segments; }
