@@ -129,6 +129,18 @@ async function autonomousExercise(call, brokerSettings, channel) {
     await deliver(channel, 'still-live');
 }
 
+async function waitForArchiveStats(adapter, name) {
+    /* eslint-disable no-await-in-loop -- The management plugin samples queue counters asynchronously after declaration. */
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+        const { queues } = await adapter.inventory();
+        const queue = queues.find((row) => { return row.name === name; });
+        if (queue?.consumers === 0 && queue.messages_unacknowledged === 0) { return; }
+        await delay(500);
+    }
+    /* eslint-enable no-await-in-loop */
+    assert.fail('Management did not report idle counters for the archive fixture');
+}
+
 async function namedArchiveExercise(brokerSettings, channel) {
     const name = 'named.retained';
     const archive = 'named.archive';
@@ -144,6 +156,7 @@ async function namedArchiveExercise(brokerSettings, channel) {
 
     const adapter = rabbitmqTopologyAccess(brokerSettings);
     const archiveOperation = { action: 'archive', resource: 'queue', name, archive, archiveExchange };
+    await waitForArchiveStats(adapter, archive);
     const guard = async () => { return true; };
     await channel.bindQueue(sibling, archiveExchange, archive);
     await assert.rejects(adapter.apply(archiveOperation, guard), /must route only to the archive queue/u);
