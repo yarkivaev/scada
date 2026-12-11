@@ -46,6 +46,16 @@ function changesFor(desired, live, list, resource) {
 
 function countKnown(count) { return Number.isSafeInteger(count) && count >= 0; }
 
+export function idleFreezeQueue(queue) {
+    return queue.type === 'classic' && queue.durable === true && queue.auto_delete === false && queue.exclusive !== true
+        && countKnown(queue.messages_ready) && queue.messages_unacknowledged === 0 && queue.consumers === 0;
+}
+
+export function freezeBindingsDigest(bindings) {
+    return topologyDigest(bindings.filter(({ source }) => { return Boolean(source); })
+        .map((binding) => { return topologyDigest([bindingKey(binding), binding.properties_key]); }).sort());
+}
+
 function archiveProblem(archive, definition) {
     if (!hasFields(archive, definition) || archive.consumers !== 0 || archive.messages_unacknowledged !== 0) {
         return true;
@@ -101,6 +111,36 @@ function retirement(desired, live, rule, canRetire) {
     return retireQueue(live, rule, current);
 }
 
+export function validBindingFreeze(rule, { desired, retirements, vhost, gates }) {
+    const { queue, bindings, proofs, isolated } = rule ?? {};
+    return isolated === undefined && typeof queue === 'string' && queue.length > 0 && Array.isArray(bindings) && bindings.length > 0
+        && bindings.every((row) => {
+            return row?.destination === queue && row.destination_type === 'queue' && typeof row.source === 'string'
+                && row.source.length > 0 && typeof row.routing_key === 'string' && (row.vhost === undefined || row.vhost === vhost)
+                && (row.arguments === undefined || (row.arguments && typeof row.arguments === 'object' && !Array.isArray(row.arguments)));
+        }) && new Set(bindings.map(bindingKey)).size === bindings.length && gates.every((phase) => {
+            return typeof proofs?.[phase]?.valid === 'string' && Boolean(proofs[phase].valid)
+                && typeof proofs[phase].timestamp === 'string' && Boolean(proofs[phase].timestamp);
+        }) && !desired.queues.some(({ name }) => { return name === queue; }) && !desired.bindings.some((row) => {
+            return row.destination === queue && (row.destination_type ?? 'queue') === 'queue';
+        }) && !retirements.some((item) => { return [item.queue, item.archive].includes(queue); });
+}
+
+function bindingFreeze(live, rule, canFreeze) {
+    const { queue, bindings } = rule;
+    const current = live.queues.find(({ name }) => { return name === queue; });
+    const inbound = live.bindings.filter(({ source, destination_type: type, destination }) => {
+        return source && type === 'queue' && destination === queue;
+    });
+    if (!current || !inbound.length) { return {}; }
+    if (!idleFreezeQueue(current)) { return { queue, blocked: 'active-or-unknown' }; }
+    const allowed = new Set(bindings.map(bindingKey));
+    if (!inbound.every((binding) => { return allowed.has(bindingKey(binding)) && binding.properties_key; })
+        || !canFreeze(rule, live)) { return { queue, blocked: 'route-unverified' }; }
+    return { operation: { action: 'freeze-binding', resource: 'binding', item: inbound[0],
+        bindingsDigest: freezeBindingsDigest(inbound), ruleDigest: topologyDigest(rule) } };
+}
+
 function parameterRetirement(desired, live, rule, canRetire) {
     const { component, name, digest } = rule;
     function match(row) { return row.component === component && row.name === name; }
@@ -113,12 +153,14 @@ function parameterRetirement(desired, live, rule, canRetire) {
 }
 
 export function planTopology(desired, live, { retirements = [], canRetire = () => { return false; },
+    bindingFreezes = [], canFreeze = () => { return false; },
     parameterRetirements = [], canRetireParameter = () => { return false; } } = {}) {
     const differences = resources.flatMap(([list, resource]) => { return changesFor(desired, live, list, resource); });
     const blockers = differences.filter(({ action }) => { return action === 'conflict'; });
     if (blockers.length) { return { operation: null, blockers }; }
     if (differences.length) { return { operation: differences[0], blockers: [] }; }
-    const actions = [...retirements.map((rule) => { return retirement(desired, live, rule, canRetire); }),
+    const actions = [...bindingFreezes.map((rule) => { return bindingFreeze(live, rule, canFreeze); }),
+        ...retirements.map((rule) => { return retirement(desired, live, rule, canRetire); }),
         ...parameterRetirements.map((rule) => { return parameterRetirement(desired, live, rule, canRetireParameter); })];
     const operation = actions.find((row) => { return row.operation; })?.operation ?? null;
     return { operation, blockers: actions.filter((row) => { return row.blocked; }) };

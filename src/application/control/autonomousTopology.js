@@ -1,4 +1,4 @@
-import { planTopology, topologyDigest } from './topologyLifecycle.js';
+import { planTopology, topologyDigest, validBindingFreeze } from './topologyLifecycle.js';
 
 const formats = ['exchanges', 'queues', 'bindings', 'parameters', 'policies'];
 const guarded = ['dispatching', 'uncertain'];
@@ -23,7 +23,7 @@ function validRetirement(rule, desired, archives) {
 }
 
 export function topologyConfiguration(config, prefix, vhost) {
-    const { desired, desiredKey, retirements = [], parameterRetirements = [] } = config;
+    const { desired, desiredKey, retirements = [], parameterRetirements = [], bindingFreezes = [] } = config;
     if (!desired || !formats.every((key) => { return Array.isArray(desired[key]); })
         || !Object.values(desired).every((items) => { return Array.isArray(items) && items.every((item) => {
             return item && (item.vhost === undefined || item.vhost === vhost);
@@ -41,7 +41,12 @@ export function topologyConfiguration(config, prefix, vhost) {
             return rule?.component !== 'federation-upstream' || !/^[a-z0-9_.-]+$/u.test(rule.name ?? '') || !/^[a-f0-9]{64}$/u.test(rule.digest ?? '')
                 || !gates.every((gate) => { return typeof rule.proofs?.[gate]?.valid === 'string' && typeof rule.proofs?.[gate]?.timestamp === 'string'; });
         })) { throw new Error('Invalid federation upstream retirements'); }
-    return { desired, desiredKey, retirements, ...(parameterRetirements.length && { parameterRetirements }) };
+    if (!Array.isArray(bindingFreezes) || new Set(bindingFreezes.map((rule) => { return rule?.queue; })).size !== bindingFreezes.length
+        || !bindingFreezes.every((rule) => { return validBindingFreeze(rule, { desired, retirements, vhost, gates }); })) {
+        throw new Error('Invalid autonomous binding freezes');
+    }
+    return { desired, desiredKey, retirements, ...(parameterRetirements.length && { parameterRetirements }),
+        ...(bindingFreezes.length && { bindingFreezes }) };
 }
 
 function noShovelReferences(queue, live) {
@@ -51,11 +56,25 @@ function noShovelReferences(queue, live) {
     });
 }
 
+function freshContinuity(proof, checkpoint) {
+    return gates.every((phase) => {
+        return proof?.[phase] === true && (!checkpoint || proof.observedAt?.[phase] > checkpoint);
+    });
+}
+
 function retirementReady(rule, live, proof, checkpoint) {
-    return noShovelReferences(rule.queue, live) && (rule.isolated === true
-        || gates.every((phase) => {
-            return proof?.[phase] === true && (!checkpoint || proof.observedAt?.[phase] > checkpoint);
-        }));
+    return noShovelReferences(rule.queue, live) && (rule.isolated === true || freshContinuity(proof, checkpoint));
+}
+
+function observeFreezes(live, rules = []) {
+    return rules.map(({ queue }) => {
+        const current = live.queues.find(({ name }) => { return name === queue; });
+        const namedBindings = live.bindings.filter(({ source, destination, destination_type: type }) => {
+            return source && type === 'queue' && destination === queue;
+        }).length;
+        return { queue, ready: current?.messages_ready ?? null, unacknowledged: current?.messages_unacknowledged ?? null,
+            consumers: current?.consumers ?? null, namedBindings };
+    });
 }
 
 function describe(operation, witness, epoch) {
@@ -70,7 +89,7 @@ function modeOf(state) { return state.mode ?? 'autonomous'; }
 function persist(runtime, row, plan, status, witness) {
     const topologyPlan = { ...plan, status };
     const checkpoints = { ...row.state.topologyRetirementCheckpoints };
-    if (['applied', 'reobserve'].includes(status) && plan.action === 'unbind') { checkpoints[plan.name] = runtime.clock(); }
+    if (['applied', 'reobserve'].includes(status) && ['unbind', 'freeze-binding'].includes(plan.action)) { checkpoints[plan.name] = runtime.clock(); }
     if (status === 'applied' && plan.action === 'delete-empty') { delete checkpoints[plan.name]; }
     return runtime.store.commit(row.revision, { ...row.state, topologyPlan, topologyRetirementCheckpoints: checkpoints },
         { at: runtime.clock(), event: `topology:${status}`, actor: plan.actor ?? 'controller', plan: topologyPlan }, witness);
@@ -79,19 +98,31 @@ function persist(runtime, row, plan, status, witness) {
 async function probe(runtime) {
     const { store, revisionKeys, config, adapter, continuity } = runtime;
     const row = await store.read();
-    const [witness, live, proofRows, parameterProofs] = await Promise.all([
+    const [witness, live, proofRows, parameterProofs, freezeProofs] = await Promise.all([
         store.witness(revisionKeys, { [config.desiredKey]: runtime.revision }), adapter.inventory(),
         Promise.all(config.retirements.map(async (rule) => { return [rule.queue, rule.proofs ? await continuity(rule) : {}]; })),
-        Promise.all((config.parameterRetirements ?? []).map(async (rule) => { return [rule.name, await continuity(rule)]; }))
+        Promise.all((config.parameterRetirements ?? []).map(async (rule) => { return [rule.name, await continuity(rule)]; })),
+        Promise.all((config.bindingFreezes ?? []).map(async (rule) => { return [rule.queue, await continuity(rule)]; }))
     ]);
     const proofs = Object.fromEntries(proofRows);
     const upstreamProofs = Object.fromEntries(parameterProofs);
+    const bindingProofs = Object.fromEntries(freezeProofs);
     const plan = planTopology(config.desired, live, { retirements: config.retirements,
         canRetire(rule) { return retirementReady(rule, live, proofs[rule.queue], row.state.topologyRetirementCheckpoints?.[rule.queue]); },
+        bindingFreezes: config.bindingFreezes,
+        canFreeze(rule) {
+            return noShovelReferences(rule.queue, live)
+                && freshContinuity(bindingProofs[rule.queue], row.state.topologyRetirementCheckpoints?.[rule.queue]);
+        },
         parameterRetirements: config.parameterRetirements,
         canRetireParameter(rule) { return gates.every((phase) => { return upstreamProofs[rule.name]?.[phase] === true; }); }
     });
-    runtime.report({ ready: true, blockers: plan.blockers });
+    if (plan.operation?.action === 'freeze-binding' && modeOf(row.state) !== 'approval') {
+        plan.blockers.push({ queue: plan.operation.item.destination, blocked: 'freeze-approval-required' });
+        plan.operation = null;
+    }
+    const bindingFreezes = observeFreezes(live, config.bindingFreezes);
+    runtime.report({ ready: true, blockers: plan.blockers, ...(bindingFreezes.length && { bindingFreezes }) });
     return { ...plan, witness, row };
 }
 
@@ -112,6 +143,7 @@ async function dispatch(runtime, row, operation, plan, witness) {
         const current = await runtime.store.read();
         return current.state.topologyPlan?.id === plan.id && current.state.topologyPlan.status === 'dispatching'
             && current.state.epoch === row.state.epoch && modeOf(current.state) !== 'observe'
+            && (operation.action !== 'freeze-binding' || modeOf(current.state) === 'approval')
             && runtime.store.guard(current.revision, witness);
     }
     let result = 'uncertain';
