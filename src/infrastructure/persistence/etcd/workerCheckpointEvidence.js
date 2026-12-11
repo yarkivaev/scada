@@ -49,11 +49,10 @@ function recoveredObservation(command) {
 function recoveryFields(row) {
     const { recoveredTail, recoveredJoin } = row ?? {};
     if (recoveredTail === undefined && recoveredJoin === undefined) { return undefined; }
-    if (!(row.duration > 0) || (recoveredTail !== undefined && recoveredJoin !== undefined)) { throw badEvidence(); }
-    if (recoveredTail === true) { return { recoveredTail }; }
+    if (recoveredTail === true && recoveredJoin === undefined && row.duration > 0) { return { recoveredTail }; }
     const { leftEnd, rightStart } = recoveredJoin ?? {};
     if (recoveredTail !== undefined || !Number.isSafeInteger(leftEnd) || !Number.isSafeInteger(rightStart)
-        || leftEnd > rightStart || Object.keys(recoveredJoin ?? {}).length !== 2) { throw badEvidence(); }
+        || leftEnd >= rightStart || Object.keys(recoveredJoin ?? {}).length !== 2) { throw badEvidence(); }
     return { recoveredJoin: { leftEnd, rightStart } };
 }
 
@@ -62,10 +61,18 @@ function withoutMetadata({ processorOutput, ...event }) {
     return event;
 }
 
+function sameRecovery(row, event) {
+    const saved = recoveryFields(row);
+    const wire = recoveryFields(event);
+    return saved?.recoveredTail === wire?.recoveredTail
+        && saved?.recoveredJoin?.leftEnd === wire?.recoveredJoin?.leftEnd
+        && saved?.recoveredJoin?.rightStart === wire?.recoveredJoin?.rightStart;
+}
+
 function sourceMatches(row, event) {
     return row?.name === event.name && Date.parse(row.start_time) === event.start && Date.parse(row.end_time) === event.end
         && row.duration === event.duration && (row.kind ?? 'phase') === (event.kind ?? 'phase')
-        && jsonDigest(recoveryFields(row) ?? null) === jsonDigest(recoveryFields(event) ?? null);
+        && sameRecovery(row, event);
 }
 
 function wirePhase(row, machine) {
@@ -81,7 +88,7 @@ function wirePhase(row, machine) {
     }
     const recovery = recoveryFields(row);
     const join = recovery?.recoveredJoin;
-    if (join && (join.leftEnd <= start || join.rightStart >= end)) { throw badEvidence(); }
+    if (join && (join.leftEnd <= start || join.rightStart > end || (duration > 0 && join.rightStart === end))) { throw badEvidence(); }
     return { start, end: duration === 0 ? null : end };
 }
 

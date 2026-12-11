@@ -138,6 +138,20 @@ describe('Supervisor worker output evidence', function() {
         assert.deepEqual((await storedProof(call)).predecessor,{state:'off',start:1000,end:2000});
     });
 
+    it('certifies a still-open phase rejoined from two observed edges', async function() {
+        const {call} = memoryEtcd();
+        const recoveredJoin = {leftEnd:2000,rightStart:2500};
+        const row = {...opening,end_time:'1970-01-01T00:00:02.500Z',recoveredJoin};
+        const store = await storeWithPending(call,{...saved,pendingOutputs:[{...pending,value:{
+            publication:{admitted:true,rows:[row]}
+        }}]});
+        await store.evidence({...input,event:{...event,end:2500,recoveredJoin}});
+        const proof = await storedProof(call);
+        assert.deepEqual(proof.recovery,{recoveredJoin});
+        assert.deepEqual(proof.coverage,{start:1000,end:null});
+        assert.equal(Object.hasOwn(proof,'bootstrapStart'),false);
+    });
+
     it('retains independent correction coverage while refreshing its live producer generation', async function() {
         const {call} = memoryEtcd();
         const phase = {type:'segment',kind:'phase',machine:'icht2',name:'off',start:500,end:1000,status:'completed',duration:0.5};
