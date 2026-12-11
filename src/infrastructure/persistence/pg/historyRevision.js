@@ -29,6 +29,7 @@ export default function historyRevision(snapshot, until, timeScale = 1) {
         annotations: (snapshot.annotations ?? []).map((row) => { return frozen(until, timeScale, row); }),
         segments: (snapshot.segments ?? []).map((row) => { return frozen(until, timeScale, row); }),
         items,
+        approvedClassifierState: snapshot.approvedClassifierState,
         continuity: closedContinuity(snapshot.continuity, until)
     })).digest('hex');
 }

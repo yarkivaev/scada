@@ -114,7 +114,7 @@ function commit(pool, machine, workId, segments, settings) {
         if (scope && (!base.replace || !base.revision)) { throw transitionConflict('Bounded replay requires a staged correction'); }
         // eslint-disable-next-line max-statements -- Claim, correction, checkpoint and advancement share one atomic boundary.
         return historyWriteFence(client,machine,{base,workId,segments},async () => {
-            const work = await client.query(`SELECT id,token,from_ms,until_ms,cursor_ms,end_ms${base?.replace?',generation':''} FROM history_work WHERE id=$1 AND machine=$2 FOR UPDATE`, [workId, machine]);
+            const work = await client.query(`SELECT id,token,from_ms,until_ms,cursor_ms,end_ms${base?.replace?',generation,classifier_checkpoint':''} FROM history_work WHERE id=$1 AND machine=$2 FOR UPDATE`, [workId, machine]);
             if (!work.rowCount) { return { applied: false }; }
             checkClaim(work.rows[0],base,claimScope);
             if (segments.length && !base?.revision) { throw new TypeError('History context revision required'); }

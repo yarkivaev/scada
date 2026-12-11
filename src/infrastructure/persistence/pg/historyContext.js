@@ -3,6 +3,7 @@ import historySeed from './historySeed.js';
 import historyObservationsPg from './historyObservations.js';
 import {classifierClaim,classifierPage,classifierSeed} from './historyCheckpoint.js';
 import historyFence from './historyFence.js';
+import {assertPredecessor,transitionConflict} from './historyTransition.js';
 
 function bounded(rows) {
     if (rows.length>10000) { throw new Error('History context capacity exceeded; retain work for bounded refinement'); }
@@ -54,7 +55,18 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
         const pending = cursor === null || envelope === null ? {rowCount:0} : await pool.query(`SELECT 1 FROM history_work WHERE machine=$1 AND from_ms=$2 AND until_ms=$3 AND cursor_ms=$4 AND end_ms=$5 LIMIT 1`,[machine,from,until,cursor,envelope]);
         if (!pending.rowCount) { return {available:false,items:[],segments:[],annotations:[],context:range}; }
     }
-    const classifier=classifierKey && (!scope || cursor!==null) ? await classifierSeed(pool,machine,cursor ?? from,classifierKey,{claim,cursor}) : null;
+    const stored = scope ? claim?.classifier_checkpoint : null;
+    const predecessor = stored?.predecessor;
+    if (predecessor) { await assertPredecessor(source, machine, scope.from, predecessor); }
+    if (predecessor && cursor === null && (claim.started || stored.key !== classifierKey || stored.at !== predecessor.at)) {
+        throw transitionConflict('Approved classifier predecessor no longer matches the unstarted work');
+    }
+    let classifier = null;
+    if (classifierKey && (!scope || cursor!==null)) {
+        classifier = await classifierSeed(pool,machine,cursor ?? from,classifierKey,{claim,cursor});
+    } else if (predecessor) {
+        classifier = { at: stored.at, state: stored.state };
+    }
     let left = cursor ?? from - padding;
     if (classifierKey && cursor === null) { left = scope?.from ?? (classifier ? classifier.at + 1 : await source.start(machine)); }
     if (scope) { left = Math.max(left, scope.from); }
@@ -91,5 +103,7 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
     const last = observations.items.at(-1)?.time;
     const rightClosed = next === null && last !== undefined && segments.rows.some((row) => { return row.duration>0 && new Date(row.end_time).getTime()*timeScale>=last; });
     const snapshot = { page,initial,...(classifierKey && {classifierSeed:classifier}),annotations:annotations.rows,segments:segments.rows,...observations,rightClosed };
-    return { ...snapshot,available:true,revision:historyRevision(snapshot, claimScope ? envelope ?? until : range.until, timeScale),context:range };
+    const revision = historyRevision({ ...snapshot, ...(predecessor && { approvedClassifierState: classifier }) },
+        claimScope ? envelope ?? until : range.until, timeScale);
+    return { ...snapshot,available:true,revision,context:range };
 }

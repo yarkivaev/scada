@@ -44,7 +44,9 @@ export async function saveCheckpoint(client,machine,checkpoint,context,work) {
     const result=await client.query('SELECT 1 FROM history_checkpoints WHERE machine=$1 AND classifier_key=$2 AND time_ms=$3 AND state=$4::jsonb',[machine,key,at,JSON.stringify(state)]);
     if(work){
         await client.query('INSERT INTO history_staged_checkpoints(work_id,generation,machine,classifier_key,time_ms,state) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(work_id,generation,classifier_key,time_ms) DO UPDATE SET state=EXCLUDED.state',[work.id,work.generation,machine,key,at,JSON.stringify(state)]);
-        await client.query('UPDATE history_work SET classifier_checkpoint=$2 WHERE id=$1',[work.id,JSON.stringify(checkpoint)]);
+        await client.query(`UPDATE history_work SET classifier_checkpoint=CASE WHEN classifier_checkpoint ? 'predecessor'
+            THEN $2::jsonb || jsonb_build_object('predecessor',classifier_checkpoint->'predecessor')
+            ELSE $2::jsonb END WHERE id=$1`,[work.id,JSON.stringify(checkpoint)]);
     } else {
         await client.query('INSERT INTO history_checkpoints(machine,classifier_key,time_ms,state,valid) VALUES($1,$2,$3,$4,true) ON CONFLICT(machine,classifier_key,time_ms) DO UPDATE SET state=EXCLUDED.state,valid=true',[machine,key,at,JSON.stringify(state)]);
     }
