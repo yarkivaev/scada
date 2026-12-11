@@ -1,0 +1,83 @@
+name: Core snapshot
+
+on:
+  push:
+    branches:
+      - snapshots/core-0e109aec43018c65336395e6e82aa0807d996211
+
+jobs:
+  publish-node-snapshot:
+    if: github.repository == 'yarkivaev/scada'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      CORE_REVISION: 0e109aec43018c65336395e6e82aa0807d996211
+      NODE_IMAGE: ghcr.io/${{ github.repository }}-node
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify and check out the snapshot source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$CORE_REVISION"
+          test "$(git diff --name-only "$CORE_REVISION" HEAD)" = .github/workflows/core-snapshot.yml
+          git switch --detach "$CORE_REVISION"
+          test "$(git rev-parse HEAD)" = "$CORE_REVISION"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          {
+            echo "VERSION=$(node -p "require('./package.json').version")"
+            echo "TAG=snapshot-$CORE_REVISION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_ENV"
+      - name: Build and check the Node runtime image
+        run: |
+          labels=(
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.revision=$CORE_REVISION"
+            --label "org.opencontainers.image.version=$VERSION"
+          )
+          docker build "${labels[@]}" -t "$NODE_IMAGE:$TAG" .
+          docker run --rm "$NODE_IMAGE:$TAG" --help
+          docker run --rm --entrypoint kubectl "$NODE_IMAGE:$TAG" version --client
+          docker run --rm --entrypoint scada-install-app "$NODE_IMAGE:$TAG" --help
+          docker run --rm --entrypoint node "$NODE_IMAGE:$TAG" --input-type=module -e \
+            "import Database from 'better-sqlite3'; new Database(':memory:').close()"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the snapshot by digest
+        id: image
+        run: |
+          set -euo pipefail
+          output=$(docker push "$NODE_IMAGE:$TAG")
+          printf '%s\n' "$output"
+          digest=$(awk '$2 == "digest:" { print $3 }' <<< "$output")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          SNAPSHOT_DIGEST="$digest" jq -n '{
+            version: env.VERSION,
+            sourceRevision: env.CORE_REVISION,
+            workflowRevision: env.GITHUB_SHA,
+            tag: (env.NODE_IMAGE + ":" + env.TAG),
+            image: (env.NODE_IMAGE + "@" + env.SNAPSHOT_DIGEST),
+            run: (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY + "/actions/runs/" + env.GITHUB_RUN_ID)
+          }' > core-node-snapshot.json
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.NODE_IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-node-snapshot
+          path: core-node-snapshot.json
+          if-no-files-found: error
