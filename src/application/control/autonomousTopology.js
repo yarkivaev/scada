@@ -1,4 +1,4 @@
-import { planTopology, topologyDigest, validBindingFreeze } from './topologyLifecycle.js';
+import { planTopology, predeclaredArchive, topologyDigest, validBindingFreeze } from './topologyLifecycle.js';
 
 const formats = ['exchanges', 'queues', 'bindings', 'parameters', 'policies'];
 const guarded = ['dispatching', 'uncertain'];
@@ -15,11 +15,13 @@ function validObsoleteBindings(rule) {
 }
 
 function validRetirement(rule, desired, archives) {
-    return typeof rule.queue === 'string' && rule.queue && typeof rule.archive === 'string' && rule.archive
-        && !archives.has(rule.queue) && !desired.queues.some(({ name }) => { return name === rule.archive; })
+    return typeof rule.queue === 'string' && rule.queue && typeof rule.archive === 'string' && rule.archive && !archives.has(rule.queue)
+        && (rule.archiveExchange === undefined
+            ? !desired.queues.some(({ name }) => { return name === rule.archive; })
+            : predeclaredArchive(desired, rule.archive, rule.archiveExchange))
         && rule.exclusiveQueueAccess === true && Array.isArray(rule.replacements)
-        && validObsoleteBindings(rule) && (rule.isolated === true
-            || ((rule.replacements.length > 0 || rule.obsoleteBindings?.length > 0) && Boolean(rule.proofs?.access)));
+        && validObsoleteBindings(rule)
+        && (rule.isolated === true || ((rule.replacements.length > 0 || rule.obsoleteBindings?.length > 0) && Boolean(rule.proofs?.access)));
 }
 
 export function topologyConfiguration(config, prefix, vhost) {
@@ -45,8 +47,7 @@ export function topologyConfiguration(config, prefix, vhost) {
         || !bindingFreezes.every((rule) => { return validBindingFreeze(rule, { desired, retirements, vhost, gates }); })) {
         throw new Error('Invalid autonomous binding freezes');
     }
-    return { desired, desiredKey, retirements, ...(parameterRetirements.length && { parameterRetirements }),
-        ...(bindingFreezes.length && { bindingFreezes }) };
+    return { desired, desiredKey, retirements, ...(parameterRetirements.length && { parameterRetirements }), ...(bindingFreezes.length && { bindingFreezes }) };
 }
 
 function noShovelReferences(queue, live) {
@@ -78,9 +79,9 @@ function observeFreezes(live, rules = []) {
 }
 
 function describe(operation, witness, epoch) {
-    const { action, resource, name, archive, item } = operation;
+    const { action, resource, name, archive, archiveExchange, item } = operation;
     const summary = { action, resource, name: name ?? item?.name ?? item?.destination,
-        ...(archive && { archive }), ...(resource === 'binding' && { source: item.source, key: item.routing_key }) };
+        ...(archive && { archive }), ...(archiveExchange && { archiveExchange }), ...(resource === 'binding' && { source: item.source, key: item.routing_key }) };
     return { ...summary, id: topologyDigest([operation, witness, epoch ?? 0]) };
 }
 

@@ -129,6 +129,49 @@ async function autonomousExercise(call, brokerSettings, channel) {
     await deliver(channel, 'still-live');
 }
 
+async function namedArchiveExercise(brokerSettings, channel) {
+    const name = 'named.retained';
+    const archive = 'named.archive';
+    const archiveExchange = 'named.archive.route';
+    const sibling = 'named.sibling';
+    const archived = Buffer.from([0, 7, 255, 0, 24]);
+    const properties = { persistent: true, mandatory: true, messageId: 'named-archive-fixture' };
+    await Promise.all([channel.assertQueue(name, { durable: true }), channel.assertQueue(archive, { durable: true }),
+        channel.assertQueue(sibling, { durable: true }), channel.assertExchange(archiveExchange, 'direct', { durable: true })]);
+    await channel.bindQueue(archive, archiveExchange, archive);
+    channel.sendToQueue(name, archived, properties);
+    await channel.waitForConfirms();
+
+    const adapter = rabbitmqTopologyAccess(brokerSettings);
+    const archiveOperation = { action: 'archive', resource: 'queue', name, archive, archiveExchange };
+    const guard = async () => { return true; };
+    await channel.bindQueue(sibling, archiveExchange, archive);
+    await assert.rejects(adapter.apply(archiveOperation, guard), /must route only to the archive queue/u);
+    assert.equal((await channel.checkQueue(name)).messageCount, 1);
+    assert.equal((await channel.checkQueue(sibling)).messageCount, 0);
+    await channel.unbindQueue(sibling, archiveExchange, archive);
+
+    let guards = 0;
+    await assert.rejects(adapter.apply(archiveOperation, async () => {
+        guards += 1;
+        if (guards === 2) { await channel.unbindQueue(archive, archiveExchange, archive); }
+        return true;
+    }), /Archive queue is unavailable/u);
+    assert.equal((await channel.checkQueue(name)).messageCount, 1);
+    assert.equal((await channel.checkQueue(archive)).messageCount, 0);
+
+    await channel.bindQueue(archive, archiveExchange, archive);
+    assert.equal(await adapter.apply(archiveOperation, guard), true);
+    assert.equal((await channel.checkQueue(name)).messageCount, 0);
+    const delivery = await channel.get(archive);
+    assert.equal(delivery.fields.exchange, archiveExchange);
+    const saved = deserialize(delivery.content);
+    assert.deepEqual(saved.content, archived);
+    assert.equal(saved.properties.messageId, properties.messageId);
+    assert.equal(saved.fields.redelivered, true);
+    channel.ack(delivery);
+}
+
 async function waitFreeze(runtime, accepted) {
     /* eslint-disable no-await-in-loop -- RabbitMQ queue statistics settle asynchronously after the broker command. */
     for (let attempt = 0; attempt < 24; attempt += 1) {
@@ -202,6 +245,7 @@ export default async function queueControlContainer(call) {
             const management = { ...credentials, url: `http://${host}:${rabbit.getMappedPort(15672)}`, vhost: '/' };
             await autonomousExercise(call, { ...management, amqpUrl }, channel);
             await bindingFreezeExercise(call, management, channel);
+            await namedArchiveExercise({ ...management, amqpUrl }, channel);
         } finally { await connection.close(); }
     } finally { await rabbit.stop(); }
     process.stdout.write('Queue control preserves backlog, verifies delivery, persists approval across restart, and rolls back an exact binding\n');

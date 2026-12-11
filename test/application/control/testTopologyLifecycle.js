@@ -64,6 +64,34 @@ describe('autonomous broker topology planning', () => {
         }, /Invalid autonomous topology retirements/u);
     });
 
+    it('plans only an exact predeclared archive exchange for the selected retirement', () => {
+        const archiveExchange = { name: 'fixture.archive.route', type: 'direct', durable: true, auto_delete: false,
+            internal: false, arguments: {} };
+        const target = queues(retire.archive);
+        const binding = { source: archiveExchange.name, destination: target.name, destination_type: 'queue',
+            routing_key: target.name, arguments: {} };
+        const rule = { ...retire, isolated: true, exclusiveQueueAccess: true, archiveExchange: archiveExchange.name };
+        const desired = topology({ exchanges: [archiveExchange], queues: [target], bindings: [replacement, binding] });
+        const config = { desiredKey: '/fixture/desired', desired, retirements: [rule] };
+        const options = { ...topologyConfiguration(config, '/fixture/control', '/'), canRetire() { return true; } };
+        const live = { ...desired, queues: [...desired.queues, queues(queue, 3)] };
+        assert.deepEqual(planTopology(desired, live, options).operation, {
+            action: 'archive', resource: 'queue', name: queue, archive: target.name, archiveExchange: archiveExchange.name
+        });
+
+        const bindings = [...desired.bindings, { ...binding, destination: 'fixture.other' }];
+        assert.deepEqual(planTopology(desired, { ...live, bindings }, options), {
+            operation: null, blockers: [{ queue, blocked: 'archive-route-unverified' }]
+        });
+        const withPolicy = { ...live, exchanges: [{ ...archiveExchange, policy: 'unexpected' }] };
+        assert.equal(planTopology(desired, withPolicy, options).blockers[0].blocked, 'archive-route-unverified');
+        for (const unsafe of [{ bindings }, { queues: [] }, { exchanges: [{ ...archiveExchange, type: 'topic' }] }]) {
+            assert.throws(() => {
+                return topologyConfiguration({ ...config, desired: { ...desired, ...unsafe } }, '/fixture/control', '/');
+            }, /Invalid autonomous topology retirements/u);
+        }
+    });
+
     it('prepares a durable archive before detaching a retired route, and transfers before deleting', () => {
         const options = { retirements: [retire], canRetire: () => {return true} };
         const old = queues(queue, 42);

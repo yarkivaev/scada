@@ -1,7 +1,7 @@
 import amqp from 'amqplib';
 import { serialize } from 'node:v8';
 import responseJson from './responseJson.js';
-import { freezeBindingsDigest, idleFreezeQueue, parameterDigest } from '../../application/control/topologyLifecycle.js';
+import { exactArchiveBindings, exactArchiveExchange, freezeBindingsDigest, idleFreezeQueue, parameterDigest } from '../../application/control/topologyLifecycle.js';
 
 const encoded = encodeURIComponent;
 const limit = 4 * 1024 * 1024;
@@ -22,12 +22,12 @@ function definition(item) {
     return Object.fromEntries(Object.entries(item).filter(([key]) => { return !['name', 'vhost', 'component'].includes(key); }));
 }
 
-function publishConfirmed(channel, archive, message) {
+function publishConfirmed(channel, { archive, archiveExchange = '' }, message) {
     const body = serialize({ content: message.content, properties: message.properties, fields: message.fields });
     return new Promise((resolve, reject) => {
         function unroutable() { reject(new Error('Archive queue is unavailable')); }
         channel.once('return', unroutable);
-        channel.sendToQueue(archive, body, { persistent: true, mandatory: true, contentType: 'application/x-v8-serialized' }, (error) => {
+        channel.publish(archiveExchange, archive, body, { persistent: true, mandatory: true, contentType: 'application/x-v8-serialized' }, (error) => {
             channel.removeListener('return', unroutable);
             if (error) { reject(error); } else { resolve(); }
         });
@@ -48,7 +48,7 @@ async function archiveBatch(channel, source, destination, guard) {
     return count > 0;
 }
 
-async function confirmedArchive(url, source, destination, guard) {
+async function confirmedArchive(url, { name, archive, archiveExchange }, guard) {
     if (!url) { throw new Error('Queue archive transport is unavailable'); }
     const connection = await amqp.connect(url, { timeout: 4000 });
     connection.on('error', () => { return undefined; });
@@ -56,7 +56,7 @@ async function confirmedArchive(url, source, destination, guard) {
     try {
         const channel = await connection.createConfirmChannel();
         channel.on('error', () => { return undefined; });
-        const moved = await archiveBatch(channel, source, destination, guard);
+        const moved = await archiveBatch(channel, name, { archive, archiveExchange }, guard);
         await channel.close();
         return moved;
     } finally {
@@ -98,14 +98,24 @@ function archiveURL(value, { url, vhost, username, password }) {
     return uri.toString();
 }
 
-function confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard) {
-    return confirmedArchive(amqpUrl, name, archive, async () => {
+async function validateArchiveRoute(request, host, exchange, archive) {
+    const path = `exchanges/${host}/${encoded(exchange)}`;
+    const [exchangeInfo, bindings] = await Promise.all([request('GET', path), request('GET', `${path}/bindings/source`)]);
+    if (!exactArchiveExchange(exchangeInfo, exchange) || !exactArchiveBindings(bindings, exchange, archive)) {
+        throw new Error('Named archive exchange must route only to the archive queue');
+    }
+}
+
+function confirmedTopologyArchive(request, host, amqpUrl, operation, guard) {
+    const { archive, archiveExchange } = operation;
+    return confirmedArchive(amqpUrl, operation, async () => {
         const target = await request('GET', `queues/${host}/${encoded(archive)}`);
         if (!target.durable || target.auto_delete || target.exclusive || target.policy || target.operator_policy
             || target.consumers !== 0 || target.messages_unacknowledged !== 0
             || Object.keys(target.arguments ?? {}).length || Object.keys(target.effective_policy_definition ?? {}).length) {
             throw new Error('Archive queue has a consumer, expiry, overflow, or unexpected settings');
         }
+        if (archiveExchange) { await validateArchiveRoute(request, host, archiveExchange, archive); }
         return guard();
     });
 }
@@ -140,7 +150,7 @@ async function freezeBinding(request, host, { item, bindingsDigest }, guard) {
 }
 
 function mutate(request, host, amqpUrl, operation, guard) {
-    const { action, resource, item, name, archive } = operation;
+    const { action, resource, item, name } = operation;
     switch (action) {
         case 'bind':
             return request('POST', bindingPath(host, item), { routing_key: item.routing_key, arguments: item.arguments ?? {} });
@@ -153,7 +163,7 @@ function mutate(request, host, amqpUrl, operation, guard) {
         case 'delete-parameter':
             return deleteParameter(request, host, item, operation.digest, guard);
         case 'archive':
-            return confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard);
+            return confirmedTopologyArchive(request, host, amqpUrl, operation, guard);
         case 'put':
             return request('PUT', resourcePath(host, resource, item), definition(item));
         default:

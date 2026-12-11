@@ -56,6 +56,27 @@ export function freezeBindingsDigest(bindings) {
         .map((binding) => { return topologyDigest([bindingKey(binding), binding.properties_key]); }).sort());
 }
 
+function archiveDefinition(name) { return { name, durable: true, auto_delete: false, arguments: {} }; }
+
+export function exactArchiveExchange(exchange, name) {
+    return Boolean(exchange && hasFields(exchange, { ...archiveDefinition(name), type: 'direct', internal: false })
+        && !exchange.policy && !exchange.operator_policy
+        && !Object.keys(exchange.effective_policy_definition ?? {}).length);
+}
+
+export function exactArchiveBindings(bindings, exchange, archive) {
+    return Array.isArray(bindings) && bindings.length === 1 && bindings[0] && hasFields(bindings[0], {
+        source: exchange, destination: archive, destination_type: 'queue', routing_key: archive, arguments: {}
+    });
+}
+
+export function predeclaredArchive(desired, archive, exchange) {
+    return typeof exchange === 'string' && /^[a-z0-9][a-z0-9_.-]*$/iu.test(exchange) && !exchange.startsWith('amq.')
+        && desired.exchanges.some((row) => { return exactArchiveExchange(row, exchange); })
+        && desired.queues.some((row) => { return hasFields(row, archiveDefinition(archive)); })
+        && exactArchiveBindings(desired.bindings.filter(({ source }) => { return source === exchange; }), exchange, archive);
+}
+
 function archiveProblem(archive, definition) {
     if (!hasFields(archive, definition) || archive.consumers !== 0 || archive.messages_unacknowledged !== 0) {
         return true;
@@ -63,12 +84,12 @@ function archiveProblem(archive, definition) {
     return Boolean(archive.policy || archive.operator_policy);
 }
 
-function retireQueue(live, { queue, archive }, current) {
+function retireQueue(live, { queue, archive, archiveExchange }, current) {
     const route = live.bindings.find(({ source, destination_type: type, destination }) => {
         return source && type === 'queue' && destination === queue;
     });
     const target = live.queues.find(({ name }) => { return name === archive; });
-    const definition = { name: archive, durable: true, auto_delete: false, arguments: {} };
+    const definition = archiveDefinition(archive);
     if (target && archiveProblem(target, definition)) { return { queue, blocked: 'archive-unsafe' }; }
     if (!target && (current.messages_ready > 0 || route)) {
         return { operation: { action: 'put', resource: 'queue', item: definition } };
@@ -76,7 +97,7 @@ function retireQueue(live, { queue, archive }, current) {
     if (route?.properties_key) { return { operation: { action: 'unbind', resource: 'binding', item: route } }; }
     if (route) { return { queue, blocked: 'binding-identity-missing' }; }
     if (current.messages_ready > 0) {
-        return { operation: { action: 'archive', resource: 'queue', name: queue, archive } };
+        return { operation: { action: 'archive', resource: 'queue', name: queue, archive, ...(archiveExchange && { archiveExchange }) } };
     }
     return { operation: { action: 'delete-empty', resource: 'queue', name: queue } };
 }
@@ -108,6 +129,9 @@ function retirement(desired, live, rule, canRetire) {
         return { queue, blocked: 'active-or-unknown' };
     }
     if (!retirementRoutes(desired, live, rule) || !canRetire(rule, live)) { return { queue, blocked: 'route-unverified' }; }
+    if (rule.archiveExchange && !predeclaredArchive(live, rule.archive, rule.archiveExchange)) {
+        return { queue, blocked: 'archive-route-unverified' };
+    }
     return retireQueue(live, rule, current);
 }
 
