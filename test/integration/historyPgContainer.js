@@ -269,6 +269,28 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         }
         await start();
         await rollback.configure(machine, topics, 30000, 'prior');
+        const staged = await start();
+        const open = { name: 'on', start_time: new Date(from), end_time: new Date(time+3000), duration: 0 };
+        await candidate.commit(machine, staged.job.id, [open], {
+            ...staged.first.context, revision: staged.first.revision, replace: true,
+            checkpoint: { key: 'candidate', at: time+3000, state: { count: 3 } }
+        });
+        const stagedRows = async () => {
+            const { rows } = await pool.query(`SELECT
+                (SELECT count(*)::integer FROM history_corrections WHERE work_id=$1) AS phases,
+                (SELECT count(*)::integer FROM history_staged_checkpoints WHERE work_id=$1) AS checkpoints`, [staged.job.id]);
+            return rows[0];
+        };
+        assert.deepEqual(await stagedRows(), { phases: 1, checkpoints: 1 });
+        const { rows: [unrelated] } = await pool.query(`INSERT INTO history_work(id,machine,from_ms,until_ms,started)
+            VALUES(gen_random_uuid(),$1,$2,$2,true) RETURNING id`, [machine, time]);
+        await assert.rejects(rollback.configure(machine, topics, 30000, 'prior'), /started or frozen/u);
+        await pool.query('DELETE FROM history_work WHERE id=$1', [unrelated.id]);
+        await rollback.configure(machine, topics, 30000, 'prior');
+        assert.deepEqual(await stagedRows(), { phases: 0, checkpoints: 0 });
+        const { rows: [original] } = await pool.query('SELECT end_time,duration FROM segments WHERE machine=$1', [machine]);
+        assert.deepEqual([original.end_time, Number(original.duration)], [new Date(from), 0]);
+
         const { job, request, first } = await start();
         const firstCommit = {
             ...first.context, revision: first.revision, replace: true, checkpoint: { key: 'candidate', at: time+3000, state: { count: 3 } }

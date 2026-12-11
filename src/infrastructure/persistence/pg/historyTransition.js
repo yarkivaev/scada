@@ -70,8 +70,8 @@ async function assertIdle(connection, machine, reservedWorkId = null) {
     const { rowCount } = await connection.query(`SELECT 1 FROM history_work
         WHERE machine=$1 AND (started OR cursor_ms IS NOT NULL OR end_ms IS NOT NULL OR classifier_checkpoint IS NOT NULL
             OR correction_from IS NOT NULL OR correction_until IS NOT NULL)
-        AND NOT (id IS NOT DISTINCT FROM $2::uuid AND NOT started AND cursor_ms IS NULL AND correction_from IS NULL
-            AND correction_until IS NULL AND COALESCE(classifier_checkpoint ? 'predecessor',false)) LIMIT 1`, [machine, reservedWorkId]);
+        AND NOT (id IS NOT DISTINCT FROM $2::uuid
+            AND COALESCE(classifier_checkpoint ? 'predecessor',false)) LIMIT 1`, [machine, reservedWorkId]);
     if (rowCount) { throw transitionConflict('Classifier has started or frozen history work'); }
 }
 
