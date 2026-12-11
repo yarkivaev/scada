@@ -300,7 +300,7 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         assert.equal((await candidate.commit(machine, job.id, [], firstCommit)).applied, true);
 
         const [frozen] = (await candidate.work(machine)).items;
-        const continuation = { ...request, cursor: frozen.cursor, end: frozen.end };
+        const continuation = { ...request, workToken: frozen.token, cursor: frozen.cursor, end: frozen.end };
         value = 1;
         await assert.rejects(candidate.context(machine, from, until, 0, continuation), /observations changed/u);
         value = 0;
