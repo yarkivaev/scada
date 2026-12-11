@@ -67,6 +67,20 @@ describe('rolling source configuration', () => {
     });
 });
 describe('node retirement', () => {
+    it('reconciles executor snapshots alongside classification state in the same store', () => {
+        const reports = [report('a', 1000), report('b', 1000)];
+        const executors = schedule(catalog, reports, {}, { now: 1000 });
+        const current = {
+            ...executors,
+            'classify-record': { line: { active: 'a' } },
+            'classify-watermark~a~line': { observedAt: 1000 }
+        };
+        const next = { ...catalog, version: 'v2' };
+        assert.deepEqual(schedule(next, reports, current, { now: 1000 }),
+            schedule(next, reports, executors, { now: 1000 }));
+        assert.deepEqual(current['classify-record'], { line: { active: 'a' } });
+    });
+
     it('sends an explicit empty snapshot when a connected executor leaves the catalog', () => {
         const current = { a: { generation: 5, catalogVersion: 'v1', assignments: [{ taskId: 's', generation: 5, specVersion: 1, spec: { adapter: 'test' } }] } };
         const result = schedule({ version: 'v2', nodes: [], tasks: [] }, [report('a', 1000)], current, { now: 1000 });

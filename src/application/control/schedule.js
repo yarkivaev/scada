@@ -112,7 +112,10 @@ export default function schedule(catalog, reports, current, { now = Date.now(), 
     function live(id) { const at = observed.get(id)?.receivedAt; return Number.isFinite(at) && at <= now + clockSkewMs && now - at <= freshnessMs; }
     const taskMap = new Map(catalog.tasks.map((task) => { return [task.taskId, task]; }));
     const declared = new Set(catalog.nodes.map((node) => { return node.id; }));
-    const nodes = [...catalog.nodes, ...Object.keys(current).filter((id) => { return !declared.has(id); }).map((id) => { return { id, capacity: 0, retired: true }; })];
+    const retired = Object.entries(current).filter(([id, snapshot]) => {
+        return !declared.has(id) && Array.isArray(snapshot?.assignments);
+    }).map(([id]) => { return { id, capacity: 0, retired: true }; });
+    const nodes = [...catalog.nodes, ...retired];
     const slots = nodes.map((node) => {
         const previous = current[node.id] ?? { generation: 0, assignments: [] };
         const assignments = previous.assignments.filter((row) => { return !live(node.id) || taskMap.has(row.taskId); });
