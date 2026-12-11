@@ -35,7 +35,7 @@ function processFor(fixture, overrides = {}) {
         STOMP_URL: fixture.stompUrl, STOMP_LOGIN: 'streams', STOMP_PASSCODE: 'streams', STOMP_HOST: '/',
         POSTGRES_URL: fixture.pgUrl, POSTGRES_ADMIN_URL: fixture.pgUrl, SINK_DB_PROFILE: 'central',
         STATE_HTTP_PORT: String(fixture.port), SINK_PIPELINES: 'true', COLLECTOR_MODE: 'embedded',
-        FLUSH_INTERVAL: '1', STOMP_ACCEPT_TIMEOUT_MS: '500', STOMP_PREFETCH: '128', RETENTION_ENABLED: 'false', ...fixture.env, ...overrides
+        FLUSH_INTERVAL: '1', STOMP_ACCEPT_TIMEOUT_MS: '5000', STOMP_PREFETCH: '128', RETENTION_ENABLED: 'false', ...fixture.env, ...overrides
     }, stdio: ['ignore', 'pipe', 'pipe'] });
     fixture.output = '';
     for (const stream of [child.stdout, child.stderr]) { stream.on('data', chunk => { fixture.output = (fixture.output + chunk.toString()).slice(-16000); }); }
@@ -83,6 +83,13 @@ async function writtenAt(fixture, index) {
     return result.rows[0]?.updated_at.getTime() ?? 0;
 }
 
+async function startFailureFixture(fixture) {
+    await stopChild(fixture.child);
+    await fixture.pool.query('UPDATE test_ingest_delay SET ms=2000');
+    const child = processFor(fixture, { STOMP_ACCEPT_TIMEOUT_MS: '500' });
+    await waitForSink(fixture, () => { return healthy(fixture.port); }, 60000, 'Hung-write fixture readiness');
+    return child;
+}
 
 describe('supervisor sink durable recovery integration', function() {
     this.timeout(180000);
@@ -163,8 +170,7 @@ describe('supervisor sink durable recovery integration', function() {
         assert.equal(fixture.child.exitCode, null, fixture.output);
     });
     it('exits on a real hung acceptance, keeps the unacknowledged message and replays idempotently in a replacement', async () => {
-        await fixture.pool.query('UPDATE test_ingest_delay SET ms=2000');
-        const old = fixture.child;
+        const old = await startFailureFixture(fixture);
         fixture.channel.publish('scada.segments', 'integration-machine', message(600), { persistent: true });
         await until(() => {return old.exitCode !== null}, 10000);
         assert.notEqual(old.exitCode, 0);
@@ -183,8 +189,7 @@ describe('supervisor sink durable recovery integration', function() {
         assert.equal(fixture.child.exitCode, null, fixture.output);
     });
     it('fences an isolated heartbeat timer write and replays it after replacement', async () => {
-        await fixture.pool.query('UPDATE test_ingest_delay SET ms=2000');
-        const old = fixture.child;
+        const old = await startFailureFixture(fixture);
         const heartbeat = JSON.parse(message(601));heartbeat.duration = 0;
         fixture.channel.publish('scada.segments', 'integration-machine', Buffer.from(JSON.stringify(heartbeat)), { persistent: true });
         await until(() => {return old.exitCode !== null}, 10000);

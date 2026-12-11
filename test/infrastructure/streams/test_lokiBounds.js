@@ -45,21 +45,25 @@ describe('Loki bounded reads', function () {
     });
     it('queries behind ingestion visibility so an initially invisible log is not skipped', async function () {
         const received = [];
-        const timestamp = Date.now() + 30;
+        let now = 1000;
+        let queries = 0;
+        const timestamp = now + 30;
         const visibleAt = timestamp + 80;
         const server = await serverFor((request, response) => {
             const params = new URL(request.url, 'http://localhost').searchParams;
             const start = Number(params.get('start')) / 1000000;
             const end = Number(params.get('end')) / 1000000;
-            const visible = Date.now() >= visibleAt && timestamp >= start && timestamp <= end;
+            const visible = now >= visibleAt && timestamp >= start && timestamp <= end;
+            queries += 1;
             response.end(JSON.stringify({ status: 'success', data: { resultType: 'streams',
                 result: visible ? [{ values: [[String(timestamp * 1000000), 'late visibility']] }] : [] } }));
+            now += 80;
         });
         const source = lokiSource(server.url, '{}', 0.02, { accept(record) { received.push(record); } },
-            { millis() { return Date.now(); } }, { queryLagMs: 100 });
+            { millis() { return now; } }, { queryLagMs: 100 });
         try {
             await source.start();
-            await new Promise((resolve) => { setTimeout(resolve, 350); });
+            await until(() => { return queries >= 4 && received.length >= 1; });
             assert.equal(received.length, 1);
         } finally { await server.stop(); await source.stop(); }
     });
