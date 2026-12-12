@@ -10,6 +10,7 @@ test-fast:
 		test/application/control/testQueueMonitor.js \
 		test/application/control/testScheduler.js \
 		test/application/control/testSchedulerCoverage.js \
+		test/application/runtime/testModbusDelivery.js \
 		test/application/control/testTopologyLifecycle.js \
 		test/infrastructure/deploy/test_highAvailability.js \
 		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \
