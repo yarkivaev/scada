@@ -35,8 +35,13 @@ export function build({ id, message, timestamp, machine, acknowledged, name }) {
 export function consume(raw, state, translations) {
     const parsed = JSON.parse(raw.payload);
     if (parsed.status === 'pending') {
+        const timestamp = new Date(parsed.start * 1000);
+        const existing = state.items.some((alert) => {
+            return alert.name === parsed.name && alert.object === parsed.machine && alert.timestamp.getTime() === timestamp.getTime();
+        });
+        if (existing) { return; }
         state.counter += 1;
-        const alert = build({ id: state.counter, message: translate(translations, parsed.name), timestamp: new Date(parsed.start * 1000), machine: parsed.machine, acknowledged: false, name: parsed.name });
+        const alert = build({ id: state.counter, message: translate(translations, parsed.name), timestamp, machine: parsed.machine, acknowledged: false, name: parsed.name });
         state.items.push(alert);
         state.bus.emit({ type: 'created', alert });
     } else if (parsed.status === 'completed') {

@@ -28,6 +28,32 @@ function fakeStomp() {
 }
 
 describe('stompAlerts', function() {
+    it('keeps the hydrated alert identity when its pending delivery is replayed', async function() {
+        const name = 'low_cosphi';
+        const machine = 'm1';
+        const start = 1700000000;
+        const row = { id: 17, name, machine, message: 'Check the drive', timestamp: new Date(start * 1000), acknowledged: false };
+        const stomp = fakeStomp();
+        const history = stompAlerts(fakeHydrate([row]), stomp.factory, {});
+        await history.init();
+        const events = [];
+        history.stream((event) => { events.push(event); });
+        const deliver = (status, at = start) => {
+            stomp.ref.collector.accept({ payload: JSON.stringify({ name, machine, start: at, status }) });
+        };
+        deliver('pending');
+        deliver('pending');
+        assert.deepEqual(history.all().map(({ id }) => { return id; }), ['17']);
+        assert.deepEqual(events, []);
+        deliver('completed');
+        deliver('pending');
+        assert.deepEqual(events.map(({ type, alert }) => { return [type, alert.id]; }), [['acknowledged', '17']]);
+
+        deliver('pending', start + 1);
+        assert.deepEqual(events.map(({ type, alert }) => { return [type, alert.id]; }),
+            [['acknowledged', '17'], ['created', '18']]);
+    });
+
     it('projects committed alerts without emitting a second creation after hydration', async function() {
         const row = { id: 17, name: 'fixture', machine: 'm1', message: 'msg', timestamp: new Date(), acknowledged: false };
         let rows = [row];
