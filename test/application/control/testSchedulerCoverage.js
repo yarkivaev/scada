@@ -44,3 +44,42 @@ describe('configuration changes preserve potentially working coverage', function
         assert.equal(result.a.assignments[0].spec.value, 2);
     });
 });
+
+describe('placement-specific collector specifications', function() {
+    const variant = { adapter: 'test', value: 3 };
+    const placement = { ...catalog, tasks: [{ ...catalog.tasks[0], spec: old.spec, specByNode: { b: variant },
+        eligibleNodes: ['a', 'b', 'c'], preference: ['a', 'b', 'c'] }] };
+
+    it('restarts only the selected reader and restores its own specification after failover', function() {
+        const updated = schedule(placement, [report('a', [reading(1)]), report('b', [reading(1)])], current, { now });
+        assert.deepEqual(updated.a.assignments[0], old);
+        assert.equal(updated.b.assignments[0].generation, 2);
+        assert.deepEqual(updated.b.assignments[0].spec, variant);
+
+        const stable = schedule(placement, [report('a', [reading(1)]), report('b', [reading(2)])], updated, { now });
+        assert.deepEqual(stable, updated);
+        const offline = schedule(placement, [report('a', [reading(1)]), report('b', [], 0), report('c')], stable, { now });
+        assert.deepEqual(offline.c.assignments[0].spec, old.spec);
+        const recovered = schedule(placement, [report('a', [reading(1)]), report('b', [reading(2)]),
+            report('c', [reading(offline.c.assignments[0].generation)])], offline, { now });
+        assert.deepEqual(recovered.b.assignments[0].spec, variant);
+        assert.equal(recovered.b.assignments[0].generation, 2);
+        assert.deepEqual(recovered.c.assignments, []);
+    });
+
+    it('uses the placement-specific spec on single-copy reclaim', function() {
+        const single = { ...placement, tasks: [{ ...placement.tasks[0], copies: 1, preference: ['b', 'a', 'c'] }] };
+        const result = schedule(single, [report('a', [reading(1)]), report('b')], { a: current.a }, { now });
+        assert.deepEqual(result.a.assignments, []);
+        assert.deepEqual(result.b.assignments[0].spec, variant);
+    });
+
+    it('rejects overrides for ineligible sites and adapter changes', function() {
+        for (const task of [
+            { ...placement.tasks[0], eligibleNodes: ['a', 'c'], preference: ['a', 'c'] },
+            { ...placement.tasks[0], specByNode: { b: { adapter: 'unrelated' } } }
+        ]) {
+            assert.throws(() => { schedule({ ...placement, tasks: [task] }, [], {}); }, /placement-specific task/u);
+        }
+    });
+});
