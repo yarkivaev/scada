@@ -6,11 +6,12 @@ export default function compileNamedControlCatalog(document, config, { readerTas
     const { readers } = resolveCollection(document);
     const physical = readers.flatMap((reader) => {
         const { eligible, copies, cost } = reader;
-        return readerTasks(reader).map(({ taskId, spec, specVersion, pinnedNode }) => {
+        return readerTasks(reader).map(({ taskId, spec, specVersion, pinnedNode, specByNode }) => {
             if (pinnedNode !== undefined && (copies !== 1 || eligible.length !== 1 || pinnedNode !== eligible[0])) {
                 throw new TypeError(`Reader ${reader.id} pins a task outside its placement policy`);
             }
             return { taskId, spec, specVersion, copies, cost, eligibleNodes: eligible,
+                ...(specByNode !== undefined && { specByNode }),
                 ...(pinnedNode === undefined ? { preference: eligible } : { pinnedNode }) };
         });
     });
