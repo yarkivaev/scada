@@ -302,7 +302,11 @@ async function assignedHandoff(configFile, gateway, firstBroker) {
         initial = await startWorker(configFile, 5, gateway);
         await until(async () => { return (await snapshot()).every(row => { return row.consumers === 1; }); },
             'The first direct owner did not subscribe to both collector brokers');
-        await Promise.all([send(one, aId, start + 6000, 42, queueA), send(two, bId, start + 7000, 43, queueB)]);
+        for (const [channel, queue, eventId] of [[one, queueA, aId], [two, queueB, bId]]) {
+            channel.sendToQueue(queue, Buffer.from(JSON.stringify({ ts: start + 6000, value: 42 })),
+                { persistent: true, messageId: eventId, headers: { 'scada-route': route } });
+        }
+        await Promise.all([one.waitForConfirms(), two.waitForConfirms()]);
         await until(() => { return proxyA.acknowledgements.length === 1 && proxyB.acknowledgements.length === 1; },
             'The classifier did not reach ACK for both assigned inputs');
         const committed = await checkpointRecord(checkpointPaths.checkpoint);

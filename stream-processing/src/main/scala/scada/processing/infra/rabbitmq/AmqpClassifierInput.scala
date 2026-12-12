@@ -33,7 +33,7 @@ private[processing] object AmqpClassifierInput:
     val route = headers.flatMap(values => Option(values.get("scada-route"))).fold(delivery.getEnvelope.getRoutingKey)(_.toString)
     val tag = delivery.getEnvelope.getDeliveryTag
     val body = new String(delivery.getBody, StandardCharsets.UTF_8)
-    ClassifierObservation.decode(route, body, aliases) match
+    ClassifierObservation.decode(route, body, aliases, Option(delivery.getProperties.getMessageId)) match
       case Some(point) => Stream.emit(point -> IO.blocking(channel.basicAck(tag, false)))
       case None => Stream.exec(IO.blocking(channel.basicReject(tag, false)))
 
