@@ -394,12 +394,23 @@ object ClassifyStreams:
     sealedAt(state, time) || first.exists((start, id) =>
       time < start && state.prefixes.exists(_.contains(id)))
 
-  private def sealedAt(state: StreamState, time: Long): Boolean =
+  // Joining across a short gap needs the observations on both sides. A saved
+  // head can identify a neighbour, but it does not recreate a compacted tape.
+  private def compactedNeighbour(state: StreamState, time: Long): Boolean =
+    val cursors = state.pool.cursors
+    val maxGap = cursors.maxGap
+    val next = cursors.streams.flatMap(cursor => tapeStart(state, cursor.id).map(_ -> cursor.id))
+      .filter(_._1 > time).minOption
+    next.exists: (start, id) =>
+      state.prefixes.exists(_.contains(id)) && cursors.streams.exists(left =>
+        left.position < time && time - left.position <= maxGap && start - left.position <= 2 * maxGap)
+
+  private[runtime] def sealedAt(state: StreamState, time: Long): Boolean =
     covering(state, time).fold(
-      state.retired.exists(_.exists(range =>
+      compactedNeighbour(state, time) || (state.retired.exists(_.exists(range =>
         range.start <= time && (time <= range.end || time - range.end <= state.pool.cursors.maxGap))) &&
         !state.pool.cursors.streams.exists(cursor =>
-          time >= cursor.position && time - cursor.position <= state.pool.cursors.maxGap)
+          time >= cursor.position && time - cursor.position <= state.pool.cursors.maxGap))
     )(cursor => state.prefixes.flatMap(_.get(cursor.id)).exists(_.position >= time))
   private[runtime] def overlaps(row: Json, from: Long, until: Long): Boolean =
     val start = row.hcursor.get[String]("start_time").toOption.map(Instant.parse(_).toEpochMilli).getOrElse(0L)
