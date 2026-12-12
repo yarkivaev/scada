@@ -32,9 +32,9 @@ describe('stompAlerts', function() {
         const name = 'low_cosphi';
         const machine = 'm1';
         const start = 1700000000;
-        const row = { id: 17, name, machine, message: 'Check the drive', timestamp: new Date(start * 1000), acknowledged: false };
+        const row = { id: 17, name, machine, message: name, timestamp: new Date(start * 1000), acknowledged: false };
         const stomp = fakeStomp();
-        const history = stompAlerts(fakeHydrate([row]), stomp.factory, {});
+        const history = stompAlerts(fakeHydrate([row]), stomp.factory, { [name]: 'Check the drive' });
         await history.init();
         const events = [];
         history.stream((event) => { events.push(event); });
@@ -44,6 +44,7 @@ describe('stompAlerts', function() {
         deliver('pending');
         deliver('pending');
         assert.deepEqual(history.all().map(({ id }) => { return id; }), ['17']);
+        assert.equal(history.find('17').message, 'Check the drive');
         assert.deepEqual(events, []);
         deliver('completed');
         deliver('pending');

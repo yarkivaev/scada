@@ -9,7 +9,7 @@ import { build, consume } from './stompAlertsLogic.js';
  * @param {object} translations - rule name map
  * @returns {object} alerts collection
  */
-export default function stompAlertsCollection(hydrate, source, translations, refreshMs = 0) {
+export default function stompAlertsCollection(hydrate, source, translations = {}, refreshMs = 0) {
     const items = [];
     const bus = pubsub();
     const state = { items, bus, counter: 0 };
@@ -17,7 +17,7 @@ export default function stompAlertsCollection(hydrate, source, translations, ref
     let subscription = null;
     return {
         async init() {
-            await stompAlertsInit(hydrate, items, state);
+            await stompAlertsInit(hydrate, items, state, translations);
             if (projection) {
                 projection.start();
                 return;
