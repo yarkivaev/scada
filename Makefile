@@ -16,6 +16,7 @@ test-fast:
 		test/infrastructure/ingest/db/test_migrationProfile.js \
 		test/infrastructure/persistence/clickhouse/test_clickhouseLocalHistory.js \
 		test/infrastructure/persistence/pg/test_historyCheckpoint.js \
+		test/infrastructure/streams/test_lokiBounds.js \
 		test/infrastructure/sync/test_operationAmqp.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'
 
