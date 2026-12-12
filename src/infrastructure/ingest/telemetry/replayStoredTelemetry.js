@@ -2,6 +2,7 @@ import pg from 'pg';
 import amqp from 'amqplib';
 import {createClient} from '@clickhouse/client';
 import replay from './telemetryReplay.js';
+import amqpSink from '../../streams/amqpSink.js';
 
 function required(env, name) {
     const value = env[name];
@@ -101,9 +102,86 @@ function replayWindow(env) {
     return { from, to, size };
 }
 
-/** Republishes stored metrics onto the local telemetry exchange in bounded batches. */
-export default async function replayStoredTelemetry(env) {
-    const { from, to, size } = replayWindow(env);
+function scopedReplaySettings(env) {
+    if (env.SOURCE_TOPICS === undefined && env.REPLAY_EXCHANGE === undefined) { return undefined; }
+    const source = required(env, 'CLICKHOUSE_URL');
+    const topics = JSON.parse(required(env, 'SOURCE_TOPICS'));
+    const exchange = required(env, 'REPLAY_EXCHANGE');
+    const from = required(env, 'SOURCE_FROM');
+    const to = required(env, 'SOURCE_TO');
+    if (!Array.isArray(topics) || !topics.length || new Set(topics).size !== topics.length
+        || topics.some((topic) => { return typeof topic !== 'string' || !/^[^.*#\s/]+(?:\/[^.*#\s/]+)+$/u.test(topic); })) {
+        throw new TypeError('Scoped telemetry replay requires distinct exact MQTT topics');
+    }
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(exchange) || exchange === 'scada.telemetry') {
+        throw new TypeError('Scoped telemetry replay requires a dedicated exchange');
+    }
+    if (![from, to].every((value) => { return value.endsWith('Z') && Number.isFinite(Date.parse(value)); })
+        || Date.parse(to) <= Date.parse(from)) {
+        throw new RangeError('Scoped telemetry replay requires an increasing UTC interval');
+    }
+    return { source, topics, exchange, from, to };
+}
+
+async function scopedPage(client, scope, position, size) {
+    const continuation = position ? 'AND (topic, ts) > ({lastTopic:String}, fromUnixTimestamp64Micro({lastTime:Int64}))' : '';
+    const response = await client.query({
+        query: `SELECT topic, toUnixTimestamp64Micro(ts) AS time_us, max(value) AS value FROM scada.metrics
+            WHERE topic IN {topics:Array(String)}
+              AND ts >= parseDateTime64BestEffort({from:String}, 6, 'UTC')
+              AND ts < parseDateTime64BestEffort({to:String}, 6, 'UTC') ${continuation}
+            GROUP BY topic, ts ORDER BY topic, ts LIMIT {size:UInt32}`,
+        query_params: {
+            topics: scope.topics, from: scope.from, to: scope.to, size,
+            ...(position && { lastTopic: position.topic, lastTime: position.time_us })
+        },
+        format: 'JSONEachRow'
+    });
+    return response.json();
+}
+
+function scopedPublication(row, scope) {
+    if (!scope.topics.includes(row.topic)) { throw new Error('Telemetry query returned an out-of-scope topic'); }
+    const micros = BigInt(row.time_us);
+    if (micros % 1000n !== 0n) { throw new Error('Telemetry replay cannot represent a sub-millisecond timestamp'); }
+    const point = replay({ topic: row.topic, ts: new Date(Number(micros / 1000n)).toISOString(), value: row.value }, scope.exchange);
+    return {
+        exchange: point.exchange, routingKey: point.routingKey, body: point.payload,
+        options: { mandatory: true, persistent: true, contentType: 'application/json' }
+    };
+}
+
+async function* scopedPages(client, scope, size) {
+    let position;
+    for (;;) {
+        // eslint-disable-next-line no-await-in-loop -- The previous confirmed page supplies this page's cursor.
+        const rows = await scopedPage(client, scope, position, size);
+        if (!rows.length) { return; }
+        yield rows;
+        position = rows.at(-1);
+    }
+}
+
+async function replayScoped(env, scope, pageSize) {
+    const outbound = amqpSink(required(env, 'AMQP_URL'));
+    const client = createClient({
+        url: scope.source, username: bound(env, 'CLICKHOUSE_USER', 'default'),
+        password: env.CLICKHOUSE_PASSWORD || '', request_timeout: 120000
+    });
+    let records = 0;
+    try {
+        await outbound.start();
+        for await (const page of scopedPages(client, scope, Math.min(pageSize, 256))) {
+            await outbound.write(page.map((row) => { return scopedPublication(row, scope); }));
+            records += page.length;
+        }
+    } finally {
+        try { await outbound.stop(); } finally { await client.close(); }
+    }
+    return { from: scope.from, to: scope.to, records };
+}
+
+async function replayLegacy(env, { from, to, size }) {
     const connection = await amqp.connect(required(env, 'AMQP_URL'));
     let channel;
     let records = 0;
@@ -122,4 +200,12 @@ export default async function replayStoredTelemetry(env) {
         }
     }
     return { from, to, records };
+}
+
+/** Republishes stored metrics onto the configured telemetry exchange in bounded batches. */
+export default async function replayStoredTelemetry(env) {
+    const window = replayWindow(env);
+    const scope = scopedReplaySettings(env);
+    const result = await (scope ? replayScoped(env, scope, window.size) : replayLegacy(env, window));
+    return result;
 }

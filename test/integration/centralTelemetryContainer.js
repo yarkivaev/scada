@@ -58,7 +58,7 @@ describe('ClickHouse native admission and immutable compact history', function()
         domain = admissionDomain(broker, centralPolicy(policy).queue, targetIdentity(url));
         client = createClient({ url });
         await client.command({ query: 'CREATE DATABASE scada' });
-        await client.command({ query: 'CREATE TABLE scada.metrics(topic String,ts DateTime64(3),value Float64) ENGINE=MergeTree ORDER BY(topic,ts)' });
+        await client.command({ query: 'CREATE TABLE scada.metrics(topic String,ts DateTime64(6),value Float64) ENGINE=MergeTree ORDER BY(topic,ts)' });
         connection = await amqp.connect(broker);
         channel = await connection.createChannel();
         await client.command({query:"CREATE USER reader IDENTIFIED BY 'test'"});
@@ -104,6 +104,55 @@ describe('ClickHouse native admission and immutable compact history', function()
         } finally {
             await channel.deleteQueue(queue);
             await client.command({ query: "ALTER TABLE scada.metrics DELETE WHERE topic='replay/probe' SETTINGS mutations_sync=2" });
+        }
+    });
+    it('restores only selected ClickHouse topics to the dedicated exchange and rejects an unroutable page', async function() {
+        const from = '2024-02-13T00:00:00.000Z';
+        const to = '2024-02-13T00:00:01.000Z';
+        const topic = 'replay/scoped';
+        const outside = 'replay/unselected';
+        const exchange = 'scada.casting.telemetry.restore';
+        const writer = new URL(broker);
+        writer.username = 'restore-writer';
+        writer.password = 'fixture';
+        const add = await rabbit.exec(['rabbitmqctl', 'add_user', writer.username, writer.password]);
+        assert.equal(add.exitCode, 0);
+        const permitted = await rabbit.exec(['rabbitmqctl', 'set_permissions', '-p', '/', writer.username,
+            '(?!)', '^scada[.]casting[.]telemetry[.]restore$', '(?!)']);
+        assert.equal(permitted.exitCode, 0);
+        const config = {
+            CLICKHOUSE_URL: url, CLICKHOUSE_USER: 'reader', CLICKHOUSE_PASSWORD: 'test',
+            AMQP_URL: writer.href, SOURCE_FROM: from, SOURCE_TO: to,
+            SOURCE_TOPICS: JSON.stringify([topic]), SOURCE_PAGE_SIZE: '1', REPLAY_EXCHANGE: exchange
+        };
+        await client.insert({ table: 'scada.metrics', format: 'JSONEachRow', values: [
+            { topic, ts: '2024-02-13 00:00:00.120', value: 3 },
+            { topic, ts: '2024-02-13 00:00:00.420', value: 9 },
+            { topic: outside, ts: '2024-02-13 00:00:00.120', value: 4 }
+        ] });
+        await channel.assertExchange(exchange, 'topic', { durable: true });
+        const { queue } = await channel.assertQueue('', { exclusive: true });
+        try {
+            await channel.bindQueue(queue, exchange, 'replay.#');
+            assert.deepEqual(await replayStoredTelemetry(config), { from, to, records: 2 });
+            for (const [ms, value] of [[120, 3], [420, 9]]) {
+                const delivery = await channel.get(queue, { noAck: true });
+                assert.equal(delivery.fields.routingKey, 'replay.scoped');
+                assert.deepEqual(JSON.parse(delivery.content), { ts: Date.parse(from) + ms, value });
+            }
+            assert.equal(await channel.get(queue), false);
+            await channel.unbindQueue(queue, exchange, 'replay.#');
+            await assert.rejects(replayStoredTelemetry(config), { code: 'AMQP_UNROUTABLE' });
+            await client.insert({ table: 'scada.metrics', format: 'JSONEachRow', values: [
+                { topic, ts: '2024-02-13 00:00:01.120456', value: 5 }
+            ] });
+            await assert.rejects(replayStoredTelemetry({
+                ...config, SOURCE_FROM: to, SOURCE_TO: '2024-02-13T00:00:02.000Z'
+            }), /sub-millisecond timestamp/u);
+        } finally {
+            await channel.deleteQueue(queue);
+            await rabbit.exec(['rabbitmqctl', 'delete_user', writer.username]);
+            await client.command({ query: "ALTER TABLE scada.metrics DELETE WHERE topic IN ('replay/scoped', 'replay/unselected') SETTINGS mutations_sync=2" });
         }
     });
     it('keeps legacy-only read-only consumers working before additive schema installation', async function() {
