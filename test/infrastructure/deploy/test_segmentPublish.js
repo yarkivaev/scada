@@ -102,3 +102,21 @@ describe('predeclared admission with an existing epoch fence', () => {
         assert.deepEqual(forwarded, [{ ...segment, epoch: 4 }, segment]);
     });
 });
+
+it('holds a valid delivery during disconnect and uncertain confirm, then resumes without weakening the epoch fence', async () => {
+    const { segmentCollector } = await import('../../../src/infrastructure/deploy/highAvailability/historyReceiver.js');
+    const attempts = [];
+    const pauses = [];
+    const collector = segmentCollector(7, async (body) => {
+        attempts.push(body);
+        const code = ['AMQP_DISCONNECTED', 'AMQP_CONFIRM_TIMEOUT'][attempts.length - 1];
+        if (code) { throw Object.assign(new Error('fixture outage'), { code }); }
+    }, { retryUnroutable: true, enforceEpoch: true, async wait() { pauses.push(attempts.length); } });
+    function accept(epoch) {
+        return collector.accept({ content: Buffer.from(JSON.stringify({ type: 'segment', epoch })), active() { return true; } });
+    }
+    assert.deepEqual(await accept(6), { applied: false });
+    assert.deepEqual(await accept(7), { applied: true });
+    assert.deepEqual(attempts.map(({ epoch }) => { return epoch; }), [7, 7, 7]);
+    assert.deepEqual(pauses, [1, 2]);
+});

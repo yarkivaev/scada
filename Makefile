@@ -18,6 +18,8 @@ test-fast:
 		test/infrastructure/persistence/clickhouse/test_clickhouseLocalHistory.js \
 		test/infrastructure/persistence/pg/test_historyCheckpoint.js \
 		test/infrastructure/streams/test_lokiBounds.js \
+		test/infrastructure/streams/test_amqpSink.js \
+		test/infrastructure/deploy/test_segmentPublish.js \
 		test/infrastructure/sync/test_operationAmqp.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'
 

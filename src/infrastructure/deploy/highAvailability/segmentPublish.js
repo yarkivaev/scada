@@ -10,6 +10,7 @@ export default function segmentPublish(url, queue, { predeclared = false, connec
         const sink = amqpSink(url, { connect });
         return {
             start() { return sink.start(); },
+            active() { return sink.active(); },
             stop() { return sink.stop(); },
             write(body) {
                 return sink.write([{ exchange: '', routingKey: queue, body: JSON.stringify(body),

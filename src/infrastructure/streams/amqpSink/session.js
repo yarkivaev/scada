@@ -7,10 +7,14 @@ export function report(state, error) {
         // Diagnostics cannot break recovery.
     }
 }
+function disconnected(error) {
+    return Object.assign(new Error('AMQP connection closed before confirmation', { cause: error }), { code: 'AMQP_DISCONNECTED' });
+}
+
 export function closeLive(live) {
     if (!live) { return Promise.resolve(); }
     live.closing ??= Promise.resolve().then(async () => {
-        live.pending.forEach((settle) => { settle(new Error('AMQP connection closed before confirmation')); });
+        live.pending.forEach((settle) => { settle(disconnected()); });
         await brokerClose([
             () => { return live.channel?.close(); }, () => { return live.connection?.close(); }
         ], live.options.stopTimeoutMs, 'AMQP close', () => { destroyConnection(live.connection); });
@@ -25,13 +29,23 @@ function retry(state, epoch) {
         }, state.options.retryMs);
     }
 }
+async function dispose(state, live) {
+    try { await closeLive(live); }
+    catch (failure) {
+        const transport = live.connection?.connection?.stream;
+        if (typeof transport?.destroy === 'function') { destroyConnection(live.connection); }
+        else if (live.connection) { state.fatal = failure; }
+        report(state, failure);
+    }
+}
+
 function drop(state, live, error) {
     if (live.dead) { return; }
     live.dead = true;
-    live.pending.forEach((settle) => { settle(error || new Error('AMQP connection closed')); });
+    live.pending.forEach((settle) => { settle(disconnected(error)); });
     if (state.live === live) { state.live = null; }
     if (error) { report(state, error); }
-    void closeLive(live).then(() => { retry(state, live.epoch); }, (failure) => { state.fatal = failure; report(state, failure); });
+    void dispose(state, live).then(() => { retry(state, live.epoch); });
 }
 function bind(state, live, handle) {
     handle.on('error', (error) => { drop(state, live, error); });
@@ -60,40 +74,27 @@ async function configure(state, live) {
         return live.channel.bindQueue(item.queue, item.exchange, item.pattern, item.args);
     }));
 }
-async function current(state, live) {
-    if (live.epoch !== state.epoch || !state.wanted) {
-        await closeLive(live);
-        return false;
-    }
-    return true;
+function current(state, live) {
+    return live.epoch === state.epoch && state.wanted;
 }
-function keep(state, live) {
-    if (live.epoch !== state.epoch || !state.wanted) { return closeLive(live); }
-    state.live = live;
-    return undefined;
-}
-async function connect(state, epoch) {
-    const live = { options: state.options, connection: null, channel: null, pending: new Set(), returns: new Map(), epoch, dead: false, blocked: false,
-        fail(error) { drop(state, live, error); } };
+
+async function connect(state, live, attempt) {
     try {
-        live.connection = await (state.options.connect || amqp.connect)(state.url, { timeout: state.options.connectTimeoutMs });
+        live.connection = await (state.options.connect || amqp.connect)(state.url, {
+            timeout: state.options.connectTimeoutMs, signal: attempt.signal
+        });
         bind(state, live, live.connection);
-        if (!await current(state, live)) { return; }
+        if (!current(state, live)) { await dispose(state, live); return; }
         await configure(state, live);
         if (live.dead) { throw new Error('AMQP session closed during initialization'); }
-        await keep(state, live);
+        if (!current(state, live)) { await dispose(state, live); return; }
+        state.live = live;
     } catch (error) {
-        await closeLive(live).catch((failure) => { state.fatal = failure; throw failure; });
-        retry(state, epoch);
+        await dispose(state, live);
         throw error;
     }
 }
-function recover(state, timeout) {
-    if (timeout && state.fatal === timeout) {
-        state.fatal = null;
-        retry(state, state.epoch);
-    }
-}
+
 export function begin(state) {
     if (state.fatal) { return Promise.reject(state.fatal); }
     if (state.live) { return Promise.resolve(); }
@@ -101,11 +102,20 @@ export function begin(state) {
     if (!state.wanted) { return Promise.resolve(); }
     clearTimeout(state.retry);
     state.retry = null;
-    let timeout;
-    const attempt = connect(state, state.epoch);
-    void attempt.then(() => { recover(state, timeout); }, () => { recover(state, timeout); });
-    state.opening = deadline(attempt, state.options.connectTimeoutMs, 'AMQP connect', (error) => {
-        timeout = error; state.fatal = error; state.epoch += 1;
+    const attempt = new AbortController();
+    const live = { options: state.options, connection: null, channel: null, pending: new Set(), returns: new Map(),
+        epoch: state.epoch, dead: false, blocked: false, fail(error) { drop(state, live, error); } };
+    let timedOut = false;
+    state.opening = deadline(connect(state, live, attempt), state.options.connectTimeoutMs, 'AMQP connect', () => {
+        timedOut = true;
+        if (current(state, live)) {
+            state.epoch += 1;
+            attempt.abort();
+            destroyConnection(live.connection);
+        }
+    }).catch((error) => {
+        retry(state, timedOut ? live.epoch + 1 : live.epoch);
+        throw error;
     }).finally(() => { state.opening = null; });
     return state.opening;
 }

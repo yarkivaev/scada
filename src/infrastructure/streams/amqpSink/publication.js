@@ -30,7 +30,7 @@ export default function publication(live, record, timeoutMs, signal) {
             }
         }
         timer.handle = setTimeout(() => {
-            const error = new Error('AMQP publish confirmation timed out');
+            const error = Object.assign(new Error('AMQP publish confirmation timed out'), { code: 'AMQP_CONFIRM_TIMEOUT' });
             settle(error);
             live.fail(error);
         }, timeoutMs);
@@ -38,9 +38,13 @@ export default function publication(live, record, timeoutMs, signal) {
         if (options.mandatory) { live.returns.set(options.headers['x-source-to-sink-publish-id'], settle); }
         signal?.addEventListener('abort', abort, { once: true });
         try {
-            if (!live.channel.publish(record.exchange, record.routingKey, body, options, settle)) {
+            if (!live.channel.publish(record.exchange, record.routingKey, body, options, (error) => {
+                settle(error && Object.assign(new Error(error.message, { cause: error }), { code: 'AMQP_CONFIRM_FAILED' }));
+            })) {
                 live.blocked = true;
             }
-        } catch (error) { settle(error); }
+        } catch (error) {
+            settle(Object.assign(new Error(error.message, { cause: error }), { code: 'AMQP_CONFIRM_FAILED' }));
+        }
     });
 }

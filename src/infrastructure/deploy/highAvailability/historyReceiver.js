@@ -16,19 +16,44 @@ function apiOptions(sink) {
     };
 }
 
+const retryableAdmission = new Set([
+    'AMQP_UNROUTABLE', 'AMQP_DISCONNECTED', 'AMQP_BACKPRESSURE', 'AMQP_CONFIRM_TIMEOUT', 'AMQP_CONFIRM_FAILED'
+]);
+
+function admissionStatus() {
+    let retrySince = null;
+    let lastReported = 0;
+    let lastConfirmed = null;
+    return {
+        retry(error) {
+            const now = Date.now();
+            retrySince ??= now;
+            if (now - lastReported >= 30000) {
+                lastReported = now;
+                process.stderr.write(`Segment admission waiting for publisher: ${error.code ?? 'AMQP_CONNECT_FAILED'}\n`);
+            }
+        },
+        confirmed() {
+            lastConfirmed = Date.now();
+            retrySince = null;
+        },
+        read(publisherReady) { return { publisherReady, retrySince, lastConfirmed }; }
+    };
+}
+
 /** AMQP delivery adapter. A string payload is the same body the tests pass through. */
-export function segmentCollector(epoch, publish, { retryUnroutable = false, enforceEpoch = false, wait = () => { return pause(1000); } } = {}) {
+export function segmentCollector(epoch, publish, { retryUnroutable = false, enforceEpoch = false, onRetry, wait = () => { return pause(1000); } } = {}) {
     const admit = segmentAdmit(epoch, publish, { enforceEpoch });
     return {
         async accept(delivery) {
             const payload = delivery.content ? delivery.content.toString() : delivery;
             if (!retryUnroutable) { return admit(payload); }
-            // A basic.return proves the broker did not deliver this publication.
-            // Hold the delivery instead of consuming the queue's redelivery budget.
+            // Keep the source delivery unsettled through broker outages and uncertain confirms.
             /* eslint-disable no-await-in-loop */
             while (delivery.active()) {
                 try { return await admit(payload); } catch (error) {
-                    if (error.code !== 'AMQP_UNROUTABLE') { throw error; }
+                    if (!retryableAdmission.has(error.code)) { throw error; }
+                    onRetry?.(error);
                     await wait();
                 }
             }
@@ -45,18 +70,29 @@ function historyData(env, ports, history) {
     };
 }
 
+async function startAdmission(outbound, predeclared, status) {
+    try { await outbound.start(); } catch (error) {
+        if (!predeclared) { throw error; }
+        status.retry(error);
+    }
+}
+
 /** Starts the admit consumer, then the history API. Pipelines cannot be turned back on here. */
 export default async function runHistoryReceiver(env, { sinkOptions, history, destinationQueue, sourceQueue }, ports = {}) {
     const epoch = grantedEpoch(env.SUPERVISOR_WRITER_EPOCH);
     const sink = (ports.sinkFactory ?? supervisorSink)({ ...env, SINK_PIPELINES: 'false' }, { ...sinkOptions, ...ports.sinkOptions, stateData: historyData(env, ports, history) });
-    const http = (ports.apiFactory ?? historyApi)(sink.dataAccess, apiOptions(sink));
     const destination = env.SEGMENT_ADMIT_DESTINATION ?? destinationQueue;
     const predeclared = env.SEGMENT_ADMIT_PREDECLARED_TOPOLOGY === 'true';
     const enforceEpoch = env.SEGMENT_ADMIT_ENFORCE_EPOCH === 'true';
+    const status = admissionStatus();
     const outbound = ports.outbound ?? segmentPublish(env.HISTORY_AMQP_URL, destination, { predeclared });
-    await outbound.start();
+    const http = (ports.apiFactory ?? historyApi)(sink.dataAccess, {
+        ...apiOptions(sink), ...(predeclared && { segmentAdmission: () => { return status.read(outbound.active?.() === true); } })
+    });
+    await startAdmission(outbound, predeclared, status);
     const source = (ports.sourceFactory ?? amqpSource)(env.HISTORY_AMQP_URL, env.SEGMENT_ADMIT_QUEUE ?? sourceQueue,
-        segmentCollector(epoch, (body) => { return outbound.write(body); }, { retryUnroutable: predeclared, enforceEpoch }),
+        segmentCollector(epoch, async (body) => { await outbound.write(body); status.confirmed(); },
+            { retryUnroutable: predeclared, enforceEpoch, onRetry: status.retry }),
         { prefetch: 16, predeclared });
     await source.start();
     await sink.run(http);
