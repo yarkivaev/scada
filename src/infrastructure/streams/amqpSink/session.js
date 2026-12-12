@@ -15,6 +15,8 @@ export function closeLive(live) {
     if (!live) { return Promise.resolve(); }
     live.closing ??= Promise.resolve().then(async () => {
         live.pending.forEach((settle) => { settle(disconnected()); });
+        // A closed transport fences the channel even when amqplib did not emit an AMQP close.
+        if (live.connection?.connection?.stream?.destroyed) { return; }
         await brokerClose([
             () => { return live.channel?.close(); }, () => { return live.connection?.close(); }
         ], live.options.stopTimeoutMs, 'AMQP close', () => { destroyConnection(live.connection); });
@@ -51,6 +53,11 @@ function bind(state, live, handle) {
     handle.on('error', (error) => { drop(state, live, error); });
     handle.on('close', () => { drop(state, live); });
 }
+function bindConnection(state, live) {
+    bind(state, live, live.connection);
+    live.connection.connection?.stream?.once?.('close', () => { drop(state, live); });
+}
+
 function returned(live, message) {
     const settle = live.returns.get(message.properties?.headers?.['x-source-to-sink-publish-id']);
     const error = new Error(`AMQP publication returned unroutable: ${message.fields?.replyText || 'NO_ROUTE'}`);
@@ -83,7 +90,7 @@ async function connect(state, live, attempt) {
         live.connection = await (state.options.connect || amqp.connect)(state.url, {
             timeout: state.options.connectTimeoutMs, signal: attempt.signal
         });
-        bind(state, live, live.connection);
+        bindConnection(state, live);
         if (!current(state, live)) { await dispose(state, live); return; }
         await configure(state, live);
         if (live.dead) { throw new Error('AMQP session closed during initialization'); }

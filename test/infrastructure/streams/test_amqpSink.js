@@ -295,3 +295,25 @@ it('bounds a connect attempt even when its promise never settles', async () => {
         await sent;
     } finally { await sink.stop(); }
 });
+
+it('observes a socket closure without an AMQP model close and fences the failed publisher', async () => {
+    const lost = broker();
+    const recovered = broker();
+    const transport = Object.assign(new EventEmitter(), { destroyed: false });
+    lost.connection.connection = { stream: transport };
+    let attempts = 0;
+    const sink = amqpSink('amqp://test', {
+        retryMs: 5, async connect() { attempts += 1; return attempts === 1 ? lost.connection : recovered.connection; }
+    });
+    try {
+        await sink.start();
+        const pending = sink.write([record]);
+        transport.destroyed = true;
+        transport.emit('close');
+        await assert.rejects(pending, { code: 'AMQP_DISCONNECTED' });
+        await new Promise((resolve) => { setTimeout(resolve, 40); });
+        assert.equal(attempts, 2);
+        assert.equal(sink.active(), true);
+        assert.deepEqual(recovered.sent, []);
+    } finally { await sink.stop(); }
+});
