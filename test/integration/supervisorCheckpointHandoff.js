@@ -87,7 +87,7 @@ async function fixturePort(container, port) {
     return new URL(`http://${stdout.trim()}`).port;
 }
 
-async function startWorker(config, generation, gateway, outputQueue = output) {
+async function startWorker(config, generation, gateway, outputQueue = output, jar = process.argv[2]) {
     const legacy = generation === 3;
     const checkpoint = legacy ? 'SCADA_BROKER_CHECKPOINT_' : 'SCADA_STREAM_PROCESSOR_CHECKPOINT_';
     const destination = legacy ? 'SUPERVISOR_SEGMENT_COMMAND_DESTINATION' : 'SCADA_STREAM_PROCESSOR_COMMAND_DESTINATION';
@@ -97,7 +97,7 @@ async function startWorker(config, generation, gateway, outputQueue = output) {
         [`${checkpoint}TARGET`]: target, [`${checkpoint}GENERATION`]: String(generation) };
     delete env.SUPERVISOR_LEASE_URL;
     delete env.SUPERVISOR_LEASE_URL_HELD;
-    const child = spawn('java', ['-Xmx384m', '-XX:ActiveProcessorCount=2', '-jar', resolve(process.argv[2]), config],
+    const child = spawn('java', ['-Xmx384m', '-XX:ActiveProcessorCount=2', '-jar', resolve(jar), config],
         { env, stdio: ['ignore', 'inherit', 'inherit'] });
     await once(child, 'spawn');
     return child;
@@ -368,9 +368,10 @@ async function assignedStreamHandoff(configFile, firstBroker) {
     const queueA = 'fixture.jvm.stream.telemetry-a.v1';
     const queueB = 'fixture.jvm.stream.telemetry-b.v1';
     const kiosk = 'fixture.jvm.stream.kiosk.v1';
-    const gatewayProcess = spawnGateway('stream');
-    let first;
-    let second;
+    const streamGateway = spawnGateway('stream');
+    const jar = process.env.SCADA_TEST_SUPERVISOR_JAR ?? process.argv[2];
+    let originalWorker;
+    let nextWorker;
     async function configure(portA, portB) {
         const config = classifierConfig();
         config['classifier-inputs'] = [[portA, queueA, 'a'], [portB, queueB, 'b'], [portA, kiosk, 'kiosk']].map(([port, queue, sourceId]) => {
@@ -381,7 +382,7 @@ async function assignedStreamHandoff(configFile, firstBroker) {
         });
         await writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
     }
-    const writer = await streamStore.claimTarget(phase);
+    const segmentWriter = await streamStore.claimTarget(phase);
     const editor = await streamStore.claimMarkup();
     async function apply(row, revision, segmentId) {
         const evidence = await publishedEvidence(row, root);
@@ -389,17 +390,17 @@ async function assignedStreamHandoff(configFile, firstBroker) {
             ...(segmentId && { segmentId, expectedRevision: 1 }) };
         const proposal = { targetId: phase, commandId: `stream:${row.processorOutput.outputId}`, expectedRevision: revision,
             sourceRevisions: [evidence.producerRevision], segments: [segment] };
-        const applied = await canonical.commit(proposal, { writer });
+        const applied = await canonical.commit(proposal, { writer: segmentWriter });
         return applied.segmentIds[0];
     }
     try {
         const stream = { durable: true, arguments: { 'x-queue-type': 'stream', 'x-initial-cluster-size': 1 } };
         await Promise.all([home.assertQueue(queueA, stream), alternate.assertQueue(queueB, stream), home.assertQueue(kiosk, stream),
             home.assertQueue(outputQueue, { durable: true }), home.assertQueue(decisionQueue, { durable: true })]);
-        const gateway = await gatewayAddress(gatewayProcess);
+        const gateway = await gatewayAddress(streamGateway);
         await configure(proxyA.port, proxyB.port);
         await appoint(gateway, 7);
-        first = await startWorker(configFile, 7, gateway, outputQueue);
+        originalWorker = await startWorker(configFile, 7, gateway, outputQueue, jar);
         await send(home, 'stream-open', start, 42, queueA);
         const opened = await collect(home, row => { return row.name === 'hot' && row.duration === 0; }, outputQueue);
         assert.equal(opened.start, start);
@@ -415,7 +416,7 @@ async function assignedStreamHandoff(configFile, firstBroker) {
         const annotation = { targetId: phase, commandId: received.eventId, expectedRevision: 1,
             markup: [{ segmentId, expectedSegmentRevision: 1, start: start + 500, end: start + 1500,
                 value: received.reason, data: received.properties }] };
-        const note = await canonical.commit(annotation, { writer, markup: editor });
+        const note = await canonical.commit(annotation, { writer: segmentWriter, markup: editor });
         await until(() => { return proxyA.acknowledgements.length >= 2 && proxyB.acknowledgements.length >= 1; },
             'The JVM did not reach ACK for the three Stream inputs');
         const before = await checkpointRecord(offsetPaths.checkpoint);
@@ -424,10 +425,10 @@ async function assignedStreamHandoff(configFile, firstBroker) {
             b: { incarnation: 'b-v1', offset: '0', eventId: 'stream-continue-b' },
             kiosk: { incarnation: 'kiosk-v1', offset: '0', eventId: decision.eventId }
         });
-        await stopProcess(first, 'SIGKILL');
+        await stopProcess(originalWorker, 'SIGKILL');
         await configure(addresses.port, secondPort);
         await appoint(gateway, 8);
-        second = await startWorker(configFile, 8, gateway, outputQueue);
+        nextWorker = await startWorker(configFile, 8, gateway, outputQueue, jar);
 
         await send(alternate, 'stream-resumed', start + 3000, 44, queueB);
         await until(async () => {
@@ -447,9 +448,9 @@ async function assignedStreamHandoff(configFile, firstBroker) {
         assert.deepEqual(after.checkpoint.state.streamAnchors.kiosk, before.checkpoint.state.streamAnchors.kiosk);
         process.stdout.write('Real JVM Supervisor resumed three RabbitMQ Streams from durable anchors after SIGKILL, kept the open phase UUID and preserved the original kiosk markup\n');
     } finally {
-        await Promise.allSettled([stopProcess(first, 'SIGKILL'), stopProcess(second, 'SIGKILL'),
-            stopProcess(gatewayProcess, 'SIGKILL'), proxyA.close(), proxyB.close()]);
-        await Promise.allSettled([streamStore.release(writer), streamStore.release(editor), remote.close(), home.close()]);
+        await Promise.allSettled([stopProcess(originalWorker, 'SIGKILL'), stopProcess(nextWorker, 'SIGKILL'),
+            stopProcess(streamGateway, 'SIGKILL'), proxyA.close(), proxyB.close()]);
+        await Promise.allSettled([streamStore.release(segmentWriter), streamStore.release(editor), remote.close(), home.close()]);
     }
 }
 
