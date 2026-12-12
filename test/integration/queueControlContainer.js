@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { deserialize } from 'node:v8';
 import { setTimeout as delay } from 'node:timers/promises';
-import autonomousTopology from '../../src/application/control/autonomousTopology.js';
+import autonomousTopology, { topologyConfiguration } from '../../src/application/control/autonomousTopology.js';
 import { topologyDigest } from '../../src/application/control/topologyLifecycle.js';
 import rabbitmqTopologyAccess from '../../src/infrastructure/management/rabbitmqTopologyAccess.js';
 import amqp from 'amqplib';
@@ -129,6 +129,62 @@ async function autonomousExercise(call, brokerSettings, channel) {
     await deliver(channel, 'still-live');
 }
 
+async function waitFreeze(runtime, accepted) {
+    /* eslint-disable no-await-in-loop -- RabbitMQ queue statistics settle asynchronously after the broker command. */
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+        await runtime.tick();
+        const [state] = runtime.health().bindingFreezes ?? [];
+        if (state && accepted(state)) { return; }
+        await delay(500);
+    }
+    /* eslint-enable no-await-in-loop */
+    assert.fail(`Binding freeze observation did not converge: ${JSON.stringify(runtime.health())}`);
+}
+
+async function bindingFreezeExercise(call, brokerSettings, channel) {
+    const queue = 'freeze.retained';
+    const exchange = 'freeze.measurements';
+    const routing_key = 'fixture.#';
+    await channel.assertExchange(exchange, 'topic', { durable: true });
+    await channel.assertQueue(queue, { durable: true });
+    await channel.bindQueue(queue, exchange, routing_key);
+    channel.publish(exchange, 'fixture.before', Buffer.from('before'), { persistent: true, mandatory: true });
+    await channel.waitForConfirms();
+
+    const prefix = `/integration/queue-control/${randomUUID()}`;
+    const desiredKey = `${prefix}-active`;
+    const store = queueStore(call, prefix);
+    const phases = ['collection', 'recalculation', 'central', 'access'];
+    const proofs = Object.fromEntries(phases.map((phase) => { return [phase, { valid: `${phase}_ok`, timestamp: `${phase}_at` }]; }));
+    const binding = { source: exchange, destination: queue, destination_type: 'queue', routing_key, arguments: {} };
+    const config = topologyConfiguration({ desiredKey, desired: { queues: [], exchanges: [], parameters: [], policies: [], bindings: [] },
+        bindingFreezes: [{ queue, bindings: [binding], proofs }] }, prefix, '/');
+    await call('/v3/kv/put', { key: Buffer.from(desiredKey).toString('base64'), value: Buffer.from(JSON.stringify(topologyDigest(config))).toString('base64') });
+    const initial = await store.read();
+    await store.commit(initial.revision, { ...initial.state, mode: 'approval' }, { event: 'test:approval', at: Date.now() });
+    const adapter = rabbitmqTopologyAccess(brokerSettings);
+    const runtime = autonomousTopology({ store, config, revisionKeys: [], adapter, allowWrites: true,
+        clock: Date.now, async continuity() {
+            return { collection: true, recalculation: true, central: true, access: true,
+                observedAt: Object.fromEntries(phases.map((phase) => { return [phase, Date.now()]; })) };
+        } });
+    await waitFreeze(runtime, (sample) => { return sample.ready === 1 && sample.namedBindings === 1; });
+    const proposal = (await store.read()).state.topologyPlan;
+    assert.equal(proposal.action, 'freeze-binding');
+    assert.equal(proposal.status, 'proposed');
+    await runtime.approve(proposal.id, 'fixture-operator');
+    await waitFreeze(runtime, (sample) => { return sample.namedBindings === 0; });
+    const settled = (await store.read()).state.topologyPlan;
+    assert.equal(settled.status, 'applied');
+    assert.equal((await channel.checkQueue(queue)).messageCount, 1);
+
+    channel.sendToQueue(queue, Buffer.from('direct-after-freeze'), { persistent: true, mandatory: true });
+    await channel.waitForConfirms();
+    await waitFreeze(runtime, (sample) => { return sample.namedBindings === 0 && sample.ready === 2; });
+    assert.deepEqual((await store.read()).state.topologyPlan, settled);
+    assert.equal((await channel.checkQueue(queue)).messageCount, 2);
+}
+
 export default async function queueControlContainer(call) {
     const rabbit = await new GenericContainer('rabbitmq:3.13-management-alpine')
         .withEnvironment({ RABBITMQ_DEFAULT_USER: credentials.username, RABBITMQ_DEFAULT_PASS: credentials.password })
@@ -143,7 +199,9 @@ export default async function queueControlContainer(call) {
                 node: 'fixture-edge', vhost: '/', shovels: false });
             await exercise(call, broker, channel);
             const amqpUrl = `amqp://${credentials.username}:${credentials.password}@${host}:${rabbit.getMappedPort(5672)}`;
-            await autonomousExercise(call, { ...credentials, url: `http://${host}:${rabbit.getMappedPort(15672)}`, vhost: '/', amqpUrl }, channel);
+            const management = { ...credentials, url: `http://${host}:${rabbit.getMappedPort(15672)}`, vhost: '/' };
+            await autonomousExercise(call, { ...management, amqpUrl }, channel);
+            await bindingFreezeExercise(call, management, channel);
         } finally { await connection.close(); }
     } finally { await rabbit.stop(); }
     process.stdout.write('Queue control preserves backlog, verifies delivery, persists approval across restart, and rolls back an exact binding\n');

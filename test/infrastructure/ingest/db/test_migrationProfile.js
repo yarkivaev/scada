@@ -74,3 +74,12 @@ describe('migrationApplies', function() {
     });
 
 });
+
+describe('classifier replay scope migration', function () {
+    it('requires the edge table owner and does not run on a central database', function () {
+        const migration = 'E0033__history_classifier_transition.sql';
+        assert.equal(migrationApplies(migration, 'edge'), true);
+        assert.equal(migrationApplies(migration, 'central'), false);
+        assert.equal(migrationSinkRunnable(migration), false);
+    });
+});

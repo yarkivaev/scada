@@ -1,4 +1,17 @@
-function validateQueuePlacement({ groups, mesh }) {
+function validateDelegatedUpstreams(mesh) {
+    const scopes = mesh?.delegatedUpstreams;
+    if (scopes === undefined) { return; }
+    if (scopes === null || typeof scopes !== 'object' || Array.isArray(scopes)
+        || Object.entries(scopes).some(([node, peers]) => {
+            return !node || !Array.isArray(peers) || new Set(peers).size !== peers.length
+                || peers.some((peer) => { return typeof peer !== 'string' || !peer || peer === node; });
+        })) {
+        throw new TypeError('Invalid delegated federation upstreams');
+    }
+}
+
+function validateMesh({ groups, mesh }) {
+    validateDelegatedUpstreams(mesh);
     const exchangeOnly = new Set(mesh?.exchangeOnlyNodes);
     const eligibleOnly = mesh?.groupQueuePlacement === 'eligible';
     for (const { id, home, preference, keys } of groups) {
@@ -17,7 +30,7 @@ function validateQueuePlacement({ groups, mesh }) {
 
 /** Expand reusable group workloads and shared watermark URLs into the mounted rules. */
 export function compileClassifierRules({ workloads, watermarks, ...rules }) {
-    validateQueuePlacement(rules);
+    validateMesh(rules);
     const groups = new Set(rules.groups.map(({ id }) => { return id; }));
     const local = { ...rules.local };
     for (const { name, nodes, groups: owned } of workloads ?? []) {

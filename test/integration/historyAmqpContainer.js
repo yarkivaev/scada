@@ -24,6 +24,7 @@ describe('Local history durable AMQP integration', function receiverTests() {
     let connection;
     let channel;
     let url;
+    let receiverUrl;
     const queue = 'scada.telemetry.history';
     const patterns = ['MX210.drive-1.#'];
     // Keep all observations past the extra closed-bucket grace before requesting work.
@@ -46,6 +47,13 @@ describe('Local history durable AMQP integration', function receiverTests() {
             queues: [{ name: queue, options: { durable: true, autoDelete: false } }],
             bindings: patterns.map((pattern) => { return { queue, exchange: 'scada.telemetry', pattern }; }), retryMs: 100, onError() {} });
         await sink.start();
+        assert.equal((await rabbit.exec(['rabbitmqctl', 'add_user', 'history-reader', 'test-history-reader'])).exitCode, 0);
+        assert.equal((await rabbit.exec(['rabbitmqctl', 'set_permissions', '-p', '/', 'history-reader', '(?!)', '(?!)',
+            '^scada[.]telemetry[.]history$'])).exitCode, 0);
+        const restricted = new URL(url);
+        restricted.username = 'history-reader';
+        restricted.password = 'test-history-reader';
+        receiverUrl = restricted.href;
     });
     after(async () => { await receiver?.stop(); await sink?.stop(); await channel?.close().catch(() => {}); await connection?.close().catch(() => {}); await pool?.end(); await rabbit?.stop(); await postgres?.stop(); });
     function publish(offset) {
@@ -73,13 +81,15 @@ describe('Local history durable AMQP integration', function receiverTests() {
         receiver = consumer(); await receiver.start();
         await until(async () => { return (await pool.query('SELECT count(*) AS n FROM history_observations')).rows[0].n === '2'; });
     });
-    it('leaves the delivery unacknowledged until its PostgreSQL write finishes', async () => {
+    it('reconnects without configure and acknowledges only after the history write', async () => {
         await receiver.stop();
         let release;
         let writing;
         const entered = new Promise((resolve) => { writing = resolve; });
         const gate = new Promise((resolve) => { release = resolve; });
-        receiver = consumer({ async query(...args) { writing(); await gate; return pool.query(...args); } });
+        receiver = historyTelemetry({ HISTORY_AMQP_ENABLED: 'true', HISTORY_AMQP_URL: receiverUrl,
+            HISTORY_AMQP_QUEUE: queue, HISTORY_AMQP_PREDECLARED_TOPOLOGY: 'true' },
+        { async query(...args) { writing(); await gate; return pool.query(...args); } });
         await receiver.start(); await publish(2); await entered;
         assert.equal((await pool.query('SELECT count(*) AS n FROM history_observations')).rows[0].n, '2');
         // Kill the AMQP session while the write is held: broker must redeliver after reconnection.

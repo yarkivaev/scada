@@ -1,5 +1,8 @@
 import validateCatalog from './catalog.js';
 function same(left, right) { return JSON.stringify(left) === JSON.stringify(right); }
+function specFor(task, node) {
+    return task.specByNode && Object.hasOwn(task.specByNode, node.id) ? task.specByNode[node.id] : task.spec;
+}
 function eligible(task, node) { return (!task.pinnedNode || task.pinnedNode === node.id) && (!task.eligibleNodes || task.eligibleNodes.includes(node.id)); }
 function wanted(task, node) { return !node.retired && eligible(task, node); }
 function inEpoch(report, epoch) { return (report?.controlEpoch ?? 'initial') === epoch; }
@@ -48,7 +51,7 @@ function reclaim(slots, tasks, timing) {
         if (!home) { return; }
         holder.assignments = holder.assignments.filter((row) => { return row.taskId !== task.taskId; });
         holder.load -= task.cost ?? 1;
-        home.assignments.push({ taskId: task.taskId, specVersion: 1, generation: 0, assignedAt: timing.now, spec: task.spec });
+        home.assignments.push({ taskId: task.taskId, specVersion: 1, generation: 0, assignedAt: timing.now, spec: specFor(task, home) });
         home.load += task.cost ?? 1;
     });
 }
@@ -56,7 +59,7 @@ function retain(slots, tasks, owners, observed, timing) {
     for (const task of tasks) {
         const confirmed = owners(task).filter((node) => {
             const input = node.assignments.find((row) => { return row.taskId === task.taskId; });
-            return wanted(task, node) && node.assignments.some((row) => { return row.taskId === task.taskId && same(row.spec, task.spec); }) && freshRead(observed.get(node.id), input, timing);
+            return wanted(task, node) && node.assignments.some((row) => { return row.taskId === task.taskId && same(row.spec, specFor(task, node)); }) && freshRead(observed.get(node.id), input, timing);
         });
         if (confirmed.length >= copies(task)) {
             const ordered = task.preference ? [...confirmed].sort(byPlace(task)) : confirmed;
@@ -74,7 +77,7 @@ function failedRead(report, input, controlEpoch) {
 }
 function updateAllowed(task, node, slots, reports, { now, freshnessMs, controlEpoch, clockSkewMs }) {
     const owners = slots.filter((slot) => { return slot.live && slot.assignments.some((row) => { return row.taskId === task.taskId; }); });
-    const modern = owners.filter((slot) => { return slot.assignments.some((row) => { return row.taskId === task.taskId && same(row.spec, task.spec); }); });
+    const modern = owners.filter((slot) => { return slot.assignments.some((row) => { return row.taskId === task.taskId && same(row.spec, specFor(task, slot)); }); });
     const ready = modern.some((slot) => {
         const input = slot.assignments.find((row) => { return row.taskId === task.taskId; });
         return freshRead(reports.get(slot.id), input, { now, freshnessMs, controlEpoch, clockSkewMs });
@@ -89,10 +92,14 @@ function snapshots(slots, taskMap, { version: catalogVersion, controlEpoch = 'in
     return Object.fromEntries(slots.map((node) => {
         const base = node.assignments.map((row) => {
             const task = taskMap.get(row.taskId);
-            const update = node.live && task && wanted(task, node) && !same(task.spec, row.spec) && updateAllowed(task, node, slots, reports, { ...timing, controlEpoch });
-            return update ? { ...row, spec: task.spec, assignedAt: timing.now } : row;
+            const update = node.live && task && wanted(task, node) && !same(specFor(task, node), row.spec)
+                && updateAllowed(task, node, slots, reports, { ...timing, controlEpoch });
+            return update ? { ...row, spec: specFor(task, node), assignedAt: timing.now } : row;
         });
-        const complete = base.every((row) => { return same(row.spec, taskMap.get(row.taskId)?.spec); });
+        const complete = base.every((row) => {
+            const task = taskMap.get(row.taskId);
+            return task && same(row.spec, specFor(task, node));
+        });
         const appliedCatalog = complete ? catalogVersion : node.previous.catalogVersion;
         const changed = node.live && (!same(base, node.previous.assignments) || node.previous.catalogVersion !== appliedCatalog || (node.previous.controlEpoch ?? 'initial') !== controlEpoch);
         const generation = node.previous.generation + Number(changed);
@@ -138,7 +145,7 @@ export default function schedule(catalog, reports, current, { now = Date.now(), 
             candidates.sort(byPlace(task));
             if (active.length <= round && active.length < copies(task) && !waiting && candidates.length) {
                 const node = candidates[0];
-                node.assignments.push({ taskId: task.taskId, specVersion: 1, generation: 0, assignedAt: now, spec: task.spec });
+                node.assignments.push({ taskId: task.taskId, specVersion: 1, generation: 0, assignedAt: now, spec: specFor(task, node) });
                 node.load += task.cost ?? 1;
             }
         }

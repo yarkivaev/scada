@@ -1,4 +1,20 @@
 const identifier = /^[\w.:-]{1,200}$/u;
+function serialSpec(spec) { return spec.adapter === 'serial' || String(spec.from ?? '').startsWith('rtu:'); }
+function validateTaskSpecs(task, nodes) {
+    if (serialSpec(task.spec) && !task.pinnedNode) { throw new TypeError('Serial task requires pinnedNode'); }
+    const { specByNode } = task;
+    if (specByNode === undefined) { return; }
+    if (!specByNode || typeof specByNode !== 'object' || Array.isArray(specByNode)) {
+        throw new TypeError('Invalid placement-specific task specifications');
+    }
+    for (const [node, spec] of Object.entries(specByNode)) {
+        if (!nodes.has(node) || (task.pinnedNode && node !== task.pinnedNode)
+            || (task.eligibleNodes && !task.eligibleNodes.includes(node))
+            || !spec || spec.adapter !== task.spec.adapter || (serialSpec(spec) && !task.pinnedNode)) {
+            throw new TypeError('Invalid placement-specific task specification');
+        }
+    }
+}
 export default function validateCatalog(catalog) {
     if (!catalog || typeof catalog.version !== 'string' || (catalog.controlEpoch !== undefined && (typeof catalog.controlEpoch !== 'string' || !catalog.controlEpoch.length)) || !Array.isArray(catalog.nodes) || !Array.isArray(catalog.tasks)) {
         throw new TypeError('Invalid control catalog');
@@ -17,7 +33,7 @@ export default function validateCatalog(catalog) {
             || (task.near && (!Array.isArray(task.near) || new Set(task.near).size !== task.near.length || task.near.some((id) => { return !identifier.test(id); })))) {
             throw new TypeError('Invalid control task');
         }
-        if ((task.spec.adapter === 'serial' || String(task.spec.from ?? '').startsWith('rtu:')) && !task.pinnedNode) { throw new TypeError('Serial task requires pinnedNode'); }
+        validateTaskSpecs(task, nodes);
         tasks.add(task.taskId);
     }
     return catalog;

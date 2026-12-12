@@ -21,6 +21,17 @@ describe('ClickHouse local history', function () {
         await assert.rejects(history.configure('machine-7', []), /coordinated retention/u);
     });
 
+    it('requires the durable classifier replay scope columns during readiness', async function () {
+        const pool = {
+            async query(sql) {
+                if (sql.includes('transition_work_id')) { throw new Error('classifier scope migration missing'); }
+                return { rows: [], rowCount: 0 };
+            }
+        };
+        await assert.rejects(scada.clickhouseLocalHistory(clickhouse(coordinated), pool).ready(),
+            /scope migration missing/u);
+    });
+
     it('commits its durable retention floor before requesting raw deletion', async function () {
         const mutations = [];
         function result(rows = [], rowCount = rows.length) { return { rows, rowCount }; }

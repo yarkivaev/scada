@@ -23,7 +23,8 @@ function stompFromEnv(env) {
         host: env.STOMP_HOST || '/',
         operatorUser: env.HMI_OPERATOR_USER,
         predeclared: env.SITE_STOMP_PREDECLARED_TOPOLOGY === 'true',
-        timelineDestination: env.SITE_TIMELINE_STOMP_DESTINATION
+        timelineDestination: env.SITE_TIMELINE_STOMP_DESTINATION,
+        alertDestination: env.SITE_ALERTS_STOMP_DESTINATION
     };
 }
 

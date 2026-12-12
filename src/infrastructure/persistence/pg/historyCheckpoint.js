@@ -1,3 +1,5 @@
+import { applyTransition, registeredClassifier, transitionConflict } from './historyTransition.js';
+
 export async function assertClassifier(pool,machine,key) {
     if (typeof key!=='string' || !key || key.length>200) { throw new TypeError('Bounded classifier identity required'); }
     const current=await pool.query('SELECT classifier_key FROM history_classifiers WHERE machine=$1',[machine]);
@@ -48,13 +50,13 @@ export async function saveCheckpoint(client,machine,checkpoint,context,work) {
     }
     return result.rowCount>0 && at>=context.context.until;
 }
-export async function configureClassifier(client,machine,key,source) {
-    if (key===undefined) {return;}
+export async function configureClassifier(client,machine,key,source,options = {}) {
+    if (key===undefined && !options.policy) {return;}
     if (typeof key!=='string' || !key || key.length>200) { throw new TypeError('Bounded classifier identity required'); }
-    const old=await client.query('SELECT classifier_key FROM history_classifiers WHERE machine=$1',[machine]);
-    await client.query('INSERT INTO history_classifiers(machine,classifier_key) VALUES($1,$2) ON CONFLICT(machine) DO UPDATE SET classifier_key=EXCLUDED.classifier_key',[machine,key]);
-    if (old.rows[0]?.classifier_key===key) {return;}
-    await client.query('DELETE FROM history_checkpoints WHERE machine=$1',[machine]);
-    await client.query('UPDATE history_work SET token=gen_random_uuid(),cursor_ms=NULL,end_ms=NULL,generation=gen_random_uuid(),classifier_checkpoint=NULL,correction_from=NULL,correction_until=NULL,started=false WHERE machine=$1',[machine]);
+    const old = options.registered ?? await registeredClassifier(client,machine);
+    if (options.policy) { await applyTransition(client, machine, key, old, { ...options, source }); return; }
+    if (old && old.classifier_key !== key) { throw transitionConflict('Classifier key change requires an authorized replay interval'); }
+    if (old) { return; }
+    await client.query('INSERT INTO history_classifiers(machine,classifier_key) VALUES($1,$2)',[machine,key]);
     if (source?.registered) { await source.registered(machine,[],{reset:true}); }
 }

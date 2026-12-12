@@ -1,6 +1,7 @@
 import amqp from 'amqplib';
 import { serialize } from 'node:v8';
 import responseJson from './responseJson.js';
+import { freezeBindingsDigest, idleFreezeQueue, parameterDigest } from '../../application/control/topologyLifecycle.js';
 
 const encoded = encodeURIComponent;
 const limit = 4 * 1024 * 1024;
@@ -120,6 +121,24 @@ async function deleteEmpty(request, host, name, guard) {
     return true;
 }
 
+async function deleteParameter(request, host, item, digest, guard) {
+    if (item.component !== 'federation-upstream') { throw new Error('Only named federation upstreams can be retired'); }
+    const path = resourcePath(host, 'parameter', item);
+    if (parameterDigest(await request('GET', path)) !== digest || !await guard()) { return false; }
+    await request('DELETE', path);
+    return true;
+}
+
+async function freezeBinding(request, host, { item, bindingsDigest }, guard) {
+    const path = `queues/${host}/${encoded(item.destination)}`;
+    const [queue, bindings] = await Promise.all([request('GET', path), request('GET', `${path}/bindings`)]);
+    if (!idleFreezeQueue(queue) || !Array.isArray(bindings) || freezeBindingsDigest(bindings) !== bindingsDigest || !await guard()) {
+        return false;
+    }
+    await request('DELETE', `${bindingPath(host, item)}/${encoded(item.properties_key)}`);
+    return true;
+}
+
 function mutate(request, host, amqpUrl, operation, guard) {
     const { action, resource, item, name, archive } = operation;
     switch (action) {
@@ -127,8 +146,12 @@ function mutate(request, host, amqpUrl, operation, guard) {
             return request('POST', bindingPath(host, item), { routing_key: item.routing_key, arguments: item.arguments ?? {} });
         case 'unbind':
             return request('DELETE', `${bindingPath(host, item)}/${encoded(item.properties_key)}`);
+        case 'freeze-binding':
+            return freezeBinding(request, host, operation, guard);
         case 'delete-empty':
             return deleteEmpty(request, host, name, guard);
+        case 'delete-parameter':
+            return deleteParameter(request, host, item, operation.digest, guard);
         case 'archive':
             return confirmedTopologyArchive(request, host, amqpUrl, { name, archive }, guard);
         case 'put':

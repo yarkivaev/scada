@@ -11,7 +11,7 @@ import scada.processing.core.{MachineConfig, MachineId}
 final class CompactedGapSpec extends CatsEffectSuite:
   private val lateTimes = Vector(68177L, 73368L, 78558L, 83749L, 88943L, 94132L, 99355L)
 
-  test("IChT-2 gap replay waits for central when the following phase is compacted"):
+  test("gap replay waits for historical input when the following phase is compacted"):
     // Shifted timestamps reproduce the live 35.904 s gap and the retained suffix.
     val leftEnd = 66257L
     val rightStart = 102161L

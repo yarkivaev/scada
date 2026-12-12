@@ -40,17 +40,24 @@ function timelineBusesInPlant(p) {
  */
 export const timelineSegmentDestination = '/exchange/scada.segments/#';
 
+function stompQueueName(destination) {
+    const queue = /^(?:(?:\/amq)?\/queue\/)?(?<name>[^/]+)$/u.exec(destination);
+    const replyQueue = /^\/reply-queue\/(?<name>.+)$/u.exec(destination);
+    return (queue ?? replyQueue)?.groups.name.replaceAll('%2F', '/');
+}
+
 export function siteSubscriptionDestinations(stomp) {
-    const destinations = {
-        timelineDestination: stomp.timelineDestination || timelineSegmentDestination,
-        alertDestination: stomp.predeclared ? null : '/exchange/scada.alerts'
-    };
-    if (stomp.predeclared) {
-        if (!/^\/amq\/queue\/[^\s/]+$/u.test(destinations.timelineDestination)) {
-            throw new Error('Site STOMP subscriptions require a predeclared /amq/queue/ destination');
-        }
+    const namedQueue = /^\/amq\/queue\/[^\s/]+$/u;
+    const timelineDestination = stomp.timelineDestination || timelineSegmentDestination;
+    if (stomp.predeclared && !namedQueue.test(timelineDestination)) {
+        throw new Error('Site STOMP subscriptions require a predeclared /amq/queue/ destination');
     }
-    return destinations;
+    if (stomp.alertDestination && (!namedQueue.test(stomp.alertDestination)
+        || stompQueueName(stomp.alertDestination) === stompQueueName(timelineDestination))) {
+        throw new Error('Site STOMP alerts require a separate predeclared /amq/queue/ destination');
+    }
+    const alertDestination = stomp.alertDestination || (stomp.predeclared ? null : '/exchange/scada.alerts');
+    return { timelineDestination, alertDestination };
 }
 
 function wireTimelineSegments(stomp, plant) {
@@ -87,8 +94,8 @@ async function initStomp(stomp, translations, requirePool) {
     const credentials = { login: stomp.login, passcode: stomp.passcode, host: stomp.host };
     let alerts;
     if (pool) {
-        const source = stomp.predeclared ? null : stompCollectorFactory(stomp.url, stomp.alertDestination, credentials);
-        alerts = stompAlerts(pgAlerts(pool), source, translations || {}, stomp.predeclared ? 1000 : 0);
+        const source = stomp.alertDestination ? stompCollectorFactory(stomp.url, stomp.alertDestination, credentials) : null;
+        alerts = stompAlerts(pgAlerts(pool), source, translations || {}, source ? 0 : 1000);
         await alerts.init();
     }
     const decisions = userDecisions({

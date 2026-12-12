@@ -8,7 +8,7 @@ export function reconcileBrokerThroughController(plan, options, { mesh, brokerPr
     const input = {
         desired: plan.values.rabbitmq.definitions, options: { ...options, delegatedBindings: plan.brokerDelegatedBindings }, pruneShovels: plan.brokerPruneShovels ?? [],
         context: plan.context, namespace: plan.namespace, prefix: plan.values.prefix,
-        rules: { mesh: { upstreamPrefix: mesh.upstreamPrefix, policy: mesh.policy }, brokerPruning }
+        rules: { mesh: { upstreamPrefix: mesh.upstreamPrefix, policy: mesh.policy, delegatedUpstreams: mesh.delegatedUpstreams }, brokerPruning }
     };
     try {
         return execute(process.execPath, [script], {

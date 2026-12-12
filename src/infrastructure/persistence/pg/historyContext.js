@@ -36,12 +36,17 @@ async function dependencyEnd(pool, machine, {right, previous, held, classifierKe
     return fence!==null && until<fence ? Math.min(extended, fence-1) : extended;
 }
 /** Read a finite dependency envelope in stored history, compacting unchanged heartbeat observations. */
-// eslint-disable-next-line max-statements
-export default async function historyContext(pool,machine,from,until,{padding,cutoff,cursor = null,end: envelope = null,observations: source = historyObservationsPg(pool),classifierKey,timeScale=1,workId,workToken,workPolicy,claimScope = false,classifierOrigin}) {
+// eslint-disable-next-line max-statements, max-lines-per-function
+export default async function historyContext(pool,machine,from,until,{padding,cutoff,cursor = null,end: envelope = null,observations: source = historyObservationsPg(pool),classifierKey,timeScale=1,workId,workToken,workPolicy,claimScope = false,classifierOrigin,scope}) {
     if (![from,until,padding].every(Number.isSafeInteger) || from>until || padding<0 || padding>86400000*timeScale) { throw new TypeError('Invalid history range'); }
     const range = { from,until,paddingMs:padding,cursor,end:envelope,...(classifierKey && {classifierKey}),...(timeScale!==1 && {timeScale}),...(workId && {workId,workToken}) };
     if ((cursor !== null && !Number.isSafeInteger(cursor)) || (envelope !== null && !Number.isSafeInteger(envelope))) { throw new TypeError('Invalid history cursor'); }
     const claim=await classifierClaim(pool,machine,{workId,workToken,from,until,cursor,end:envelope});
+    if (scope && (Number(claim?.from_ms) !== scope.from || Number(claim?.until_ms) !== scope.until
+        || (cursor !== null && (cursor < scope.from || cursor > scope.until))
+        || (envelope !== null && envelope !== scope.until))) {
+        throw Object.assign(new Error('Bounded classifier work claim changed'), { statusCode: 409 });
+    }
     if(claim && !claimScope){range.from=Number(claim.from_ms);range.until=Number(claim.until_ms);}
     const held=!claimScope && claim && envelope===null && claim.end_ms!==null ? Number(claim.end_ms) : envelope;
     if (held!==null && envelope===null) { range.end=held; }
@@ -49,14 +54,15 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
         const pending = cursor === null || envelope === null ? {rowCount:0} : await pool.query(`SELECT 1 FROM history_work WHERE machine=$1 AND from_ms=$2 AND until_ms=$3 AND cursor_ms=$4 AND end_ms=$5 LIMIT 1`,[machine,from,until,cursor,envelope]);
         if (!pending.rowCount) { return {available:false,items:[],segments:[],annotations:[],context:range}; }
     }
-    const classifier=classifierKey ? await classifierSeed(pool,machine,cursor ?? from,classifierKey,{claim,cursor}) : null;
+    const classifier=classifierKey && (!scope || cursor!==null) ? await classifierSeed(pool,machine,cursor ?? from,classifierKey,{claim,cursor}) : null;
     let left = cursor ?? from - padding;
-    if (classifierKey && cursor === null) { left = classifier ? classifier.at + 1 : await source.start(machine); }
-    const start = workPolicy === 'live' ? Math.max(left, from - padding) : left;
-    const boundary = classifierKey && held!==null ? held : Math.max(held ?? until,await source.boundary(machine,from,until,padding));
+    if (classifierKey && cursor === null) { left = scope?.from ?? (classifier ? classifier.at + 1 : await source.start(machine)); }
+    if (scope) { left = Math.max(left, scope.from); }
+    const start = !scope && workPolicy === 'live' ? Math.max(left, from - padding) : left;
+    const boundary = scope?.until ?? (classifierKey && held!==null ? held : Math.max(held ?? until,await source.boundary(machine,from,until,padding)));
     const right = claimScope ? Math.min(until, boundary) : boundary;
     const previous = await pool.query(`SELECT kind,name,start_time,end_time,duration FROM segments WHERE machine=$1 AND kind='phase' AND start_time<=$2 ORDER BY start_time DESC LIMIT 1`,[machine,new Date(right/timeScale)]);
-    const end = await dependencyEnd(pool, machine, {right,previous:previous.rows,held,classifierKey,claimScope,until,timeScale});
+    const end = scope?.until ?? await dependencyEnd(pool, machine, {right,previous:previous.rows,held,classifierKey,claimScope,until,timeScale});
     if(classifierKey && claim && held===null){
         await pool.query('UPDATE history_work SET end_ms=$3 WHERE id=$1 AND machine=$2',[workId,machine,end]);
         range.end=end;
@@ -66,7 +72,7 @@ export default async function historyContext(pool,machine,from,until,{padding,cu
     const page=classifierKey ? await classifierPage(pool,machine,rawPage,classifierKey) : rawPage;
     const {next,until:pageEnd} = page;
     range.page = page;
-    const origin = await islandStart(pool, machine, start, classifierOrigin?.(classifier, timeScale), timeScale);
+    const origin = scope ? start : await islandStart(pool, machine, start, classifierOrigin?.(classifier, timeScale), timeScale);
     const segments = await pool.query(`SELECT kind,name,start_time,end_time,duration,options,tags,properties,resolved,consumed FROM segments
         WHERE machine=$1 AND kind='phase' AND start_time<=$3 AND (end_time>=$2 OR (duration=0 AND start_time>=$2)) ORDER BY start_time LIMIT 10001`,[machine,new Date(origin/timeScale),new Date(pageEnd/timeScale)]);
     bounded(segments.rows);

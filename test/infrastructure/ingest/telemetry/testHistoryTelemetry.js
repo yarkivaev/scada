@@ -24,6 +24,12 @@ it('requires explicit telemetry bindings rather than consuming unrelated exchang
     assert.throws(() => { historyTelemetry({ HISTORY_AMQP_ENABLED: 'true', HISTORY_AMQP_URL: 'amqp://localhost' }, {}); }, /bindings/u);
 });
 
+it('accepts a controller-provisioned history queue without declaration settings', () => {
+    const receiver = historyTelemetry({ HISTORY_AMQP_ENABLED: 'true', HISTORY_AMQP_URL: 'amqp://localhost',
+        HISTORY_AMQP_QUEUE: 'scada.telemetry.history', HISTORY_AMQP_PREDECLARED_TOPOLOGY: 'true' }, {});
+    assert.equal(typeof receiver.start, 'function');
+});
+
 it('does not start a second PostgreSQL raw receiver for ClickHouse telemetry', () => {
     assert.throws(() => { historyTelemetry({HISTORY_AMQP_ENABLED:'true',TELEMETRY_BACKEND:'clickhouse',HISTORY_AMQP_URL:'amqp://localhost',HISTORY_AMQP_BINDINGS:'["#"]'},{}); },/ClickHouse/u);
 });
