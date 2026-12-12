@@ -55,7 +55,13 @@ function bind(state, live, handle) {
 }
 function bindConnection(state, live) {
     bind(state, live, live.connection);
-    live.connection.connection?.stream?.once?.('close', () => { drop(state, live); });
+    const transport = live.connection.connection;
+    transport?.stream?.once?.('close', () => {
+        const error = disconnected();
+        // Let amqplib release channels and heartbeat timers if the transport closed without an end or error.
+        transport.onSocketError?.(error);
+        drop(state, live, error);
+    });
 }
 
 function returned(live, message) {

@@ -300,7 +300,11 @@ it('observes a socket closure without an AMQP model close and fences the failed 
     const lost = broker();
     const recovered = broker();
     const transport = Object.assign(new EventEmitter(), { destroyed: false });
-    lost.connection.connection = { stream: transport };
+    let modelClosed = 0;
+    lost.connection.connection = { stream: transport, onSocketError(error) {
+        modelClosed += 1;
+        lost.connection.emit('error', error);
+    } };
     let attempts = 0;
     const sink = amqpSink('amqp://test', {
         retryMs: 5, async connect() { attempts += 1; return attempts === 1 ? lost.connection : recovered.connection; }
@@ -310,6 +314,7 @@ it('observes a socket closure without an AMQP model close and fences the failed 
         const pending = sink.write([record]);
         transport.destroyed = true;
         transport.emit('close');
+        assert.equal(modelClosed, 1);
         await assert.rejects(pending, { code: 'AMQP_DISCONNECTED' });
         await new Promise((resolve) => { setTimeout(resolve, 40); });
         assert.equal(attempts, 2);
