@@ -311,7 +311,8 @@ async function assignedHandoff(configFile, gateway, firstBroker) {
             'The classifier did not reach ACK for both assigned inputs');
         const committed = await checkpointRecord(checkpointPaths.checkpoint);
         assert.ok([aId, bId].every(id => { return committed.checkpoint.state.recentEvents.includes(id); }));
-        assert.ok((await snapshot()).every(row => { return row.messages_unacknowledged === 1; }));
+        await until(async () => { return (await snapshot()).every(row => { return row.messages_unacknowledged === 1; }); },
+            'Both source brokers must report the original delivery unacknowledged before the worker is killed');
         await stopProcess(initial, 'SIGKILL');
         await until(async () => { return (await snapshot()).every(row => { return row.messages_ready === 1 && row.consumers === 0; }); },
             'An unacknowledged observation failed to return to its original broker');
