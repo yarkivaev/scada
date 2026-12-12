@@ -19,7 +19,7 @@ final class ClassifierInputsSpec extends CatsEffectSuite:
   """.replace(';', '\n')
 
   private def line(host: String, queue: String) = s"""
-    { machine = "fixture", address { host = "$host", port = 61614 },
+    { machine = "fixture", address { host = "$host", port = 5671 },
       vhost = "/", queue = "$queue", credentials { login = "fixture", passcode = "fixture" } }
   """
 
@@ -32,7 +32,7 @@ final class ClassifierInputsSpec extends CatsEffectSuite:
 
   test("loads queues from two brokers independently of the timeline publisher"):
     load(s"classifier-inputs = [${line("collector-a", "work.a")}, ${line("collector-b", "work.b")}]").map: config =>
-      assertEquals(config.classifierInputs.map(_.address.host), List("collector-a", "collector-b"))
+      assertEquals(config.classifierInputs.map(_.host), List("collector-a", "collector-b"))
       assertEquals(config.classifierInputs.map(_.queue), List("work.a", "work.b"))
       assert(config.classifierInputs.forall(_.tls))
       assertEquals(config.connectivity.rabbitmq.address.host, "local-output")

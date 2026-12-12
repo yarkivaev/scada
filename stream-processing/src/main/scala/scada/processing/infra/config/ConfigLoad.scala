@@ -68,9 +68,9 @@ final class ConfigLoad(
         require(machines(machine) && host.nonEmpty && port >= 1 && port <= 65535
           && vhost.nonEmpty && queue.matches("[^\\s/]+") && login.nonEmpty && passcode.nonEmpty,
           "Invalid assigned classifier input")
-        ClassifierInput(machine, StompAddress(host, port), vhost, queue, StompCredentials(login, passcode),
+        ClassifierInput(machine, host, port, vhost, queue, login, passcode,
           !source.hasPath("tls") || source.getBoolean("tls"))
-      val unique = inputs.map(source => (source.machine, source.address, source.vhost, source.queue)).distinct
+      val unique = inputs.map(source => (source.machine, source.host, source.port, source.vhost, source.queue)).distinct
       require(inputs.nonEmpty && unique.size == inputs.size, "Classifier input queues must be nonempty and unique")
       inputs
 

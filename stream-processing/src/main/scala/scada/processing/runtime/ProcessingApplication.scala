@@ -9,11 +9,12 @@ import io.yarkivaev.streamworker.{OutputId, OutputScope}
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scada.processing.core.{Decision, MachineConfig, MachineId, Segments as CoreSegments, ReadingWorker}
+import scada.processing.infra.rabbitmq.AmqpClassifierInput
 import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, EdgeCheckpointConfig, EdgeCheckpointStore, SupervisorSinkCheckpoint}
 import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
-import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompLink, StompSegments, StompSender}
+import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompSegments, StompSender}
 import scala.collection.immutable.SortedMap
 import scala.concurrent.duration.*
 
@@ -76,12 +77,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
               val input = if assignedInputs.isEmpty then ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
                 else
                   val perInput = math.max(1, prefetch / assignedInputs.size)
-                  val streams = assignedInputs.map: source =>
-                    val address = source.address
-                    val credentials = source.credentials
-                    val connection = StompConnection.open(address.host, address.port, source.vhost,
-                      credentials.login, credentials.passcode, source.tls)
-                    ClassifyQueue(connection.map(value => value: StompLink), source.queue, aliases).subscribeDurable(perInput)
+                  val streams = assignedInputs.map(source => AmqpClassifierInput.stream(source, aliases, perInput))
                   Stream.emits(streams).covary[IO].parJoin(streams.size)
               val ports = ClassifyPorts(_ => IO.unit, (rows, _) => {
                 val messages = rows.map: row =>

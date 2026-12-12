@@ -64,10 +64,12 @@ final case class RabbitMqConfig(
 /** A durable input queue assigned to a calculation, on its collector's broker. */
 final case class ClassifierInput(
     machine: MachineId,
-    address: StompAddress,
+    host: String,
+    port: Int,
     vhost: String,
     queue: String,
-    credentials: StompCredentials,
+    login: String,
+    passcode: String,
     tls: Boolean
 )
 

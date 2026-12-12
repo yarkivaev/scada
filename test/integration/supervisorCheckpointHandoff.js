@@ -228,12 +228,24 @@ async function holdAcks(port) {
         upstream.on('error', () => { client.destroy(); });
         upstream.pipe(client);
         let buffered = Buffer.alloc(0);
+        let protocol = false;
         client.on('data', bytes => {
             buffered = Buffer.concat([buffered, bytes]);
-            for (let end = buffered.indexOf(0); end !== -1; end = buffered.indexOf(0)) {
-                const frame = buffered.subarray(0, end + 1);
-                buffered = buffered.subarray(end + 1);
-                if (/^\s*ACK(?:\r?\n)/u.test(frame.toString())) { acknowledgements.push(frame); }
+            if (!protocol) {
+                if (buffered.length < 8) { return; }
+                upstream.write(buffered.subarray(0, 8));
+                buffered = buffered.subarray(8);
+                protocol = true;
+            }
+            while (buffered.length >= 8) {
+                const size = buffered.readUInt32BE(3);
+                const length = size + 8;
+                if (buffered.length < length) { break; }
+                const frame = buffered.subarray(0, length);
+                buffered = buffered.subarray(length);
+                const basicAck = frame[0] === 1 && size >= 4
+                    && frame.readUInt16BE(7) === 60 && frame.readUInt16BE(9) === 80;
+                if (basicAck) { acknowledgements.push(frame); }
                 else { upstream.write(frame); }
             }
         });
@@ -250,8 +262,8 @@ async function holdAcks(port) {
 async function assignedHandoff(configFile, gateway, firstBroker) {
     const secondContainer = process.env.EDGE_CHECKPOINT_TEST_SECOND_BROKER;
     assert.match(secondContainer ?? '', /^[a-f0-9]{64}$/u);
-    const [amqpPort, secondStomp, secondManagement] = await Promise.all([
-        fixturePort(secondContainer, 5672), fixturePort(secondContainer, 61613), fixturePort(secondContainer, 15672)
+    const [amqpPort, secondManagement] = await Promise.all([
+        fixturePort(secondContainer, 5672), fixturePort(secondContainer, 15672)
     ]);
     const queueA = 'scada.checkpoint-direct.site-a';
     const queueB = 'scada.checkpoint-direct.site-b';
@@ -259,7 +271,7 @@ async function assignedHandoff(configFile, gateway, firstBroker) {
     secondUrl.port = amqpPort;
     const remote = await amqp.connect(secondUrl.href);
     const [one, two] = await Promise.all([firstBroker.createConfirmChannel(), remote.createConfirmChannel()]);
-    const [proxyA, proxyB] = await Promise.all([holdAcks(infrastructure.stompPort), holdAcks(secondStomp)]);
+    const [proxyA, proxyB] = await Promise.all([holdAcks(addresses.port), holdAcks(amqpPort)]);
     let initial;
     let successor;
     async function configure(portA, portB) {
@@ -300,7 +312,7 @@ async function assignedHandoff(configFile, gateway, firstBroker) {
         await until(async () => { return (await snapshot()).every(row => { return row.messages_ready === 1 && row.consumers === 0; }); },
             'An unacknowledged observation failed to return to its original broker');
         assert.deepEqual(await checkpointRecord(checkpointPaths.checkpoint), committed);
-        await configure(infrastructure.stompPort, secondStomp);
+        await configure(addresses.port, amqpPort);
         await appoint(gateway, 6);
         successor = await startWorker(configFile, 6, gateway);
         await until(async () => { return (await snapshot()).every(row => {

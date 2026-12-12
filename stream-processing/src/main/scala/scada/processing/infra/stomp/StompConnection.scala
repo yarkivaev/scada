@@ -6,7 +6,6 @@ import cats.syntax.all.*
 import scala.concurrent.duration.*
 import java.io.{BufferedReader, InputStreamReader, OutputStream}
 import java.net.{InetSocketAddress, Socket, SocketTimeoutException}
-import javax.net.ssl.{SSLSocket, SSLSocketFactory}
 
 /**
  * Raw TCP STOMP connection. Sends and receives [[StompFrame]]s over a
@@ -106,26 +105,16 @@ private enum ReadOutcome:
 object StompConnection:
   private val readTimeoutMillis: Int = 250
 
-  def open(host: String, port: Int, vhost: String, login: String, passcode: String,
-      tls: Boolean = false): Resource[IO, StompConnection] =
-    Resource.make(connect(host, port, vhost, login, passcode, tls))(_.close)
+  def open(host: String, port: Int, vhost: String, login: String, passcode: String): Resource[IO, StompConnection] =
+    Resource.make(connect(host, port, vhost, login, passcode))(_.close)
 
-  def connect(host: String, port: Int, vhost: String, login: String, passcode: String,
-      tls: Boolean = false): IO[StompConnection] =
+  def connect(host: String, port: Int, vhost: String, login: String, passcode: String): IO[StompConnection] =
     Semaphore[IO](1).flatMap: confirmation =>
       IO.blocking:
-        val socket = if tls then SSLSocketFactory.getDefault.createSocket() else Socket()
+        val socket = Socket()
         try
           socket.connect(InetSocketAddress(host, port), 10000)
           socket.setSoTimeout(10000)
-          socket match
-            case secured: SSLSocket =>
-              val parameters = secured.getSSLParameters
-              parameters.setEndpointIdentificationAlgorithm("HTTPS")
-              secured.setSSLParameters(parameters)
-              secured.startHandshake()
-            case _ => ()
-
           socket.setKeepAlive(true)
           val output = socket.getOutputStream
           val reader = BufferedReader(InputStreamReader(socket.getInputStream, "UTF-8"))

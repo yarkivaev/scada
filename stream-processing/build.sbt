@@ -29,6 +29,7 @@ libraryDependencies ++= Seq(
   "io.circe"         %% "circe-generic"                  % "0.14.10",
   "io.circe"         %% "circe-parser"                   % "0.14.10",
   "com.typesafe"      % "config"                         % "1.4.3",
+  "com.rabbitmq"      % "amqp-client"                    % "5.28.0",
   "org.eclipse.paho"  % "org.eclipse.paho.client.mqttv3" % "1.2.5",
   "org.tpolecat"     %% "doobie-postgres"                % "1.0.0-RC6",
   "org.tpolecat"     %% "doobie-hikari"                  % "1.0.0-RC6",
