@@ -106,6 +106,45 @@ describe('ClickHouse native admission and immutable compact history', function()
             await client.command({ query: "ALTER TABLE scada.metrics DELETE WHERE topic='replay/probe' SETTINGS mutations_sync=2" });
         }
     });
+    it('restores only selected ClickHouse topics to the dedicated exchange and rejects an unroutable page', async function() {
+        const from = '2024-02-13T00:00:00.000Z';
+        const to = '2024-02-13T00:00:01.000Z';
+        const topic = 'replay/scoped';
+        const outside = 'replay/unselected';
+        const exchange = 'scada.casting.telemetry.restore';
+        const config = {
+            CLICKHOUSE_URL: url, AMQP_URL: broker, SOURCE_FROM: from, SOURCE_TO: to,
+            SOURCE_TOPICS: JSON.stringify([topic]), SOURCE_PAGE_SIZE: '1', REPLAY_EXCHANGE: exchange
+        };
+        await client.insert({ table: 'scada.metrics', format: 'JSONEachRow', values: [
+            { topic, ts: '2024-02-13 00:00:00.120', value: 3 },
+            { topic, ts: '2024-02-13 00:00:00.420', value: 9 },
+            { topic: outside, ts: '2024-02-13 00:00:00.120', value: 4 }
+        ] });
+        await channel.assertExchange(exchange, 'topic', { durable: true });
+        const { queue } = await channel.assertQueue('', { exclusive: true });
+        try {
+            await channel.bindQueue(queue, exchange, 'replay.#');
+            assert.deepEqual(await replayStoredTelemetry(config), { from, to, records: 2 });
+            for (const [ms, value] of [[120, 3], [420, 9]]) {
+                const delivery = await channel.get(queue, { noAck: true });
+                assert.equal(delivery.fields.routingKey, 'replay.scoped');
+                assert.deepEqual(JSON.parse(delivery.content), { ts: Date.parse(from) + ms, value });
+            }
+            assert.equal(await channel.get(queue), false);
+            await channel.unbindQueue(queue, exchange, 'replay.#');
+            await assert.rejects(replayStoredTelemetry(config), { code: 'AMQP_UNROUTABLE' });
+            await client.insert({ table: 'scada.metrics', format: 'JSONEachRow', values: [
+                { topic, ts: '2024-02-13 00:00:01.120456', value: 5 }
+            ] });
+            await assert.rejects(replayStoredTelemetry({
+                ...config, SOURCE_FROM: to, SOURCE_TO: '2024-02-13T00:00:02.000Z'
+            }), /sub-millisecond timestamp/u);
+        } finally {
+            await channel.deleteQueue(queue);
+            await client.command({ query: "ALTER TABLE scada.metrics DELETE WHERE topic IN ('replay/scoped', 'replay/unselected') SETTINGS mutations_sync=2" });
+        }
+    });
     it('keeps legacy-only read-only consumers working before additive schema installation', async function() {
         const reader = await clickhouseConnection(clickhouse.getHost(), { port: clickhouse.getMappedPort(8123), username: 'reader', password: 'test' });
         try { assert.deepEqual(await reader.query('SELECT * FROM scada.metrics_read'), []); }
