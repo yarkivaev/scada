@@ -144,7 +144,7 @@ function predecessorEvidence(event, rows, checkpoint, identity) {
     return predecessor ? { predecessor } : {};
 }
 
-export function buildWorkerCheckpointEvidence({ identity, stored, prior, producerTargetId, witness }) {
+export function buildWorkerCheckpointEvidence({ identity, stored, prior, producerTargetId, witness, first = identity.position === 0 && identity.index === 0 }) {
     const { generation, outputId, position, index, event } = identity;
     if (witness?.revision !== generation || witness.checkpoint?.generation !== generation) {
         throw commandError('STALE_OWNERSHIP', 'Supervisor producer generation is no longer current');
@@ -158,7 +158,8 @@ export function buildWorkerCheckpointEvidence({ identity, stored, prior, produce
         || prior.producerRevision?.targetId !== producerTargetId)) { throw conflict(); }
     const coverage = newCoverage(content, rows, eventDigest);
     const recovery = event.type === 'segment' ? recoveryFields(content) : undefined;
-    const starts = !recovery && position === 0 && index === 0 && event.type === 'segment' && sourceMatches(rows[0], event);
+    const starts = first && !recovery && stored.pendingOutputs?.[0] && scopedOutput(stored.pendingOutputs[0], identity)
+        && event.type === 'segment' && sourceMatches(rows[0], event);
     return {
         ...prior, generation, producerRevision: { targetId: producerTargetId, expectedRevision: generation },
         checkpoint, eventDigest, ...(coverage !== undefined && { coverage }), ...(starts && { bootstrapStart: coverage.start }),

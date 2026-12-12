@@ -21,6 +21,7 @@ export function checkpointAddresses(prefix, identity, producer, evidenceRoot, le
     // Existing phase workers have a task-scoped persisted lease; new processors fence the whole target.
     const lock = legacy ? run : root;
     return { owner: `${lock}/owner`, generation: `${lock}/generation`, checkpoint: `${run}/checkpoint`, legacy, taskKey,
+        evidenceStart: producer && evidenceRoot && `${run}/first-certified-output`,
         producer: producerKey(prefix, producer), producerTargetId: producer?.producerTargetId,
         evidence: identity.outputId && producer && `${evidenceRoot}/${identity.outputId}` };
 }

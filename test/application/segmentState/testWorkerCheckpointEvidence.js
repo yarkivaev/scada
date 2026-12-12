@@ -70,6 +70,27 @@ describe('Supervisor worker output evidence', function() {
         assert.equal(proof.bootstrapStart,1000);
     });
 
+    it('attests the first published phase after input batches without phases and never boots again', async function() {
+        const {call} = memoryEtcd();
+        const firstPending = { ...pending, id: { ...pending.id, position: 3 } };
+        const store = await storeWithPending(call, { ...saved, position: 3, pendingOutputs: [firstPending] });
+        const first = { ...input, position: 3 };
+        await store.evidence(first);
+        assert.equal((await storedProof(call)).bootstrapStart, 1000);
+        const laterId = 'd'.repeat(64);
+        const later = { ...firstPending, id: { ...firstPending.id, position: 4 } };
+        await store.commit({ ...owner, expectedRevision: 1, checkpoint: {
+            ...saved, revision: 2, position: 4, pendingOutputs: [later]
+        } });
+        await store.evidence({ ...first, position: 4, outputId: laterId, event: {
+            ...event, processorOutput: { ...event.processorOutput, outputId: laterId }
+        } });
+        const { kvs: [proof] } = await call('/v3/kv/range', {
+            key: Buffer.from(`${producer.evidencePrefix}/${laterId}`).toString('base64')
+        });
+        assert.equal(Object.hasOwn(JSON.parse(Buffer.from(proof.value, 'base64')), 'bootstrapStart'), false);
+    });
+
     it('refreshes an immutable output at the successor generation and fences the prior owner', async function() {
         const {call} = memoryEtcd();
         const store = await storeWithPending(call);

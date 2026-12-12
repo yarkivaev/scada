@@ -20,12 +20,12 @@ function sameValue(key, row) { return { key: encode(key), target: 'VALUE', resul
 function stale() { return processingError('STALE_OWNERSHIP', 'Worker checkpoint ownership is no longer current'); }
 function conflict() { return processingError('CHECKPOINT_CONFLICT', 'Worker checkpoint revision conflicts with durable state'); }
 async function view(call, keys, withProducer = false) {
-    const addressesToRead = [keys.owner, keys.generation, keys.checkpoint, ...(withProducer && keys.producer ? [keys.producer] : []), ...(keys.evidence ? [keys.evidence] : [])];
+    const addressesToRead = [keys.owner, keys.generation, keys.checkpoint, ...(withProducer && keys.producer ? [keys.producer] : []), ...(keys.evidence ? [keys.evidence, keys.evidenceStart] : [])];
     const result = await call('/v3/kv/txn', { compare: [], success: addressesToRead.map(range), failure: [] });
     if (result.succeeded !== true || result.responses?.length !== addressesToRead.length
         || result.responses.some(row => { return !row.response_range; })) { throw new Error('Invalid etcd worker checkpoint view'); }
-    const [owner, generation, checkpoint, producer, proof] = result.responses.map(row => { return row.response_range.kvs?.[0]; });
-    return { owner, generation, checkpoint, producer, proof };
+    const [owner, generation, checkpoint, producer, proof, evidenceStart] = result.responses.map(row => { return row.response_range.kvs?.[0]; });
+    return { owner, generation, checkpoint, producer, proof, evidenceStart };
 }
 
 async function compareWrite(call, compare, success) {
@@ -42,6 +42,12 @@ function witnessAdvance(keys, rows, prior, generation) {
     return put(keys.producer, { revision: generation, checkpoint: { generation } });
 }
 
+function initialCheckpoint(keys, checkpoint) {
+    return keys.evidenceStart
+        ? [[keys.checkpoint, { revision: 0, checkpoint }], [keys.evidenceStart, null]]
+        : [[keys.checkpoint, { revision: 0, checkpoint }]];
+}
+
 function nextClaim(keys, rows, identity) {
     const previous = decode(rows.generation);
     const prior = assignmentGeneration(keys, previous, identity.generation);
@@ -54,8 +60,10 @@ function nextClaim(keys, rows, identity) {
         success.push(witnessAdvance(keys, rows, prior, identity.generation));
     }
     if (!rows.checkpoint) {
-        compare.push(version(keys.checkpoint, rows.checkpoint));
-        success.push(put(keys.checkpoint, { revision: 0, checkpoint: identity.checkpoint }));
+        for (const [key, value] of initialCheckpoint(keys, identity.checkpoint)) {
+            compare.push(version(key));
+            success.push(put(key, value));
+        }
     }
     return { compare, success, current };
 }
@@ -129,15 +137,26 @@ async function commit(call, keys, identity) {
     return await verifyCommitRace(call, keys, identity, owner, receipt);
 }
 
+function writeProof(call, keys, rows, identity, { proof, first }) {
+    const compare = [sameValue(keys.owner, rows.owner), version(keys.checkpoint, rows.checkpoint),
+        version(keys.producer, rows.producer), version(keys.evidence, rows.proof)];
+    const writes = [put(keys.evidence, proof)];
+    if (first) {
+        compare.push(version(keys.evidenceStart, rows.evidenceStart));
+        writes.push(put(keys.evidenceStart, identity.outputId));
+    }
+    return compareWrite(call, compare, writes);
+}
+
 async function certify(call, keys, identity, buildEvidence) {
     if (!keys.evidence) { throw processingError('BAD_REQUEST', 'No processing evidence scope is configured'); }
     const rows = await view(call, keys, true);
     const owner = active(keys, rows, identity);
+    const first = Boolean(rows.evidenceStart) && decode(rows.evidenceStart) === null;
     const proof = buildEvidence({ identity, witness: decode(rows.producer), stored: decode(rows.checkpoint)?.checkpoint,
-        prior: decode(rows.proof), producerTargetId: keys.producerTargetId });
-    const compare = [sameValue(keys.owner, rows.owner), version(keys.checkpoint, rows.checkpoint),
-        version(keys.producer, rows.producer), version(keys.evidence, rows.proof)];
-    if (await compareWrite(call, compare, [put(keys.evidence, proof)])) { return { certified: true }; }
+        prior: decode(rows.proof), producerTargetId: keys.producerTargetId,
+        first: rows.evidenceStart ? first : undefined });
+    if (await writeProof(call, keys, rows, identity, { proof, first })) { return { certified: true }; }
     const next = await view(call, keys, true);
     if (active(keys, next, identity).epoch !== owner.epoch || next.producer?.mod_revision !== rows.producer.mod_revision) { throw stale(); }
     if (jsonDigest(decode(next.proof)) !== jsonDigest(proof)) { throw conflict(); }
