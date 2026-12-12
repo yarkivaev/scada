@@ -55,9 +55,10 @@ private[processing] object AmqpClassifierInput:
       })
     yield (channel, pending, failed)
 
-    Stream.resource(session).flatMap: (channel, pending, failed) =>
+    Stream.resource(session).flatMap { state =>
+      val (channel, pending, failed) = state
       val receive = IO.race(failed.get, pending.take).flatMap:
         case Left(error) => IO.raiseError[Delivery](error)
         case Right(delivery) => IO.pure(delivery)
       Stream.repeatEval(receive).flatMap(delivery => next(channel, delivery, aliases))
-    .handleErrorWith(_ => Stream.sleep_[IO](1.second)).repeat
+    }.handleErrorWith(_ => Stream.sleep_[IO](1.second)).repeat
