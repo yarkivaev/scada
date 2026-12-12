@@ -61,6 +61,16 @@ final case class RabbitMqConfig(
     destinations: StompDestinations
 )
 
+/** A durable input queue assigned to a calculation, on its collector's broker. */
+final case class ClassifierInput(
+    machine: MachineId,
+    address: StompAddress,
+    vhost: String,
+    queue: String,
+    credentials: StompCredentials,
+    tls: Boolean
+)
+
 /** Internal checkpoint API exposed by supervisor-sink. */
 final case class CheckpointApiConfig(baseUrl: String, token: Option[String], timeoutSeconds: Int)
 
@@ -129,6 +139,7 @@ final case class AppConfig(
     leaseUrl: Option[String] = None,
     writerRole: Option[String] = None,
     leaseHeld: Boolean = true,
-    brokerSegmentDestination: Option[String] = None
+    brokerSegmentDestination: Option[String] = None,
+    classifierInputs: List[ClassifierInput] = Nil
 ):
   def streamProcessorCommandDestination: Option[String] = brokerSegmentDestination

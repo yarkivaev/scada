@@ -7,6 +7,7 @@ etcd_container=
 checkpoint_control_container=
 postgres_container=
 rabbitmq_container=
+second_input_broker=
 rabbitmq_plugins=
 cleanup() {
     status=$?
@@ -15,7 +16,7 @@ cleanup() {
     fi
     if [ -n "$rabbitmq_container" ]; then docker rm -f "$rabbitmq_container" >/dev/null || true; fi
     if [ -n "$rabbitmq_plugins" ]; then rm -f "$rabbitmq_plugins"; fi
-    for container in "$postgres_container" "$checkpoint_control_container" "$etcd_container"; do
+    for container in "$second_input_broker" "$postgres_container" "$checkpoint_control_container" "$etcd_container"; do
         if [ -n "$container" ]; then docker rm -f "$container" >/dev/null || true; fi
     done
 }
@@ -100,6 +101,13 @@ export PGUSER PGPASSWORD SCADA_STREAM_WORKER_TEST_JDBC
 cd stream-processing
 ./resolve-dependencies.sh
 sbt test assembly
+second_input_broker=$(docker create -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 127.0.0.1::15672 \
+    -e "RABBITMQ_DEFAULT_USER=$SCADA_HISTORY_TEST_STOMP_LOGIN" \
+    -e "RABBITMQ_DEFAULT_PASS=$SCADA_HISTORY_TEST_STOMP_PASSCODE" rabbitmq:3.13-management-alpine)
+docker cp "$rabbitmq_plugins" "$second_input_broker:/etc/rabbitmq/enabled_plugins"
+docker start "$second_input_broker" >/dev/null
+wait_for docker exec --user rabbitmq "$second_input_broker" rabbitmq-diagnostics -q check_port_connectivity
+EDGE_CHECKPOINT_TEST_SECOND_BROKER="$second_input_broker" \
 EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT="$management_port" \
     EDGE_CHECKPOINT_TEST_RABBIT_CONTAINER="$rabbitmq_container" \
     EDGE_CHECKPOINT_TEST_STATE_CONTAINER="$etcd_container" \

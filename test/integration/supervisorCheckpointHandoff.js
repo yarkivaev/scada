@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -110,8 +111,8 @@ async function stopProcess(child, signal) {
     }
 }
 
-async function send(channel, id, time, value) {
-    channel.sendToQueue(input, Buffer.from(JSON.stringify({ eventId: id, ts: time, value })),
+async function send(channel, id, time, value, queue = input) {
+    channel.sendToQueue(queue, Buffer.from(JSON.stringify({ eventId: id, ts: time, value })),
         { persistent: true, messageId: id, headers: { 'scada-route': route } });
     await channel.waitForConfirms();
 }
@@ -212,6 +213,110 @@ async function applyPublished(row, writer, position, segmentId) {
     const receipt = await authority.commit(command, { writer });
     assert.deepEqual(await authority.commit(command, { writer }), receipt);
     return receipt.segmentIds[0];
+}
+
+async function holdAcks(port) {
+    const sockets = new Set();
+    const acknowledgements = [];
+    const server = createServer(client => {
+        const upstream = createConnection({ host: '127.0.0.1', port: Number(port) });
+        sockets.add(client);
+        sockets.add(upstream);
+        client.on('close', () => { sockets.delete(client); upstream.destroy(); });
+        upstream.on('close', () => { sockets.delete(upstream); client.destroy(); });
+        client.on('error', () => { upstream.destroy(); });
+        upstream.on('error', () => { client.destroy(); });
+        upstream.pipe(client);
+        let buffered = Buffer.alloc(0);
+        client.on('data', bytes => {
+            buffered = Buffer.concat([buffered, bytes]);
+            for (let end = buffered.indexOf(0); end !== -1; end = buffered.indexOf(0)) {
+                const frame = buffered.subarray(0, end + 1);
+                buffered = buffered.subarray(end + 1);
+                if (/^\s*ACK(?:\r?\n)/u.test(frame.toString())) { acknowledgements.push(frame); }
+                else { upstream.write(frame); }
+            }
+        });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return { port: server.address().port, acknowledgements,
+        async close() {
+            for (const socket of sockets) { socket.destroy(); }
+            await new Promise(done => { server.close(done); });
+        } };
+}
+
+async function assignedHandoff(configFile, gateway, firstBroker) {
+    const secondContainer = process.env.EDGE_CHECKPOINT_TEST_SECOND_BROKER;
+    assert.match(secondContainer ?? '', /^[a-f0-9]{64}$/u);
+    const [amqpPort, secondStomp, secondManagement] = await Promise.all([
+        fixturePort(secondContainer, 5672), fixturePort(secondContainer, 61613), fixturePort(secondContainer, 15672)
+    ]);
+    const queueA = 'scada.checkpoint-direct.site-a';
+    const queueB = 'scada.checkpoint-direct.site-b';
+    const secondUrl = new URL(addresses.href);
+    secondUrl.port = amqpPort;
+    const remote = await amqp.connect(secondUrl.href);
+    const [one, two] = await Promise.all([firstBroker.createConfirmChannel(), remote.createConfirmChannel()]);
+    const [proxyA, proxyB] = await Promise.all([holdAcks(infrastructure.stompPort), holdAcks(secondStomp)]);
+    let initial;
+    let successor;
+    async function configure(portA, portB) {
+        const config = classifierConfig();
+        config['classifier-inputs'] = [[portA, queueA], [portB, queueB]].map(([port, queue]) => {
+            return { machine, address: { host: '127.0.0.1', port: Number(port) }, vhost: '/', queue, tls: false,
+                credentials: { login: username, passcode: password } };
+        });
+        await writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
+    }
+    const aId = 'collector-a-before-ack';
+    const bId = 'collector-b-before-ack';
+    async function stats(port, queue) {
+        const auth = Buffer.from(`${username}:${password}`).toString('base64');
+        const result = await fetch(`http://127.0.0.1:${port}/api/queues/%2F/${queue}`, {
+            headers: { Authorization: `Basic ${auth}` }, signal: AbortSignal.timeout(2000)
+        });
+        assert.ok(result.ok);
+        return result.json();
+    }
+    async function snapshot() {
+        return Promise.all([stats(infrastructure.managementPort, queueA), stats(secondManagement, queueB)]);
+    }
+    try {
+        await Promise.all([one.assertQueue(queueA, { durable: true }), two.assertQueue(queueB, { durable: true })]);
+        await configure(proxyA.port, proxyB.port);
+        await appoint(gateway, 5);
+        initial = await startWorker(configFile, 5, gateway);
+        await until(async () => { return (await snapshot()).every(row => { return row.consumers === 1; }); },
+            'The first direct owner did not subscribe to both collector brokers');
+        await Promise.all([send(one, aId, start + 6000, 42, queueA), send(two, bId, start + 7000, 43, queueB)]);
+        await until(() => { return proxyA.acknowledgements.length === 1 && proxyB.acknowledgements.length === 1; },
+            'The classifier did not reach ACK for both assigned inputs');
+        const committed = await checkpointRecord(checkpointPaths.checkpoint);
+        assert.ok([aId, bId].every(id => { return committed.checkpoint.state.recentEvents.includes(id); }));
+        assert.ok((await snapshot()).every(row => { return row.messages_unacknowledged === 1; }));
+        await stopProcess(initial, 'SIGKILL');
+        await until(async () => { return (await snapshot()).every(row => { return row.messages_ready === 1 && row.consumers === 0; }); },
+            'An unacknowledged observation failed to return to its original broker');
+        assert.deepEqual(await checkpointRecord(checkpointPaths.checkpoint), committed);
+        await configure(infrastructure.stompPort, secondStomp);
+        await appoint(gateway, 6);
+        successor = await startWorker(configFile, 6, gateway);
+        await until(async () => { return (await snapshot()).every(row => {
+            return row.messages_ready === 0 && row.messages_unacknowledged === 0 && row.message_stats?.ack >= 1;
+        }); },
+        'The new owner failed to ACK replay from both of the same durable queues');
+        const afterReplay = await checkpointRecord(checkpointPaths.checkpoint);
+        for (const id of [aId, bId]) {
+            assert.equal(afterReplay.checkpoint.state.recentEvents.filter(event => { return event === id; }).length, 1);
+        }
+        process.stdout.write('Direct worker handoff recovered both original broker queues after losing ACKs for a durable checkpoint\n');
+    } finally {
+        await Promise.allSettled([stopProcess(initial, 'SIGKILL'), stopProcess(successor, 'SIGKILL')]);
+        await Promise.allSettled([proxyA.close(), proxyB.close(), one.close(), two.close()]);
+        await remote.close();
+    }
 }
 
 const scratch = await mkdtemp(join(tmpdir(), 'supervisor-handoff-'));
@@ -316,6 +421,9 @@ try {
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
     assert.deepEqual((await authority.readReceipt(phaseTarget, annotation.commandId)).result, annotationReceipt);
     process.stdout.write('Pinned worker recovered an acknowledged phase and RabbitMQ backlog after a hard restart of the edge services\n');
+    await stopProcess(restarted, 'SIGKILL');
+    await until(async () => { return !(await workerOwner()); }, 'Prior worker lease did not expire', 225);
+    await assignedHandoff(config, recoveredGateway, broker);
 } finally {
     await Promise.all([first, second, restarted, gatewayProcess].map(child => { return stopProcess(child, 'SIGKILL'); }));
     if (writer) { await store.release(writer); }

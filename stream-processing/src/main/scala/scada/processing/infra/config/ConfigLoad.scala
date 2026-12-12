@@ -29,11 +29,16 @@ final class ConfigLoad(
     val role = writerRole(raw)
     val held = env.contains("SUPERVISOR_LEASE_URL") || !env.contains("SUPERVISOR_LEASE_URL_HELD")
     val brokerOutput = StreamProcessorEnvironment.commandDestination(env)
+    val declaredMachines = machines(raw)
+    val inputs = classifierInputs(raw, declaredMachines.map(_.id).toSet)
+    val activeMachines = classifyGroup(declaredMachines)
+    require(inputs.isEmpty || activeMachines.forall(machine => inputs.exists(_.machine == machine.id)),
+      "Every active calculation requires a declared input queue")
     require(brokerOutput.isDefined || !historyOn || epoch.exists(_ >= 1L), "Local history requires a positive writer epoch")
     require(!historyOn || lease.exists(_.nonEmpty), "Local history requires a lease url")
     val loaded = AppConfig(
       connectivity(raw),
-      classifyGroup(machines(raw)),
+      activeMachines,
       routing(raw.getConfig("routing")),
       seeding(raw),
       health(raw),
@@ -43,10 +48,31 @@ final class ConfigLoad(
       lease,
       role,
       held,
-      brokerOutput
+      brokerOutput,
+      inputs
     )
     profile.validate(raw, loaded)
     loaded
+
+  private def classifierInputs(raw: Config, machines: Set[MachineId]): List[ClassifierInput] =
+    if !raw.hasPath("classifier-inputs") then Nil
+    else
+      val inputs = raw.getConfigList("classifier-inputs").asScala.toList.map: source =>
+        val machine = MachineId(source.getString("machine"))
+        val host = source.getString("address.host")
+        val port = source.getInt("address.port")
+        val vhost = source.getString("vhost")
+        val queue = source.getString("queue")
+        val login = source.getString("credentials.login")
+        val passcode = source.getString("credentials.passcode")
+        require(machines(machine) && host.nonEmpty && port >= 1 && port <= 65535
+          && vhost.nonEmpty && queue.matches("[^\\s/]+") && login.nonEmpty && passcode.nonEmpty,
+          "Invalid assigned classifier input")
+        ClassifierInput(machine, StompAddress(host, port), vhost, queue, StompCredentials(login, passcode),
+          !source.hasPath("tls") || source.getBoolean("tls"))
+      val unique = inputs.map(source => (source.machine, source.address, source.vhost, source.queue)).distinct
+      require(inputs.nonEmpty && unique.size == inputs.size, "Classifier input queues must be nonempty and unique")
+      inputs
 
   private def writerEpoch(raw: Config): Option[Long] =
     val configured = if raw.hasPath("history.writer-epoch") then Some(raw.getLong("history.writer-epoch")) else None

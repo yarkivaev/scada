@@ -13,7 +13,7 @@ import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoi
 import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
-import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompSegments, StompSender}
+import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompLink, StompSegments, StompSender}
 import scala.collection.immutable.SortedMap
 import scala.concurrent.duration.*
 
@@ -38,7 +38,10 @@ final class ProcessingApplication(profile: RuntimeProfile):
       val outputEnabled = config.connectivity.rabbitmq.destinations.segments.isDefined
       IO.raiseWhen(outputEnabled && config.streamProcessorCommandDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
         IllegalArgumentException("A timeline sink checkpoint API is required when segment output is enabled")
-      ) *> IO(StreamProcessorCheckpointOptions.forBroker(config, env)).map(config -> _)
+      ) *> IO(StreamProcessorCheckpointOptions.forBroker(config, env)).flatMap: checkpoint =>
+        IO.raiseWhen(config.classifierInputs.nonEmpty && checkpoint.isEmpty)(
+          IllegalArgumentException("Assigned classifier inputs require a fenced broker checkpoint")
+        ).as(config -> checkpoint)
 
   private def certifyPublication(checkpoint: Option[EdgeCheckpointConfig]): (Option[OutputId], String, Json) => IO[Unit] =
     checkpoint match
@@ -69,7 +72,17 @@ final class ProcessingApplication(profile: RuntimeProfile):
             val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
             profile.live(config, machine, aliases, segments, None, None, Some(scope), database).getOrElse:
               val queue = s"scada.classify.${machine.id.raw}"
-              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
+              val assignedInputs = config.classifierInputs.filter(_.machine == machine.id)
+              val input = if assignedInputs.isEmpty then ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
+                else
+                  val perInput = math.max(1, prefetch / assignedInputs.size)
+                  val streams = assignedInputs.map: source =>
+                    val address = source.address
+                    val credentials = source.credentials
+                    val connection = StompConnection.open(address.host, address.port, source.vhost,
+                      credentials.login, credentials.passcode, source.tls)
+                    ClassifyQueue(connection.map(value => value: StompLink), source.queue, aliases).subscribeDurable(perInput)
+                  Stream.emits(streams).covary[IO].parJoin(streams.size)
               val ports = ClassifyPorts(_ => IO.unit, (rows, _) => {
                 val messages = rows.map: row =>
                   val envelope = row.hcursor.get[String]("type").toOption
