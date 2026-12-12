@@ -402,8 +402,8 @@ object ClassifyStreams:
     val next = cursors.streams.flatMap(cursor => tapeStart(state, cursor.id).map(_ -> cursor.id))
       .filter(_._1 > time).minOption
     next.exists: (start, id) =>
-      state.prefixes.exists(_.contains(id)) && cursors.streams.exists(left =>
-        left.position < time && time - left.position <= maxGap && start - left.position <= 2 * maxGap)
+      state.prefixes.exists(_.contains(id)) && (start - time <= maxGap || cursors.streams.exists(left =>
+        left.position < time && start - left.position <= 2 * maxGap))
 
   private[runtime] def sealedAt(state: StreamState, time: Long): Boolean =
     covering(state, time).fold(

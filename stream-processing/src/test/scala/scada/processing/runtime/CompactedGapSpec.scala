@@ -26,6 +26,9 @@ final class CompactedGapSpec extends CatsEffectSuite:
     assert(lateTimes.forall(time => !ClassifyStreams.sealedAt(state.copy(prefixes = None), time)))
     assert(!ClassifyStreams.sealedAt(state, 4350332L))
     assert(!ClassifyStreams.sealedAt(state, 5000L))
+    val beyondLeft = state.copy(pool = HistoryPool(cursors.copy(streams = Vector(Cursor(1, 2000L, 2000L), nextCursor)), Map.empty))
+    assert(ClassifyStreams.sealedAt(beyondLeft, 99355L))
+    assert(!ClassifyStreams.sealedAt(beyondLeft, 30000L))
 
   test("a compacted gap preserves the later on phase and acknowledges only after the history handoff"):
     val machine = MachineConfig(MachineId("fixture-furnace"),
