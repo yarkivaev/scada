@@ -9,12 +9,13 @@ const token = process.env.SCADA_EDGE_CHECKPOINT_TEST_TOKEN;
 const targetId = process.env.SCADA_EDGE_CHECKPOINT_TEST_TARGET;
 const controlCall = controlClient({ endpoints: [process.env.EDGE_CHECKPOINT_CONTROL_TEST_URL] });
 const stateCall = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
-const assignmentKey = Buffer.from('/fixture/checkpoint/assignment').toString('base64');
+const root = process.env.EDGE_CHECKPOINT_TEST_SCENARIO === 'stream' ? '/fixture/jvm-stream' : '/fixture/checkpoint';
+const assignmentKey = Buffer.from(`${root}/assignment`).toString('base64');
 const workerTask = { machineId: 'fixture-furnace', source: 'amqp-classify', runId: 'live' };
 
-const store = await openEdgeWorkerCheckpoint({ controlCall, stateCall, controlKey: '/fixture/checkpoint/control',
-    prefix: '/fixture/checkpoint/state', producer: { targetId, task: workerTask, producerTargetId: 'fixture/producer',
-        evidencePrefix: '/fixture/checkpoint/outputs' },
+const store = await openEdgeWorkerCheckpoint({ controlCall, stateCall, controlKey: `${root}/control`,
+    prefix: `${root}/state`, producer: { targetId, task: workerTask, producerTargetId: 'fixture/producer',
+        evidencePrefix: `${root}/outputs` },
     async assigned(identity) {
         const { kvs } = await controlCall('/v3/kv/range', { key: assignmentKey });
         const owner = kvs?.[0] ? JSON.parse(Buffer.from(kvs[0].value, 'base64').toString()) : null;

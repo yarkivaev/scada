@@ -69,10 +69,26 @@ final class ConfigLoad(
           && vhost.nonEmpty && queue.matches("[^\\s/]+") && login.nonEmpty && passcode.nonEmpty,
           "Invalid assigned classifier input")
         ClassifierInput(machine, host, port, vhost, queue, login, passcode,
-          !source.hasPath("tls") || source.getBoolean("tls"))
+          !source.hasPath("tls") || source.getBoolean("tls"), classifierStream(source))
       val unique = inputs.map(source => (source.machine, source.host, source.port, source.vhost, source.queue)).distinct
       require(inputs.nonEmpty && unique.size == inputs.size, "Classifier input queues must be nonempty and unique")
+      inputs.groupBy(_.machine).values.foreach: assigned =>
+        val streams = assigned.flatMap(_.stream)
+        require(streams.isEmpty || streams.size == assigned.size &&
+          streams.map(_.sourceId).distinct.size == streams.size && streams.exists(_.decisionDestination.isEmpty),
+          "An assigned stream set requires unique sources and at least one observation stream")
       inputs
+
+  private def classifierStream(input: Config): Option[ClassifierStream] =
+    Option.when(input.hasPath("stream")) {
+      val source = input.getConfig("stream")
+      val id = source.getString("source-id")
+      val incarnation = source.getString("incarnation")
+      val destination = Option.when(source.hasPath("decision-destination"))(source.getString("decision-destination"))
+      require(id.matches("[A-Za-z0-9._:/-]{1,160}") && incarnation.matches("[A-Za-z0-9._-]{1,160}") &&
+        destination.forall(_.matches("/amq/queue/[^\\s/]+")), "Invalid assigned classifier stream")
+      ClassifierStream(id, incarnation, destination)
+    }
 
   private def writerEpoch(raw: Config): Option[Long] =
     val configured = if raw.hasPath("history.writer-epoch") then Some(raw.getLong("history.writer-epoch")) else None

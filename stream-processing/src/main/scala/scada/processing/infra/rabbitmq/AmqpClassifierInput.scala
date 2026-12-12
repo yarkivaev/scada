@@ -2,15 +2,15 @@ package scada.processing.infra.rabbitmq
 
 import cats.effect.{Deferred, IO, Resource}
 import cats.effect.std.{Dispatcher, Queue}
-import cats.syntax.all.*
 import com.rabbitmq.client.{CancelCallback, Channel, Connection, ConnectionFactory, DeliverCallback, Delivery}
 import fs2.Stream
 import io.yarkivaev.temporal.Observation
 import java.nio.charset.StandardCharsets
+import io.circe.parser.parse
 import javax.net.ssl.SSLContext
 import scala.concurrent.duration.*
-import scada.processing.infra.ClassifierObservation
-import scada.processing.infra.config.{AliasMapping, ClassifierInput}
+import scada.processing.infra.{ClassifierObservation, ClassifierStreamAnchor, ClassifierStreamRecord, StreamDecision}
+import scada.processing.infra.config.{AliasMapping, ClassifierInput, ClassifierStream}
 
 private[processing] object AmqpClassifierInput:
   private def open(input: ClassifierInput): Resource[IO, Connection] =
@@ -28,17 +28,25 @@ private[processing] object AmqpClassifierInput:
       factory.newConnection()
     })(connection => IO.blocking(connection.abort()).attempt.void)
 
-  private def next(channel: Channel, delivery: Delivery, aliases: List[AliasMapping]): Stream[IO, (Observation, IO[Unit])] =
+  private def observation(delivery: Delivery, aliases: List[AliasMapping], body: String, eventId: Option[String]): Option[Observation] =
     val headers = Option(delivery.getProperties.getHeaders)
     val route = headers.flatMap(values => Option(values.get("scada-route"))).fold(delivery.getEnvelope.getRoutingKey)(_.toString)
-    val tag = delivery.getEnvelope.getDeliveryTag
-    val body = new String(delivery.getBody, StandardCharsets.UTF_8)
-    ClassifierObservation.decode(route, body, aliases, Option(delivery.getProperties.getMessageId)) match
-      case Some(point) => Stream.emit(point -> IO.blocking(channel.basicAck(tag, false)))
-      case None => Stream.exec(IO.blocking(channel.basicReject(tag, false)))
+    ClassifierObservation.decode(route, body, aliases, eventId)
+
+  private def ack(channel: Channel, delivery: Delivery): IO[Unit] =
+    IO.blocking(channel.basicAck(delivery.getEnvelope.getDeliveryTag, false))
+
+  private def text(delivery: Delivery): String = new String(delivery.getBody, StandardCharsets.UTF_8)
 
   /** Deliver only observations and an ACK bound to the broker channel that delivered each one. */
   def stream(input: ClassifierInput, aliases: List[AliasMapping], prefetch: Int): Stream[IO, (Observation, IO[Unit])] =
+    deliveries(input, prefetch, None).flatMap { (channel, delivery) =>
+      observation(delivery, aliases, text(delivery), Option(delivery.getProperties.getMessageId)) match
+        case Some(point) => Stream.emit(point -> ack(channel, delivery))
+        case None => Stream.exec(IO.blocking(channel.basicReject(delivery.getEnvelope.getDeliveryTag, false)))
+    }.handleErrorWith(_ => Stream.sleep_[IO](1.second)).repeat
+
+  private def deliveries(input: ClassifierInput, prefetch: Int, offset: Option[Object]): Stream[IO, (Channel, Delivery)] =
     val session = for
       dispatcher <- Dispatcher.sequential[IO]
       pending <- Resource.eval(Queue.bounded[IO, Delivery](prefetch))
@@ -51,7 +59,9 @@ private[processing] object AmqpClassifierInput:
           dispatcher.unsafeRunAndForget(failed.complete(IllegalStateException("AMQP classifier input was cancelled")).void)
         channel.addShutdownListener(error => dispatcher.unsafeRunAndForget(failed.complete(error).void))
         channel.basicQos(prefetch)
-        channel.basicConsume(input.queue, false, deliver, cancelled)
+        offset match
+          case Some(value) => channel.basicConsume(input.queue, false, java.util.Map.of("x-stream-offset", value), deliver, cancelled)
+          case None => channel.basicConsume(input.queue, false, deliver, cancelled)
       })
     yield (channel, pending, failed)
 
@@ -60,5 +70,52 @@ private[processing] object AmqpClassifierInput:
       val receive = IO.race(failed.get, pending.take).flatMap:
         case Left(error) => IO.raiseError[Delivery](error)
         case Right(delivery) => IO.pure(delivery)
-      Stream.repeatEval(receive).flatMap(delivery => next(channel, delivery, aliases))
-    }.handleErrorWith(_ => Stream.sleep_[IO](1.second)).repeat
+      Stream.repeatEval(receive).map(channel -> _)
+    }
+
+  private def position(delivery: Delivery, descriptor: ClassifierStream): (Long, ClassifierStreamAnchor) =
+    val offset = Option(delivery.getProperties.getHeaders).flatMap(headers => Option(headers.get("x-stream-offset"))) match
+      case Some(value: java.lang.Long) if value >= 0L => value.longValue()
+      case _ => throw IllegalStateException("Expected broker offset on an unfiltered RabbitMQ Stream")
+    val eventId = Option(delivery.getProperties.getMessageId).filter(_.nonEmpty)
+      .getOrElse(throw IllegalStateException("Missing AMQP message ID on a RabbitMQ Stream"))
+    offset -> ClassifierStreamAnchor(descriptor.incarnation, offset.toString, eventId)
+
+  private def record(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping],
+      delivery: Delivery, eventId: String): Either[StreamDecision, Observation] =
+    val body = text(delivery)
+    descriptor.decisionDestination match
+      case Some(destination) =>
+        val decision = parse(body).fold(error => throw error, identity)
+        require(decision.hcursor.get[String]("eventId").contains(eventId) &&
+          decision.hcursor.get[String]("machine").contains(input.machine.raw), "Invalid operator decision stream delivery")
+        Left(StreamDecision(destination, decision))
+      case None =>
+        val point = observation(delivery, aliases, body, Some(eventId)).filter(_.eventId == eventId)
+          .getOrElse(throw IllegalStateException("Invalid observation stream delivery"))
+        Right(point)
+
+  /** A Stream is replayed from its last applied event, inclusive, so retention/recreation cannot silently skip data. */
+  def replay(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping],
+      prefetch: Int, after: Option[ClassifierStreamAnchor]): Stream[IO, ClassifierStreamRecord] =
+    Stream.eval(IO {
+      require(after.forall(_.incarnation == descriptor.incarnation), "RabbitMQ Stream incarnation changed")
+      val start: Object = after.fold[Object]("first")(anchor => java.lang.Long.valueOf(anchor.offset))
+      start
+    }).flatMap { start =>
+      // Allocate the order guard for each subscription, including restarts.
+      Stream.eval(cats.effect.Ref.of[IO, Option[Long]](None)).flatMap { previous =>
+        deliveries(input, prefetch, Some(start)).evalMapFilter { (channel, delivery) =>
+          IO(position(delivery, descriptor)).flatMap { (offset, anchor) =>
+            previous.getAndSet(Some(offset)).flatMap {
+              case None if after.exists(_ != anchor) || after.isEmpty && offset != 0L =>
+                IO.raiseError(IllegalStateException("The saved RabbitMQ Stream anchor is unavailable"))
+              case None if after.nonEmpty => ack(channel, delivery).as(Option.empty[ClassifierStreamRecord])
+              case Some(last) if offset <= last => IO.raiseError(IllegalStateException("RabbitMQ Stream offsets are not ordered"))
+              case _ => IO(Some(ClassifierStreamRecord(descriptor.sourceId, anchor,
+                record(input, descriptor, aliases, delivery, anchor.eventId), ack(channel, delivery))))
+            }
+          }
+        }
+      }
+    }

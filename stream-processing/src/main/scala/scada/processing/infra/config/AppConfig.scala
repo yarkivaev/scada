@@ -61,7 +61,9 @@ final case class RabbitMqConfig(
     destinations: StompDestinations
 )
 
-/** A durable input queue assigned to a calculation, on its collector's broker. */
+final case class ClassifierStream(sourceId: String, incarnation: String, decisionDestination: Option[String])
+
+/** A durable input assigned to a calculation, on its broker of origin. */
 final case class ClassifierInput(
     machine: MachineId,
     host: String,
@@ -70,7 +72,8 @@ final case class ClassifierInput(
     queue: String,
     login: String,
     passcode: String,
-    tls: Boolean
+    tls: Boolean,
+    stream: Option[ClassifierStream] = None
 )
 
 /** Internal checkpoint API exposed by supervisor-sink. */

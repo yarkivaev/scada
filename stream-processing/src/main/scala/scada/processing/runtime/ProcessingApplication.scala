@@ -11,10 +11,10 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scada.processing.core.{Decision, MachineConfig, MachineId, Segments as CoreSegments, ReadingWorker}
 import scada.processing.infra.rabbitmq.AmqpClassifierInput
 import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, EdgeCheckpointConfig, EdgeCheckpointStore, SupervisorSinkCheckpoint}
-import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
+import scada.processing.infra.config.{AliasMapping, AppConfig, ClassifierInput, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
-import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompSegments, StompSender}
+import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompFrame, StompSegments, StompSender}
 import scala.collection.immutable.SortedMap
 import scala.concurrent.duration.*
 
@@ -87,10 +87,18 @@ final class ProcessingApplication(profile: RuntimeProfile):
               }, outputScope = Some(scope), coalescePending = checkpoint.isDefined, defer = observations =>
                 database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations, predeclared = checkpoint.isDefined))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
-                  Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))
+                  Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"),
+                decide = (destination, body, owner) => IO.randomUUID.flatMap { receipt =>
+                  val identified = body.mapObject(_.add("streamGeneration", Json.fromLong(owner)))
+                  val frame = StompFrame.send(destination, "", identified.noSpaces)
+                  sender.send(frame.copy(headers = frame.headers.updated("receipt", receipt.toString)))
+                })
               checkpoint match
                 case Some(edge) => Stream.resource(ClassifyStreams.openEdge(machine, ports, edge)).flatMap: (classifier, renewal) =>
-                  (Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)).concurrently(renewal)
+                  val processing = if assignedInputs.exists(_.stream.nonEmpty) then
+                    consumeAssignedStreams(classifier, assignedInputs, aliases, prefetch)
+                  else classifier.consumeBroker(input, prefetch)
+                  (Stream.exec(classifier.flush) ++ processing).concurrently(renewal)
                 case None =>
                   val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database,
                     upgradeBrokerCheckpoint = true, repairSealedHistory = true)
@@ -109,6 +117,20 @@ final class ProcessingApplication(profile: RuntimeProfile):
         else
           val decisions = checkpoint.fold(decisionStream(config, segments, owners, resilient = true))(_ => Stream.empty.covary[IO])
           Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisions).compile.drain
+
+  private def consumeAssignedStreams(classifier: ClassifyStreams, inputs: List[ClassifierInput],
+      aliases: List[AliasMapping], prefetch: Int): Stream[IO, Unit] =
+    val assigned = inputs.flatMap(input => input.stream.map(input -> _))
+    Stream.eval(classifier.streamAnchors).flatMap { anchors =>
+      val incarnations = assigned.map((_, stream) => stream.sourceId -> stream.incarnation).toMap
+      val checked = Stream.exec(IO.raiseUnless(anchors.forall((id, anchor) => incarnations.get(id).contains(anchor.incarnation)))(
+        IllegalStateException("Assigned RabbitMQ Streams differ from the checkpointed sources")))
+      val credit = math.max(1, prefetch / assigned.size)
+      val logs = assigned.map { (input, stream) =>
+        AmqpClassifierInput.replay(input, stream, aliases, credit, anchors.get(stream.sourceId))
+      }
+      checked ++ classifier.consumeStreams(Stream.emits(logs).covary[IO].parJoin(logs.size), prefetch)
+    }
 
   private def legacyLive(config: AppConfig): IO[Unit] =
     Logger[IO].info(s"supervisor starting: machines=${config.machines.size} stomp=${config.connectivity.rabbitmq.destinations.segments.isDefined} checkpointApi=${config.connectivity.checkpointApi.isDefined}") *>
