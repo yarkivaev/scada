@@ -2,6 +2,7 @@ import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
 import segmentChanges from './segmentChanges.js';
 import segmentCommand, { commandError } from './segmentCommand.js';
 import { checkMarkupBase, independentMarkup } from './segmentMarkupEdits.js';
+import { canAdvanceStreamRecovery } from './streamRecoveryCheckpoint.js';
 
 const commitAttempts = 3;
 const auditedRefusals = new Set([
@@ -21,6 +22,9 @@ function nextCommit(command, view) {
     const { targetId, commandId, checkpoint } = command;
     if (view.dependencies.some(({ expected, position }) => { return expected !== position; })) {
         throw commandError('STALE_DEPENDENCY', 'An input target changed after the command was calculated');
+    }
+    if (!canAdvanceStreamRecovery(view.head.checkpoint, checkpoint)) {
+        throw commandError('INVALID_STREAM_RECOVERY_TRANSITION', 'The Stream recovery would discard or rewind its saved position');
     }
     const { segments, markup, segmentIds, markupFields } = segmentChanges(command, view);
     const position = view.head.revision + 1;

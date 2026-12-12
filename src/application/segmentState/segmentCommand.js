@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseStreamRecovery } from './streamRecoveryCheckpoint.js';
 
 const id = z.string().min(1).max(240);
 const position = z.number().int().nonnegative();
@@ -36,7 +37,7 @@ const command = z.strictObject({
     retire: z.array(retire).max(32).default([]),
     markup: z.array(markup).max(32).default([]),
     sourceRevisions: z.array(z.strictObject({ targetId: id, expectedRevision: position })).max(16).default([]),
-    checkpoint: z.json().optional()
+    checkpoint: z.json().transform(parseStreamRecovery).optional()
 });
 
 export function commandError(code, message) {

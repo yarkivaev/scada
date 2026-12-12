@@ -34,6 +34,42 @@ describe('segment state authority', () => {
         assert.deepEqual((await authority.readChange(targetId, 2)).segments.map(row => { return row.segmentId; }), [segmentId]);
     });
 
+    it('commits Stream recovery and catalog changes together under the same writer fence', async () => {
+        const { etcd, store, authority, writer } = await setup();
+        const checkpoint = {
+            kind: 'rabbitmq-stream-recovery-v1', generation: 1, rulesVersion: 'phase-v1',
+            warmupStart: 800, watermark: 2000,
+            sources: [
+                { sourceId: 'collector-a', incarnation: 'stream-a', replayOffset: '0', nextOffset: '10' },
+                { sourceId: 'collector-b', incarnation: 'stream-b', replayOffset: '2', nextOffset: '20' },
+                { sourceId: 'kiosk', incarnation: 'stream-kiosk', replayOffset: '0', nextOffset: '4' }
+            ]
+        };
+        const proposal = change('snapshot-1', 0, [stop], { checkpoint });
+        etcd.atCommit(() => { etcd.revoke(writer.lease); });
+        await assert.rejects(authority.commit(proposal, { writer }), { code: 'CONFLICT' });
+        assert.deepEqual(await authority.readTarget(targetId), { revision: 0, checkpoint: null });
+        assert.equal(await authority.readChange(targetId, 1), null);
+        const successor = await store.claimTarget(targetId);
+        const snapshot = { ...proposal, checkpoint: { ...checkpoint, generation: 2 } };
+        const accepted = await authority.commit(snapshot, { writer: successor });
+        assert.deepEqual(await authority.commit(snapshot, { writer: successor }), accepted);
+        assert.deepEqual(await authority.readTarget(targetId), { revision: 1, checkpoint: snapshot.checkpoint });
+        assert.equal((await authority.readChange(targetId, 1)).segments[0].segmentId, accepted.segmentIds[0]);
+
+        const backwards = { ...snapshot.checkpoint, sources: [
+            ...checkpoint.sources.slice(0, 2), { ...checkpoint.sources[2], nextOffset: '3' }
+        ] };
+        await assert.rejects(authority.commit(change('rewind', 1, [], { checkpoint: backwards }), { writer: successor }),
+            { code: 'INVALID_STREAM_RECOVERY_TRANSITION' });
+        const recreated = { ...snapshot.checkpoint, sources: [
+            ...checkpoint.sources.slice(0, 2), { ...checkpoint.sources[2], incarnation: 'new-kiosk-journal' }
+        ] };
+        await assert.rejects(authority.commit(change('recreated', 1, [], { checkpoint: recreated }), { writer: successor }),
+            { code: 'INVALID_STREAM_RECOVERY_TRANSITION' });
+        assert.deepEqual(await authority.readTarget(targetId), { revision: 1, checkpoint: snapshot.checkpoint });
+    });
+
     it('rejects a former leader if its lease is revoked during a commit', async () => {
         const { etcd, authority, writer } = await setup();
         etcd.atCommit(() => { etcd.revoke(writer.lease); });
