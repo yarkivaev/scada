@@ -111,6 +111,13 @@ describe('predeclared segment admission during a RabbitMQ publisher disconnect',
         }
         assert.equal(confirmLost, true);
         assert.deepEqual(received, expected, 'Retry the uncertain close before publishing open and refresh');
+        await until(async () => {
+            const status = await rabbit.exec(['rabbitmqctl', '-q', 'list_queues', 'name',
+                'messages_ready', 'messages_unacknowledged', '--formatter=json']);
+            assert.equal(status.exitCode, 0);
+            const queue = JSON.parse(status.output).find(({ name }) => { return name === source; });
+            return queue?.messages_ready === 0 && queue.messages_unacknowledged === 0;
+        });
         await subscriber.stop();
         assert.equal((await admin.checkQueue(source)).messageCount, 0);
     });
