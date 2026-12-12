@@ -58,7 +58,7 @@ describe('ClickHouse native admission and immutable compact history', function()
         domain = admissionDomain(broker, centralPolicy(policy).queue, targetIdentity(url));
         client = createClient({ url });
         await client.command({ query: 'CREATE DATABASE scada' });
-        await client.command({ query: 'CREATE TABLE scada.metrics(topic String,ts DateTime64(3),value Float64) ENGINE=MergeTree ORDER BY(topic,ts)' });
+        await client.command({ query: 'CREATE TABLE scada.metrics(topic String,ts DateTime64(6),value Float64) ENGINE=MergeTree ORDER BY(topic,ts)' });
         connection = await amqp.connect(broker);
         channel = await connection.createChannel();
         await client.command({query:"CREATE USER reader IDENTIFIED BY 'test'"});
@@ -112,8 +112,17 @@ describe('ClickHouse native admission and immutable compact history', function()
         const topic = 'replay/scoped';
         const outside = 'replay/unselected';
         const exchange = 'scada.casting.telemetry.restore';
+        const writer = new URL(broker);
+        writer.username = 'restore-writer';
+        writer.password = 'fixture';
+        const add = await rabbit.exec(['rabbitmqctl', 'add_user', writer.username, writer.password]);
+        assert.equal(add.exitCode, 0);
+        const permitted = await rabbit.exec(['rabbitmqctl', 'set_permissions', '-p', '/', writer.username,
+            '(?!)', '^scada[.]casting[.]telemetry[.]restore$', '(?!)']);
+        assert.equal(permitted.exitCode, 0);
         const config = {
-            CLICKHOUSE_URL: url, AMQP_URL: broker, SOURCE_FROM: from, SOURCE_TO: to,
+            CLICKHOUSE_URL: url, CLICKHOUSE_USER: 'reader', CLICKHOUSE_PASSWORD: 'test',
+            AMQP_URL: writer.href, SOURCE_FROM: from, SOURCE_TO: to,
             SOURCE_TOPICS: JSON.stringify([topic]), SOURCE_PAGE_SIZE: '1', REPLAY_EXCHANGE: exchange
         };
         await client.insert({ table: 'scada.metrics', format: 'JSONEachRow', values: [
@@ -142,6 +151,7 @@ describe('ClickHouse native admission and immutable compact history', function()
             }), /sub-millisecond timestamp/u);
         } finally {
             await channel.deleteQueue(queue);
+            await rabbit.exec(['rabbitmqctl', 'delete_user', writer.username]);
             await client.command({ query: "ALTER TABLE scada.metrics DELETE WHERE topic IN ('replay/scoped', 'replay/unselected') SETTINGS mutations_sync=2" });
         }
     });
