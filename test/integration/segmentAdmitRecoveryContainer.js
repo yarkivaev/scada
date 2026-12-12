@@ -50,11 +50,32 @@ describe('predeclared segment admission during a RabbitMQ publisher disconnect',
         const admin = await connection.createConfirmChannel();
         const source = 'fixture.segments.source';
         const destination = 'fixture.segments.admitted';
+        let confirmLost = false;
+        let loseConfirm = false;
         await admin.assertQueue(source, { durable: true });
 
         publisher = segmentPublish(scoped.href, destination, { predeclared: true, async connect(...args) {
             const next = await amqp.connect(...args);
             sender = next;
+            const channelFor = next.createConfirmChannel.bind(next);
+            next.createConfirmChannel = async () => {
+                const channel = await channelFor();
+                const publish = channel.publish.bind(channel);
+                const returned = new Set();
+                channel.on('return', ({ properties }) => { returned.add(properties.headers['x-source-to-sink-publish-id']); });
+                channel.publish = (exchange, key, body, options, confirmed) => {
+                    const id = options.headers['x-source-to-sink-publish-id'];
+                    return publish(exchange, key, body, options, (error) => {
+                        if (loseConfirm && !confirmLost && !error && !returned.has(id)) {
+                            confirmLost = true;
+                            next.connection.stream.destroy();
+                            return;
+                        }
+                        confirmed(error);
+                    });
+                };
+                return channel;
+            };
             return next;
         } });
         await publisher.start();
@@ -63,27 +84,33 @@ describe('predeclared segment admission during a RabbitMQ publisher disconnect',
             segmentCollector(7, (body) => { return publisher.write(body); }, {
                 retryUnroutable: true, enforceEpoch: true, wait() { return delay(50); },
                 onRetry(error) { retries.push(error.code); }
-            }), { predeclared: true, prefetch: 1 });
+            }), { predeclared: true, prefetch: 16 });
         await subscriber.start();
         const lost = sender;
         lost.connection.stream.destroy();
         await until(() => { return !publisher.active(); });
-        const inputs = [0, 1, 2].map((id) => { return { type: 'segment', machine: 'fixture', epoch: 7, id }; });
+        const inputs = [
+            { type: 'segment', machine: 'fixture', epoch: 7, name: 'on', start: 1000, end: 2000 },
+            { type: 'segment', machine: 'fixture', epoch: 7, name: 'off', start: 2000, end: 2000 },
+            { type: 'segment', machine: 'fixture', epoch: 7, name: 'off', start: 2000, end: 3000 }
+        ];
         inputs.forEach((body) => { admin.sendToQueue(source, Buffer.from(JSON.stringify(body)), { persistent: true }); });
         await admin.waitForConfirms();
         await until(() => { return retries.includes('AMQP_DISCONNECTED'); });
         await until(() => { return retries.includes('AMQP_UNROUTABLE') && sender !== lost; });
-        assert.equal((await admin.checkQueue(source)).messageCount, 2, 'The in-flight source remains held and the rest stays queued');
+        loseConfirm = true;
         await admin.assertQueue(destination, { durable: true });
-        await until(async () => { return (await admin.checkQueue(destination)).messageCount === inputs.length; });
+        const expected = [inputs[0], ...inputs];
+        await until(async () => { return (await admin.checkQueue(destination)).messageCount === expected.length; });
         const received = [];
-        for (const input of inputs) {
+        for (const input of expected) {
             // eslint-disable-next-line no-await-in-loop
             const delivery = await admin.get(destination, { noAck: true });
             assert.ok(delivery && input);
             received.push(JSON.parse(delivery.content));
         }
-        assert.deepEqual(received, inputs);
+        assert.equal(confirmLost, true);
+        assert.deepEqual(received, expected, 'Retry the uncertain close before publishing open and refresh');
         await subscriber.stop();
         assert.equal((await admin.checkQueue(source)).messageCount, 0);
     });

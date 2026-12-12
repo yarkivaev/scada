@@ -120,3 +120,24 @@ it('holds a valid delivery during disconnect and uncertain confirm, then resumes
     assert.deepEqual(attempts.map(({ epoch }) => { return epoch; }), [7, 7, 7]);
     assert.deepEqual(pauses, [1, 2]);
 });
+
+it('holds newer phases behind the first uncertain confirmation at broker prefetch greater than one', async () => {
+    const { segmentCollector } = await import('../../../src/infrastructure/deploy/highAvailability/historyReceiver.js');
+    const order = [];
+    let release;
+    let entered;
+    const pending = new Promise((resolve) => { release = resolve; });
+    const retry = new Promise((resolve) => { entered = resolve; });
+    const collector = segmentCollector(7, async ({ phase }) => {
+        order.push(phase);
+        if (order.length === 1) { throw Object.assign(new Error('lost confirm'), { code: 'AMQP_CONFIRM_TIMEOUT' }); }
+    }, { retryUnroutable: true, wait() { entered(); return pending; } });
+    const deliveries = ['close', 'open', 'refresh'].map((phase) => {
+        return collector.accept({ content: Buffer.from(JSON.stringify({ type: 'segment', epoch: 7, phase })), active() { return true; } });
+    });
+    await retry;
+    assert.deepEqual(order, ['close']);
+    release();
+    await Promise.all(deliveries);
+    assert.deepEqual(order, ['close', 'close', 'open', 'refresh']);
+});

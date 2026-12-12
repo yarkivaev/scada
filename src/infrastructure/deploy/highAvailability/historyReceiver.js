@@ -41,25 +41,35 @@ function admissionStatus() {
     };
 }
 
+function orderedAdmission(admit, wait, onRetry) {
+    let tail = Promise.resolve();
+    async function apply(delivery) {
+        const payload = delivery.content ? delivery.content.toString() : delivery;
+        /* eslint-disable no-await-in-loop -- Keep subsequent deliveries behind the head until it is confirmed or fenced. */
+        while (delivery.active()) {
+            try { return await admit(payload); } catch (error) {
+                if (!retryableAdmission.has(error.code)) { throw error; }
+                onRetry?.(error);
+                await wait();
+            }
+        }
+        /* eslint-enable no-await-in-loop */
+        return { applied: false };
+    }
+    return {
+        accept(delivery) {
+            const result = tail.then(() => { return apply(delivery); });
+            tail = result.catch(() => { return undefined; });
+            return result;
+        }
+    };
+}
+
 /** AMQP delivery adapter. A string payload is the same body the tests pass through. */
 export function segmentCollector(epoch, publish, { retryUnroutable = false, enforceEpoch = false, onRetry, wait = () => { return pause(1000); } } = {}) {
     const admit = segmentAdmit(epoch, publish, { enforceEpoch });
-    return {
-        async accept(delivery) {
-            const payload = delivery.content ? delivery.content.toString() : delivery;
-            if (!retryUnroutable) { return admit(payload); }
-            // Keep the source delivery unsettled through broker outages and uncertain confirms.
-            /* eslint-disable no-await-in-loop */
-            while (delivery.active()) {
-                try { return await admit(payload); } catch (error) {
-                    if (!retryableAdmission.has(error.code)) { throw error; }
-                    onRetry?.(error);
-                    await wait();
-                }
-            }
-            /* eslint-enable no-await-in-loop */
-            return { applied: false };
-        }
+    return retryUnroutable ? orderedAdmission(admit, wait, onRetry) : {
+        accept(delivery) { return admit(delivery.content ? delivery.content.toString() : delivery); }
     };
 }
 
