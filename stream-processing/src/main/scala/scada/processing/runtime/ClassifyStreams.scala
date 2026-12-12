@@ -394,15 +394,19 @@ object ClassifyStreams:
     sealedAt(state, time) || first.exists((start, id) =>
       time < start && state.prefixes.exists(_.contains(id)))
 
-  // Joining across a short gap needs the observations on both sides. A saved
-  // head can identify a neighbour, but it does not recreate a compacted tape.
+  // The head and prefix can prove a seam within one continuous phase. If the
+  // prefix erased intervening phases, the saved head alone cannot prove it.
   private def compactedNeighbour(state: StreamState, time: Long): Boolean =
     val cursors = state.pool.cursors
     val maxGap = cursors.maxGap
     val next = cursors.streams.flatMap(cursor => tapeStart(state, cursor.id).map(_ -> cursor.id))
       .filter(_._1 > time).minOption
     next.exists: (start, id) =>
-      state.prefixes.exists(_.contains(id)) && (start - time <= maxGap || cursors.streams.exists(left =>
+      val head = state.heads.flatMap(_.get(id))
+      val missing = state.prefixes.flatMap(_.get(id)).exists: prefix =>
+        !head.exists(first => first.time == start && prefix.segment.exists(phase =>
+          phase.start == first.phase.start && phase.name == first.phase.name))
+      missing && (start - time <= maxGap || cursors.streams.exists(left =>
         left.position < time && start - left.position <= 2 * maxGap))
 
   private[runtime] def sealedAt(state: StreamState, time: Long): Boolean =

@@ -29,12 +29,16 @@ final class CompactedGapSpec extends CatsEffectSuite:
     val beyondLeft = state.copy(pool = HistoryPool(cursors.copy(streams = Vector(Cursor(1, 2000L, 2000L), nextCursor)), Map.empty))
     assert(ClassifyStreams.sealedAt(beyondLeft, 99355L))
     assert(!ClassifyStreams.sealedAt(beyondLeft, 30000L))
+    val continuous = HistorySegment("off", rightStart, nextCursor.position)
+    val proved = state.copy(prefixes = Some(Map(1369L -> prefix.copy(segment = Some(continuous.copy(end = prefixAt))))),
+      heads = Some(Map(1369L -> ClassifyTape.Head(rightStart, Map("power" -> 0), continuous, false))))
+    assert(lateTimes.forall(time => !ClassifyStreams.sealedAt(proved, time)))
 
   test("a compacted gap preserves the later on phase and acknowledges only after the history handoff"):
     val machine = MachineConfig(MachineId("fixture-furnace"),
       List(SegmentDef("on", Condition.Above("power", 10)), SegmentDef("off", Condition.Below("power", 10))), Nil, 15)
     val left = Vector(Observation("left-start", "power", 61257L, 0), Observation("left-end", "power", 66257L, 0))
-    val right = Vector.tabulate(540): index =>
+    val right = Vector.tabulate(760): index =>
       Observation(s"right-$index", "power", 102161L + index * 5000L,
         if index >= 130 && index <= 132 then 42 else 0)
     val channels = Vector("power", "voltage", "current", "temperature", "frequency", "pressure")
