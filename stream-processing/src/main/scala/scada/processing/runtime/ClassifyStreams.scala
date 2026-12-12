@@ -293,6 +293,9 @@ object ClassifyStreams:
   private given Decoder[History] = Decoder.forProduct2("rows", "seen")(
     (rows: Map[Long, Map[String, Observation]], seen: Set[String]) => History(TreeMap.from(rows), seen))
   private given Codec.AsObject[StreamState] = deriveCodec
+  private lazy val edgeStateCodec: Codec.AsObject[StreamState] =
+    given Codec[History] = EdgeCheckpointHistory.codec
+    deriveCodec[StreamState]
   private given Codec.AsObject[RoutedPoint] = deriveCodec
   private given Codec.AsObject[Publication] = deriveCodec
   private given Codec.AsObject[Command] = deriveCodec
@@ -311,6 +314,7 @@ object ClassifyStreams:
   def openEdge(machine: MachineConfig, ports: ClassifyPorts, edge: EdgeCheckpointConfig): Resource[IO, (ClassifyStreams, Stream[IO, Unit])] =
     val rules = rulesOf(machine)
     val task = TaskIdentity(machine.id.raw, "amqp-classify", "live")
+    given Codec.AsObject[StreamState] = edgeStateCodec
     val durable = new EdgeCheckpointStore[StreamState, Command](edge)
     val owner = edge.generation
     val checkpoint = initial(machine, task, Vector.empty, Some(rules))
