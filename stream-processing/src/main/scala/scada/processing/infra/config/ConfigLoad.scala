@@ -22,6 +22,9 @@ final class ConfigLoad(
   def load(path: String): IO[AppConfig] = IO:
     parse(ConfigFactory.parseFile(java.io.File(path)).resolve())
 
+  private[processing] def loadMachines(path: String): IO[List[MachineConfig]] = IO:
+    machines(ConfigFactory.parseFile(java.io.File(path)).resolve())
+
   private def parse(raw: Config): AppConfig =
     val historyOn = (raw.hasPath("history.enabled") && raw.getBoolean("history.enabled")) || env.get("SUPERVISOR_LOCAL_HISTORY").contains("true")
     val epoch = writerEpoch(raw)
