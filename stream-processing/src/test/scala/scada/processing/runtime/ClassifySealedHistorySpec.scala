@@ -126,3 +126,17 @@ final class ClassifySealedHistorySpec extends CatsEffectSuite:
       HistorySegment("hot", hour, hour + 10000),
       HistorySegment("idle", hour + 10000, hour + 30000)), io.circe.Json.obj())
     assertEquals(ClassifyCorrection.plan(machine.id, observed, observed.takeRight(1)), None)
+
+  test("the last observed sample closes the previous phase and opens only its successor"):
+    val config = machine.copy(closeTransitionAtNextObservation = true)
+    val change = hour + 10022L
+    val points = Vector(Observation("first", "power", hour, 42), Observation("last-on", "power", hour + 5011L, 42),
+      Observation("first-off", "power", change, 0))
+    val phases = LocalHistory.classify(config, points)
+    val output = ClassifyHistory.published(config, Vector.empty, phases, io.circe.Json.obj())
+      .map(HistoryBus.message(config.id, _))
+    val observed = output.map: row =>
+      val cursor = row.hcursor
+      (cursor.get[String]("name").toOption.get, cursor.get[Long]("start").toOption.get, cursor.get[Long]("end").toOption.get,
+        cursor.get[String]("status").toOption.get)
+    assertEquals(observed, Vector(("hot", hour, change, "completed"), ("idle", change, change, "pending")))

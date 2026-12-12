@@ -148,6 +148,12 @@ object LocalHistory:
   def commitRows(machine: MachineConfig, result: Vector[HistorySegment], context: Json, continuation: Boolean = false): Vector[Json] =
     val current = context.hcursor.get[Vector[Json]]("segments").getOrElse(Vector.empty)
     val pageEnd = context.hcursor.downField("page").get[Long]("until").toOption
+    val rightClosed = context.hcursor.get[Boolean]("rightClosed").getOrElse(false)
+    val tailEnd = result.lastOption.map(_.end)
+    val closingAtTail = result.takeRight(2) match
+      case Vector(previous, tail) if previous.end == tail.start && tail.start == tail.end && previous.name != tail.name =>
+        Some(previous)
+      case _ => None
     val overlaid = overlay(result,sources(context),continuation)
     val bounded = overlaid.flatMap: (segment,inherited) =>
       val owner = current.find(row => row.hcursor.get[String]("name").toOption.contains(segment.name) &&
@@ -169,7 +175,11 @@ object LocalHistory:
     val rows = bounded ++ suffixes
     rows.filter((segment,_,_) => segment.start <= segment.end).map: (segment,inherited,proof) =>
       val unchanged = proof.exists(owner => instant(owner,"start_time") == segment.start && instant(owner,"end_time") == segment.end)
-      val duration = if proof.exists(_.hcursor.get[Double]("duration").toOption.contains(0.0)) then 0.0 else if unchanged then inherited.hcursor.get[Double]("duration").getOrElse(0.0) else LocalHistory.duration(segment,result.lastOption.map(_.end).getOrElse(segment.end),context.hcursor.get[Boolean]("rightClosed").getOrElse(false))
+      // The first sample of a new phase can share the previous phase's final timestamp.
+      val observedClose = closingAtTail.exists(previous => previous.name == segment.name && previous.end == segment.end)
+      val duration = if proof.exists(_.hcursor.get[Double]("duration").toOption.contains(0.0)) then 0.0
+        else if unchanged then inherited.hcursor.get[Double]("duration").getOrElse(0.0)
+        else LocalHistory.duration(segment, tailEnd.getOrElse(segment.end), rightClosed || observedClose)
       val base = Segment(segment.name,Timestamp(segment.start/1000.0),Timestamp(segment.end/1000.0),duration)
       val tagged = Tagging().resolve(machine.tags,base)
       Json.obj("kind" -> inherited.hcursor.get[String]("kind").toOption.map(Json.fromString).getOrElse(Json.fromString("phase")),"name" -> Json.fromString(segment.name),
