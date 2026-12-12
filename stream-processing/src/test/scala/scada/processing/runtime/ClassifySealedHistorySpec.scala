@@ -119,3 +119,10 @@ final class ClassifySealedHistorySpec extends CatsEffectSuite:
     val closed = LocalHistory.commitRows(machine, Vector(HistorySegment("hot", hour, hour + 25000),
       HistorySegment("idle", hour + 30000, hour + 35000)), io.circe.Json.obj())
     assertEquals(ClassifyCorrection.plan(machine.id, open, closed), None)
+
+  test("a compacted suffix cannot erase a previously observed phase by omission"):
+    import io.yarkivaev.segmentation.HistorySegment
+    val observed = LocalHistory.commitRows(machine, Vector(
+      HistorySegment("hot", hour, hour + 10000),
+      HistorySegment("idle", hour + 10000, hour + 30000)), io.circe.Json.obj())
+    assertEquals(ClassifyCorrection.plan(machine.id, observed, observed.takeRight(1)), None)
