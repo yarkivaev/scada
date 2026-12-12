@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { advanceStreamPosition, resumeStreamOffset } from '../../../src/application/streamProcessing/index.js';
 
+import { streamResumeAnchor } from '../../../src/application/streamProcessing/streamCursor.js';
+
 const position = { sourceId: 'collector/icht2', incarnation: 'pilot-journal-a', nextOffset: '9007199254740993' };
 const broker = { ...position, firstOffset: '9007199254740992', nextOffset: '9007199254741031' };
 
@@ -14,6 +16,14 @@ describe('RabbitMQ Stream recovery positions', () => {
             { code: 'STREAM_HISTORY_EXPIRED' });
         assert.throws(() => { resumeStreamOffset(position, { ...broker, incarnation: 'pilot-journal-b' }); },
             { code: 'STREAM_IDENTITY_CHANGED' });
+    });
+
+    it('reconstructs the broker and event witness from a durable checkpoint', () => {
+        assert.equal(streamResumeAnchor({ ...position, nextOffset: '0' }), undefined);
+        assert.throws(() => { streamResumeAnchor(position); }, { code: 'STREAM_ANCHOR_REQUIRED' });
+        assert.deepEqual(streamResumeAnchor({ ...position, lastAppliedEventId: 'publisher-event' }), {
+            offset: '9007199254740992', eventId: 'publisher-event', incarnation: position.incarnation
+        });
     });
 
     it('advances over sparse offsets only while the whole delivered prefix is durable', () => {

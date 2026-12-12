@@ -10,6 +10,16 @@ export function parseStreamOffset(value) {
     return BigInt(value);
 }
 
+/** Recover the stream delivery immediately before a saved next seek position. */
+export function streamResumeAnchor({ incarnation, nextOffset, lastAppliedEventId }) {
+    const next = parseStreamOffset(nextOffset);
+    if (next === 0n) { return undefined; }
+    if (!validId(incarnation) || !validId(lastAppliedEventId)) {
+        throw processingError('STREAM_ANCHOR_REQUIRED', 'The saved stream position has no stable replay anchor');
+    }
+    return { incarnation, offset: String(next - 1n), eventId: lastAppliedEventId };
+}
+
 /** Check broker bounds before attaching: the broker may clamp an unavailable position. */
 export function resumeStreamOffset(position, broker) {
     if (!validId(position?.sourceId) || !validId(position?.incarnation) ||

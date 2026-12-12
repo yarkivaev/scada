@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import amqp from 'amqplib';
 import { controlClient } from '../../src/application/control/index.js';
-import { etcdSegmentStore, segmentAuthority } from '../../src/application/segmentState/index.js';
+import { edgeHistoricalWork, etcdHistoricalJobs, etcdSegmentStore, lateObservationDispatch, segmentAuthority } from '../../src/application/segmentState/index.js';
+import { streamResumeAnchor } from '../../src/application/streamProcessing/streamCursor.js';
 import rabbitStreamReplay from '../../src/infrastructure/streams/rabbitStreamReplay.js';
 
 const crashExit = 77;
@@ -87,15 +88,41 @@ function recovery(sources, cursors, generation, watermark) {
         kind: 'rabbitmq-stream-recovery-v1', generation, rulesVersion: 'fixture-v1', warmupStart: 1000, watermark,
         sources: sources.map((input, index) => {return {
             sourceId: input.name, incarnation: input.incarnation, replayOffset: '0',
-            nextOffset: String(BigInt(cursors[index].offset) + 1n)
+            nextOffset: String(BigInt(cursors[index].offset) + 1n), lastAppliedEventId: cursors[index].eventId
         }})
     };
 }
 
+async function admitLate({ call, prefix, store, authority }, path, late) {
+    const jobs = etcdHistoricalJobs(call, { prefix: `${prefix}/archive` });
+    const edge = edgeHistoricalWork({ jobs });
+    let receipt;
+    const source = {
+        pending() {
+            return journal(path).some(row => { return row.eventId === `delivered:${late.eventId}`; })
+                ? [] : [{ eventId: late.eventId, channel: late.channel, timeMs: late.time, value: late.value }];
+        },
+        delivered(taskId, eventId) { append(path, { taskId, eventId: `delivered:${eventId}` }); }
+    };
+    const drain = lateObservationDispatch({ taskId: 'fixture-classifier', targetId, rulesVersion: 'fixture-v1',
+        store, source, readTarget: authority.readTarget,
+        contextFor() { return { range: { start: 850, end: 1000 }, requiredContext: { start: 800, end: 1500 } }; },
+        async route(request) {
+            receipt = await edge.route(request, [{ start: 1000, end: 2500 }]);
+            return receipt;
+        }
+    });
+    assert.equal(await drain(), 1);
+    assert.equal((await jobs.read(targetId, receipt.request.commandId)).route, 'central');
+    assert.equal(await drain(), 0);
+}
+
 async function run() {
     const directory = mkdtempSync(join(tmpdir(), 'scada-stream-fixture-'));
-    const brokers = await Promise.all([process.env.SEGMENT_STATE_TEST_AMQP_URL, process.env.STREAM_REPLAY_SECOND_AMQP_URL].map(url => {return amqp.connect(url)}));
-    const store = etcdSegmentStore(controlClient({ endpoints: [process.env.ETCD_TEST_URL] }), { prefix: `/stream-replay-${  randomUUID()}`, ttl: 120 });
+    const brokers = await Promise.all([process.env.SEGMENT_STATE_TEST_AMQP_URL, process.env.STREAM_REPLAY_SECOND_AMQP_URL].map(url => { return amqp.connect(url); }));
+    const call = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
+    const prefix = `/stream-replay-${randomUUID()}`;
+    const store = etcdSegmentStore(call, { prefix, ttl: 120 });
     const authority = segmentAuthority(store);
     const [north, south, kiosk] = [
         inputSource(process.env.SEGMENT_STATE_TEST_AMQP_URL, 'north', directory),
@@ -107,7 +134,7 @@ async function run() {
     const markup = await store.claimMarkup();
     let successor;
     try {
-        const [home, alternate] = await Promise.all(brokers.map(broker => {return broker.createConfirmChannel()}));
+        const [home, alternate] = await Promise.all(brokers.map(broker => { return broker.createConfirmChannel(); }));
         const channels = [home, alternate, home];
         await Promise.all(sources.map((input, index) => {return channels[index].assertQueue(input.stream, {
             durable: true, arguments: { 'x-queue-type': 'stream', 'x-initial-cluster-size': 1 }
@@ -128,10 +155,11 @@ async function run() {
         const [segmentId] = created.segmentIds;
 
         await confirm(home, north.stream, 'north-off', { type: 'observation', time: 2500, value: 0 });
-        await confirm(alternate, south.stream, 'late-sample', { type: 'observation', time: 900, value: 1 });
+        await confirm(alternate, south.stream, 'late-sample', { type: 'observation', time: 900, channel: 'power', value: 1 });
         await confirm(home, kiosk.stream, 'operator-decision', { type: 'markup', segmentId, reason: 'maintenance', operatorId: 'fixture-operator' });
         await Promise.all(sources.map((input, index) => {return confirm(channels[index], input.stream, `second-${  input.name}`, { type: 'watermark' })}));
-        await read(north, 'second', { after: first[0], crashOn: 'north-off' }, crashExit);
+        const opened = await authority.readTarget(targetId);
+        await read(north, 'second', { after: streamResumeAnchor(opened.checkpoint.sources[0]), crashOn: 'north-off' }, crashExit);
         assert.equal(journal(north.path).filter(row => {return row.eventId === 'north-off'}).length, 1);
         assert.deepEqual((await authority.readTarget(targetId)).checkpoint, firstRecovery);
         await store.release(writer);
@@ -141,13 +169,13 @@ async function run() {
 
         const saved = await authority.readTarget(targetId);
         const second = await Promise.all(sources.map((input, index) => {
-            assert.equal(String(BigInt(first[index].offset) + 1n), saved.checkpoint.sources[index].nextOffset);
-            return read(input, 'second', { after: first[index] });
+            return read(input, 'second', { after: streamResumeAnchor(saved.checkpoint.sources[index]) });
         }));
         const [stop] = journal(north.path).filter(row => {return row.eventId === 'north-off'});
         assert.equal(journal(north.path).filter(row => {return row.eventId === 'north-off'}).length, 1);
         const late = journal(south.path).find(row => {return row.eventId === 'late-sample'});
         assert.ok(late.time < saved.checkpoint.warmupStart);
+        await admitLate({ call, prefix, store, authority }, south.path, late);
         const decision = journal(kiosk.path).find(row => {return row.eventId === 'operator-decision'});
         assert.equal(decision.segmentId, segmentId);
         const closed = await authority.commit({ targetId, commandId: 'snapshot-close', expectedRevision: 1,
