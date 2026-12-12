@@ -107,6 +107,8 @@ second_input_broker=$(docker create -p 127.0.0.1::5672 -p 127.0.0.1::61613 -p 12
 docker cp "$rabbitmq_plugins" "$second_input_broker:/etc/rabbitmq/enabled_plugins"
 docker start "$second_input_broker" >/dev/null
 wait_for docker exec --user rabbitmq "$second_input_broker" rabbitmq-diagnostics -q check_port_connectivity
+STREAM_REPLAY_SECOND_AMQP_URL="amqp://$SCADA_HISTORY_TEST_STOMP_LOGIN:$SCADA_HISTORY_TEST_STOMP_PASSCODE@$(docker port "$second_input_broker" 5672/tcp)" \
+    node ../test/integration/rabbitStreamReplayE2e.js
 EDGE_CHECKPOINT_TEST_SECOND_BROKER="$second_input_broker" \
 EDGE_CHECKPOINT_TEST_MANAGEMENT_PORT="$management_port" \
     EDGE_CHECKPOINT_TEST_RABBIT_CONTAINER="$rabbitmq_container" \
