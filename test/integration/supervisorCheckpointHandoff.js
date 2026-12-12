@@ -360,7 +360,7 @@ async function assignedStreamHandoff(configFile, firstBroker) {
     const [proxyA, proxyB] = await Promise.all([holdAcks(addresses.port), holdAcks(secondPort)]);
     const root = '/fixture/jvm-stream';
     const offsetPaths = checkpointAddresses(`${root}/state`, { targetId: target, task }, null, null, true);
-    const streamStore = etcdSegmentStore(stateCall, { prefix: `${root}/catalog`, ttl: 120 });
+    const streamStore = etcdSegmentStore(stateCall, { prefix: `${root}/state`, ttl: 120 });
     const canonical = segmentAuthority(streamStore);
     const phase = 'fixture/stream-phase';
     const outputQueue = 'fixture.jvm.stream.timeline';
