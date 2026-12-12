@@ -26,7 +26,7 @@ export default function amqpSink(url, options = {}) {
     const state = {url, options: settings(url, options), wanted: false, epoch: 0, request: 0,
         live: null, opening: null, retry: null, stopped: Promise.resolve(), reopen() { return begin(state); }};
     return {
-        active() { return Boolean(state.live); },
+        active() { return Boolean(state.live) && !state.fatal; },
         start() {
             state.wanted = true;
             state.request += 1;
@@ -36,10 +36,10 @@ export default function amqpSink(url, options = {}) {
         stop() { return stop(state); },
         write(records, { signal } = {}) {
             if (!Array.isArray(records)) { return Promise.reject(new TypeError('AMQP records must be an array')); }
-            if (!state.live) { return Promise.reject(new Error('AMQP sink is not connected')); }
+            if (!state.live || state.fatal) { return Promise.reject(Object.assign(new Error('AMQP sink is not connected'), { code: 'AMQP_DISCONNECTED' })); }
             const { live } = state;
             if (live.blocked || live.pending.size + records.length > state.options.maxPending) {
-                return Promise.reject(new Error('AMQP sink backpressure: retry after confirmations or drain'));
+                return Promise.reject(Object.assign(new Error('AMQP sink backpressure: retry after confirmations or drain'), { code: 'AMQP_BACKPRESSURE' }));
             }
             return Promise.all(records.map((record) => { return publication(live, record, state.options.confirmTimeoutMs, signal); }));
         }

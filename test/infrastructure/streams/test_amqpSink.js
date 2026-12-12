@@ -239,3 +239,86 @@ describe('recipient topology before publisher acceptance', () => {
     } finally { release?.(); await sink.stop(); }
   });
 });
+
+it('reconnects after a disconnected publisher cannot finish the closing handshake', async () => {
+    const lost = broker();
+    const recovered = broker();
+    let attempts = 0;
+    let destroyed = 0;
+    lost.channel.close = () => { return new Promise(() => {}); };
+    lost.connection.connection = { stream: { destroy() { destroyed += 1; } } };
+    const sink = amqpSink('amqp://test', {
+        retryMs: 5, stopTimeoutMs: 15,
+        async connect() { attempts += 1; return attempts === 1 ? lost.connection : recovered.connection; }
+    });
+    try {
+        await sink.start();
+        const pending = sink.write([record]);
+        lost.connection.emit('close');
+        await assert.rejects(pending, /AMQP connection closed/u);
+        await new Promise((resolve) => { setTimeout(resolve, 85); });
+        assert.ok(destroyed >= 1);
+        assert.equal(attempts, 2, 'The same running publisher must reconnect after bounded cleanup');
+        assert.equal(sink.active(), true);
+        assert.equal(recovered.sent.length, 0, 'Uncertain publications belong to the source for retry');
+        const sent = sink.write([record]);
+        recovered.confirmations[0]();
+        await sent;
+    } finally { await sink.stop(); }
+});
+
+it('bounds a connect attempt even when its promise never settles', async () => {
+    const recovered = broker();
+    let attempts = 0;
+    let firstSignal;
+    let late;
+    const sink = amqpSink('amqp://test', {
+        retryMs: 5, connectTimeoutMs: 15,
+        connect(url, { signal }) {
+            attempts += 1;
+            if (attempts === 1) {
+                firstSignal = signal;
+                return new Promise((resolve) => { late = resolve; });
+            }
+            return Promise.resolve(recovered.connection);
+        }
+    });
+    try {
+        await assert.rejects(sink.start(), /timed out/u);
+        await new Promise((resolve) => { setTimeout(resolve, 55); });
+        assert.equal(attempts, 2);
+        assert.equal(firstSignal.aborted, true);
+        late(broker().connection);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        const sent = sink.write([record]);
+        recovered.confirmations[0]();
+        await sent;
+    } finally { await sink.stop(); }
+});
+
+it('observes a socket closure without an AMQP model close and fences the failed publisher', async () => {
+    const lost = broker();
+    const recovered = broker();
+    const transport = Object.assign(new EventEmitter(), { destroyed: false });
+    let modelClosed = 0;
+    lost.connection.connection = { stream: transport, onSocketError(error) {
+        modelClosed += 1;
+        lost.connection.emit('error', error);
+    } };
+    let attempts = 0;
+    const sink = amqpSink('amqp://test', {
+        retryMs: 5, async connect() { attempts += 1; return attempts === 1 ? lost.connection : recovered.connection; }
+    });
+    try {
+        await sink.start();
+        const pending = sink.write([record]);
+        transport.destroyed = true;
+        transport.emit('close');
+        assert.equal(modelClosed, 1);
+        await assert.rejects(pending, { code: 'AMQP_DISCONNECTED' });
+        await new Promise((resolve) => { setTimeout(resolve, 40); });
+        assert.equal(attempts, 2);
+        assert.equal(sink.active(), true);
+        assert.deepEqual(recovered.sent, []);
+    } finally { await sink.stop(); }
+});

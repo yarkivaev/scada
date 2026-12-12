@@ -36,7 +36,10 @@ export function watermarkRoute(history, basePath = '/v1') {
 /** History API plus the failback watermark. */
 export default function historyApi(dataAccess, options) {
     const inner = createEdgeApi(dataAccess, options);
-    const api = routes([watermarkRoute(dataAccess.history), ...inner.list()], { requestTimeoutMs: options.requestTimeoutMs });
+    const admission = options.segmentAdmission ? [route('GET', '/v1/history/admission', (_req, res) => {
+        jsonResponse(options.segmentAdmission()).send(res);
+    })] : [];
+    const api = routes([watermarkRoute(dataAccess.history), ...admission, ...inner.list()], { requestTimeoutMs: options.requestTimeoutMs });
     const server = http.createServer((req, res) => { return api.handle(req, res); });
     return { start() { server.listen(options.port); }, stop() { server.close(); } };
 }
