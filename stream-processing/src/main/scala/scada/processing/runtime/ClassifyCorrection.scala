@@ -38,7 +38,10 @@ private[runtime] object ClassifyCorrection:
       val next = if shape.duration == 0 then continued.get((shape.start, shape.name)).filter(_.end >= shape.end) else None
       next.getOrElse(shape) -> row
     val unchanged = anchors.iterator.map(_._1).toSet.intersect(after.iterator.map(_._1).toSet)
-    val revisions = windows(anchors, unchanged).zip(windows(after, unchanged)).filter(_._1.nonEmpty)
+    // A compacted projection can omit previously published history. A broker
+    // correction needs a replacement built from actual retained observations.
+    val revisions = windows(anchors, unchanged).zip(windows(after, unchanged))
+      .filter((old, next) => old.nonEmpty && next.nonEmpty)
     Option.when(revisions.nonEmpty):
       val consumed = revisions.iterator.flatMap(_._2).toSet
       val corrected = revisions.map: (old, next) =>

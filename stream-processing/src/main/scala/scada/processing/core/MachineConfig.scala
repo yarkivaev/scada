@@ -18,5 +18,6 @@ final case class MachineConfig(
     segments: List[SegmentDef],
     tags: List[TagDef],
     window: Int,
-    mode: Option[MachineMode] = None
+    mode: Option[MachineMode] = None,
+    closeTransitionAtNextObservation: Boolean = false
 )

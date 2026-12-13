@@ -105,7 +105,7 @@ export default function timelineStream(basePath, plant, clock, decorate, watched
                 sse.close();
                 return;
             }
-            const watched = watchedPhases.has(params.machineId);
+            const watched = Boolean(result.machine.timeline.canonical) || watchedPhases.has(params.machineId);
             const stop = watched ? watchPhase(result.machine.timeline, sse) : undefined;
             const subscription = result.machine.timeline.stream((event) => {
                 return watched && event.type === 'created' && !event.retag ? undefined : emitSegment(sse, event, decorate, params.machineId);

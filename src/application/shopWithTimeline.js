@@ -1,4 +1,5 @@
 import { readPhaseReference, uniquePhase } from '../domain/segment/phaseReference.js';
+import canonicalTimelinePort from './segmentState/canonicalTimelinePort.js';
 import { phaseAtRange } from '../infrastructure/persistence/pg/phaseTarget.js';
 import { serialSegmentTransaction } from '../infrastructure/persistence/pg/segmentWriteFence.js';
 import pubsub from '../domain/shared/pubsub.js';
@@ -183,6 +184,8 @@ async function answer(scope, requestId, body, audit) {
  *   const tl = shopWithTimeline('machine1', { pool });
  */
 export default function shopWithTimeline(name, options) {
+    const canonical = options.canonicalSegmentTimeline?.(name);
+    if (canonical) { return canonicalTimelinePort(canonical); }
     const { pool, userDecisions: decisions, owners, segments } = options;
     if (pool) {
         const bus = pubsub();
@@ -218,7 +221,5 @@ export default function shopWithTimeline(name, options) {
             }
         };
     }
-    const store = memoryTimelineStore();
-    const bus = pubsub();
-    return memoryTimelinePort(store, bus);
+    return memoryTimelinePort(memoryTimelineStore(), pubsub());
 }

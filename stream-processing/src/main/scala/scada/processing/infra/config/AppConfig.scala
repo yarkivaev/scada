@@ -61,6 +61,22 @@ final case class RabbitMqConfig(
     destinations: StompDestinations
 )
 
+final case class ClassifierStream(sourceId: String, incarnation: String, decisionDestination: Option[String],
+    bindingInput: Boolean = false)
+
+/** A durable input assigned to a calculation, on its broker of origin. */
+final case class ClassifierInput(
+    machine: MachineId,
+    host: String,
+    port: Int,
+    vhost: String,
+    queue: String,
+    login: String,
+    passcode: String,
+    tls: Boolean,
+    stream: Option[ClassifierStream] = None
+)
+
 /** Internal checkpoint API exposed by supervisor-sink. */
 final case class CheckpointApiConfig(baseUrl: String, token: Option[String], timeoutSeconds: Int)
 
@@ -129,5 +145,7 @@ final case class AppConfig(
     leaseUrl: Option[String] = None,
     writerRole: Option[String] = None,
     leaseHeld: Boolean = true,
-    brokerSegmentDestination: Option[String] = None
-)
+    brokerSegmentDestination: Option[String] = None,
+    classifierInputs: List[ClassifierInput] = Nil
+):
+  def streamProcessorCommandDestination: Option[String] = brokerSegmentDestination

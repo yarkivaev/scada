@@ -4,15 +4,17 @@ import io.yarkivaev.segmentation.{Reading, Segmentation, TagDef, TaggedSegment, 
 import cats.effect.{ExitCode, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
-import io.yarkivaev.streamworker.OutputScope
+import io.circe.Json
+import io.yarkivaev.streamworker.{OutputId, OutputScope}
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import scada.processing.core.{Decision, MachineConfig, MachineId, Segments as CoreSegments, ReadingWorker}
-import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, SupervisorSinkCheckpoint}
-import scada.processing.infra.config.{AliasMapping, AppConfig, ConfigLoad, RabbitMqConfig}
+import scada.processing.infra.rabbitmq.AmqpClassifierInput
+import scada.processing.infra.checkpoint.{Checkpoint, ClickhouseReadingsCheckpoint, EdgeCheckpointConfig, EdgeCheckpointStore, SupervisorSinkCheckpoint}
+import scada.processing.infra.config.{AliasMapping, AppConfig, ClassifierInput, ConfigLoad, RabbitMqConfig}
 import scada.processing.infra.mqtt.Mqtt
 import scada.processing.infra.state.{CheckpointSegments, Segments as StateSegments}
-import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompSegments, StompSender}
+import scada.processing.infra.stomp.{ClassifyQueue, DurableStomp, StompConnection, StompDecisions, StompFrame, StompSegments, StompSender}
 import scala.collection.immutable.SortedMap
 import scala.concurrent.duration.*
 
@@ -26,21 +28,50 @@ final class ProcessingApplication(profile: RuntimeProfile):
     args match
       case "--capabilities" :: Nil => IO.println(io.circe.Json.obj("role" -> io.circe.Json.fromString("supervisor"),
         "historyProtocols" -> io.circe.Json.arr(profile.historyProtocols.map(io.circe.Json.fromString)*)).noSpaces).as(ExitCode.Success)
-      case "--check" :: path :: Nil => load(path).as(ExitCode.Success)
+      case "--check" :: path :: Nil => configure(path, sys.env).as(ExitCode.Success)
       case "--check" :: _ => IO.raiseError(IllegalArgumentException("Usage: supervisor --check CONFIG"))
-      case _ => load(args.headOption.getOrElse(defaultPath)).flatMap(live).as(ExitCode.Success)
+      case "--compact-rules" :: path :: Nil =>
+        configure(path, sys.env).flatMap { (config, _) =>
+          config.machines.sortBy(_.id.raw).traverse_ { machine =>
+            val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
+            IO.println(s"${machine.id.raw} ${CompactClassifyStreams.rulesOf(machine, aliases)}")
+          }
+        }.as(ExitCode.Success)
+      case "--compact-rules" :: _ => IO.raiseError(IllegalArgumentException("Usage: supervisor --compact-rules CONFIG"))
+      case _ => configure(args.headOption.getOrElse(defaultPath), sys.env).flatMap { case (config, checkpoint) =>
+        config.streamProcessorCommandDestination.fold(legacyLive(config))(brokerLive(config, _, checkpoint))
+      }.as(ExitCode.Success)
 
-  private def load(path: String): IO[AppConfig] =
-    ConfigLoad(profile = profile.configuration).load(path).flatMap: config =>
+  private[runtime] def configure(path: String, env: collection.Map[String, String]): IO[(AppConfig, Option[EdgeCheckpointConfig])] =
+    ConfigLoad(runtimeToken = env.get("STATE_HTTP_TOKEN"), env = env, profile = profile.configuration).load(path).flatMap: config =>
       val outputEnabled = config.connectivity.rabbitmq.destinations.segments.isDefined
-      IO.raiseWhen(outputEnabled && config.brokerSegmentDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
+      IO.raiseWhen(outputEnabled && config.streamProcessorCommandDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
         IllegalArgumentException("A timeline sink checkpoint API is required when segment output is enabled")
-      ).as(config)
+      ) *> IO(StreamProcessorCheckpointOptions.forBroker(config, env)).flatMap: checkpoint =>
+        IO.raiseWhen(config.classifierInputs.nonEmpty && checkpoint.isEmpty)(
+          IllegalArgumentException("Assigned classifier inputs require a fenced broker checkpoint")
+        ) *> IO(compactSnapshotOptions(config, checkpoint, env)).as(config -> checkpoint)
 
-  private def live(config: AppConfig): IO[Unit] =
-    config.brokerSegmentDestination.fold(legacyLive(config))(brokerLive(config, _))
+  private def compactSnapshotOptions(config: AppConfig, checkpoint: Option[EdgeCheckpointConfig],
+      env: collection.Map[String, String]): Option[(String, FiniteDuration)] =
+    env.get("SCADA_STREAM_PROCESSOR_COMPACT_TARGET").map: target =>
+      require(target.trim.nonEmpty && target.length <= 240 && checkpoint.exists(_.targetId != target) &&
+        config.classifierInputs.nonEmpty && config.classifierInputs.forall(_.stream.nonEmpty),
+        "Compact snapshots require an independent canonical target and assigned RabbitMQ Streams")
+      val interval = env.get("SCADA_STREAM_PROCESSOR_SNAPSHOT_INTERVAL_MS").fold(300000L)(_.toLong)
+      require(interval >= 500 && interval <= 300000, "Invalid compact snapshot interval")
+      target -> interval.millis
 
-  private def brokerLive(config: AppConfig, destination: String): IO[Unit] =
+  private def certifyPublication(checkpoint: Option[EdgeCheckpointConfig]): (Option[OutputId], String, Json) => IO[Unit] =
+    checkpoint match
+      case None => (_, _, _) => IO.unit
+      case Some(edge) =>
+        val certificate = new EdgeCheckpointStore[Json, Json](edge)
+        (output, id, body) => IO.fromOption(output)(IllegalStateException("Checkpoint output identity required"))
+          .flatMap(position => certificate.certify(position, id, body))
+
+  private def brokerLive(config: AppConfig, destination: String, checkpoint: Option[EdgeCheckpointConfig]): IO[Unit] =
+    val compact = compactSnapshotOptions(config, checkpoint, sys.env)
     (for
       state <- Resource.eval(Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty))
       owners <- Resource.eval(Ref.of[IO, Map[String, Long]](Map.empty))
@@ -50,41 +81,83 @@ final class ProcessingApplication(profile: RuntimeProfile):
         destinations = config.connectivity.rabbitmq.destinations.copy(segments = Some(destination))))
     yield (state, owners, scope, publish.get)).use: (state, owners, scope, sender) =>
       val base = StateSegments[IO](state, profile.statePolicy)
-      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope)
+      val publisher = BrokerTimelinePublisher(sender, destination, generation(config, owners), scope,
+        certifyPublication(checkpoint), if checkpoint.isDefined then TimelineWriter.checkpointIdentity else TimelineWriter.identity)
       val output = StompSegments(base, publisher, destination, policy = profile.wirePolicy)
       profile.decorate(config, output).flatMap: segments =>
         val prefetch = ClassifyStreams.prefetch(config.machines.size)
         val tasks = config.machines.map: machine =>
           def report(error: Throwable) = Logger[IO].error(error)(s"Retrying processing for ${machine.id.raw}")
-          val task = lease(config.leaseUrl, machine.id.raw, true, track(owners), database =>
+          val work: Option[WorkerDatabase] => Stream[IO, Unit] = database =>
             val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
             profile.live(config, machine, aliases, segments, None, None, Some(scope), database).getOrElse:
               val queue = s"scada.classify.${machine.id.raw}"
-              val input = ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
+              val assignedInputs = config.classifierInputs.filter(_.machine == machine.id)
+              val input = if assignedInputs.isEmpty then ClassifyQueue(config.connectivity.rabbitmq, queue, aliases).subscribeDurable(prefetch)
+                else
+                  val perInput = math.max(1, prefetch / assignedInputs.size)
+                  val streams = assignedInputs.map(source => AmqpClassifierInput.stream(source, aliases, perInput))
+                  Stream.emits(streams).covary[IO].parJoin(streams.size)
               val ports = ClassifyPorts(_ => IO.unit, (rows, _) => {
                 val messages = rows.map: row =>
                   val envelope = row.hcursor.get[String]("type").toOption
                   if envelope.exists(Set("split-family", "phase-correction")) then row else HistoryBus.message(machine.id, row)
                 publisher.applyMessages(machine.id.raw, messages)
-              }, outputScope = Some(scope), defer = observations =>
-                database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations))(
+              }, outputScope = Some(scope), coalescePending = checkpoint.isDefined, defer = observations =>
+                database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations, predeclared = checkpoint.isDefined))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
-                  Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"))
-              val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database,
-                upgradeBrokerCheckpoint = true, repairSealedHistory = true)
-              Stream.eval(opened).flatMap: classifier =>
-                val subscription = Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)
-                if database.isEmpty then ProcessingApplication.keepRunning(subscription, report, 2.seconds)
-                else
-                  val repairs = Stream.awakeEvery[IO](5.seconds).evalMap(_ =>
-                    classifier.repairSealed(publisher.applyRepair(machine.id.raw, _, _)).handleErrorWith(report))
-                  subscription.concurrently(repairs)
-          )
+                  Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"),
+                decide = (destination, body, owner, legacyWire) => IO.randomUUID.flatMap { receipt =>
+                  val identified = if legacyWire then body else body.mapObject(_.add("streamGeneration", Json.fromLong(owner)))
+                  val frame = StompFrame.send(destination, "", identified.noSpaces)
+                  val headers = frame.headers.updated("receipt", receipt.toString).updated("x-scada-stream-generation", owner.toString)
+                  sender.send(frame.copy(headers = headers))
+                })
+              checkpoint match
+                case Some(edge) if compact.nonEmpty =>
+                  val (target, interval) = compact.get
+                  val task = io.yarkivaev.streamworker.TaskIdentity(machine.id.raw, "amqp-classify", "live")
+                  val catalog = new CompactStreamCatalog(edge, target, task)
+                  new CompactClassifyStreams(machine, catalog, assignedInputs, aliases, edge.generation, interval,
+                    ports.defer, decision => ports.decide(decision.destination, decision.body, edge.generation,
+                      decision.legacyWire.contains(true))).run
+                case Some(edge) => Stream.resource(ClassifyStreams.openEdge(machine, ports, edge)).flatMap: (classifier, renewal) =>
+                  val processing = if assignedInputs.exists(_.stream.nonEmpty) then
+                    consumeAssignedStreams(classifier, assignedInputs, aliases, prefetch)
+                  else classifier.consumeBroker(input, prefetch)
+                  (Stream.exec(classifier.flush) ++ processing).concurrently(renewal)
+                case None =>
+                  val opened = ClassifyStreams.open(machine, Vector.empty, ports, database = database,
+                    upgradeBrokerCheckpoint = true, repairSealedHistory = true)
+                  Stream.eval(opened).flatMap: classifier =>
+                    val subscription = Stream.exec(classifier.flush) ++ classifier.consumeBroker(input, prefetch)
+                    if database.isEmpty then ProcessingApplication.keepRunning(subscription, report, 2.seconds)
+                    else
+                      val repairs = Stream.awakeEvery[IO](5.seconds).evalMap(_ =>
+                        classifier.repairSealed(publisher.applyRepair(machine.id.raw, _, _)).handleErrorWith(report))
+                      subscription.concurrently(repairs)
+          val task = checkpoint match
+            case Some(edge) => Stream.resource(track(owners)(machine.id.raw, Some(edge.generation))).flatMap(_ => work(None))
+            case None => lease(config.leaseUrl, machine.id.raw, true, track(owners), work)
           ProcessingApplication.keepRunning(task, report, 2.seconds)
         if !config.leaseHeld || tasks.isEmpty then IO.never
         else
-          val decisions = decisionStream(config, segments, owners, resilient = true)
+          val decisions = checkpoint.fold(decisionStream(config, segments, owners, resilient = true))(_ => Stream.empty.covary[IO])
           Stream.emits(tasks).covary[IO].parJoinUnbounded.concurrently(decisions).compile.drain
+
+  private def consumeAssignedStreams(classifier: ClassifyStreams, inputs: List[ClassifierInput],
+      aliases: List[AliasMapping], prefetch: Int): Stream[IO, Unit] =
+    val assigned = inputs.flatMap(input => input.stream.map(input -> _))
+    Stream.eval(classifier.streamAnchors).flatMap { anchors =>
+      val incarnations = assigned.map((_, stream) => stream.sourceId -> stream.incarnation).toMap
+      val checked = Stream.exec(IO.raiseUnless(anchors.forall((id, anchor) => incarnations.get(id).contains(anchor.incarnation)))(
+        IllegalStateException("Assigned RabbitMQ Streams differ from the checkpointed sources")))
+      val credit = math.max(1, prefetch / assigned.size)
+      val logs = assigned.map { (input, stream) =>
+        AmqpClassifierInput.replay(input, stream, aliases, credit, anchors.get(stream.sourceId))
+      }
+      checked ++ classifier.consumeStreams(Stream.emits(logs).covary[IO].parJoin(logs.size), prefetch)
+    }
 
   private def legacyLive(config: AppConfig): IO[Unit] =
     Logger[IO].info(s"supervisor starting: machines=${config.machines.size} stomp=${config.connectivity.rabbitmq.destinations.segments.isDefined} checkpointApi=${config.connectivity.checkpointApi.isDefined}") *>

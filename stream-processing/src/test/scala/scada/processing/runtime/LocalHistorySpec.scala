@@ -22,6 +22,21 @@ class LocalHistorySpec extends munit.FunSuite:
     assertEquals(LocalHistory.classify(machine,points),Vector(HistorySegment("off",0,1000),HistorySegment("heat",2000,3000)))
   }
 
+  test("an opted-in phase transition shares a boundary and keeps a real input gap") {
+    val configured = machine.copy(closeTransitionAtNextObservation = true)
+    val points = Vector(
+      Observation("a","power",0,0), Observation("b","power",5000,0),
+      Observation("c","power",10000,10), Observation("d","power",15000,10),
+      Observation("e","power",50000,0), Observation("f","power",55000,0)
+    )
+    val want = Vector(HistorySegment("off",0,10000), HistorySegment("heat",10000,15000), HistorySegment("off",50000,55000))
+    assertEquals(LocalHistory.classify(configured, points), want)
+    val byTime = scala.collection.immutable.TreeMap.from(points.map(point => point.time -> Map(point.channel -> point)))
+    val tape = io.yarkivaev.temporal.History(byTime, points.map(_.eventId).toSet)
+    val classifier = io.yarkivaev.segmentation.ObservedSegmentation(configured.segments, configured.window, Vector.empty)
+    assertEquals(ClassifyTape.project(classifier, tape, None, Some(configured.window)).phases, want)
+  }
+
   test("overlay splits old annotated off around heat and inherits expanded pieces") {
     import io.circe.Json
     val old = Json.obj("kind" -> Json.fromString("phase"), "name" -> Json.fromString("off"),

@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 
 const modules = [
     'catalogReconciler.js', 'classifyGate.js', 'classifyLoop.js', 'classifyWatermark.js',
-    'classifyFederation.js', 'classifyShovels.js', 'supervisorReplica.js',
+    'classifyFederation.js', 'classifyShovels.js', 'supervisorReplica.js', 'stagingClassifyCheckpoint.js',
     '../deploymentPatch.js', '../reconcileDeployments.js',
     '../../management/kubeServiceAccount.js', '../../management/serveReconciliation.js',
     '../../messaging/rabbitmq/reconcile.js',

@@ -35,6 +35,17 @@ describe('control placement', () => {
     });
 });
 describe('placement recovery', () => {
+    it('keeps a single eligible processor on its original host through an outage and recovery', () => {
+        const input = { ...catalog, tasks: [{ ...catalog.tasks[0], copies: 1, eligibleNodes: ['a'] }] };
+        const initial = schedule(input, [report('a', 1000), report('b', 1000)], {}, { now: 1000 });
+        assert.equal(initial.a.assignments.length, 1);
+        const outage = schedule(input, [report('a', 1000), report('b', 65000)], initial, { now: 65000 });
+        assert.deepEqual(outage.a, initial.a);
+        assert.deepEqual(outage.b.assignments, []);
+        const recovered = schedule(input, [report('a', 66000), report('b', 66000)], outage, { now: 66000 });
+        assert.deepEqual(recovered.a.assignments, initial.a.assignments);
+        assert.deepEqual(recovered.b.assignments, []);
+    });
     it('removes excess only after two remaining copies confirm reads', () => {
         const current = Object.fromEntries(['a', 'b', 'c'].map((id) => { return [id, { generation: 1, assignments: [{ taskId: 's', generation: 1, specVersion: 1, spec: { adapter: 'test' } }] }]; }));
         const reports = ['a', 'b', 'c'].map((id) => { return report(id, 1000, [{ taskId: 's', generation: 1, state: 'running', lastRead: 1000 }]); });

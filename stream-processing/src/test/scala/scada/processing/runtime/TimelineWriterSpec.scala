@@ -14,6 +14,14 @@ import scada.processing.infra.config.CheckpointApiConfig
 import scada.processing.infra.stomp.{StompFrame, StompSender}
 
 final class TimelineWriterSpec extends CatsEffectSuite:
+  test("checkpoint publication identity survives the gateway's JSON number round trip"):
+    val id = Some(OutputId(TaskIdentity("machine", "input", "live"), 1, 0))
+    val original = parse("""{"duration":0.0,"pieces":[{"start":1720000000000,"end":1.720000000004e12}]}""").toOption.get
+    val restored = parse("""{"pieces":[{"end":1720000000004,"start":1720000000000}],"duration":0}""").toOption.get
+    val changed = parse("""{"pieces":[{"end":1720000000005,"start":1720000000000}],"duration":0}""").toOption.get
+    assertEquals(TimelineWriter.checkpointIdentity(id, original), TimelineWriter.checkpointIdentity(id, restored))
+    assertNotEquals(TimelineWriter.checkpointIdentity(id, restored), TimelineWriter.checkpointIdentity(id, changed))
+
   private def endpoint(applied: ConcurrentLinkedQueue[Json], committedRevision: Int => Int = count => 42 + count,
       path: String => Unit = _ => ()): Resource[IO, HistoryClient] =
     Resource.make(IO.blocking {

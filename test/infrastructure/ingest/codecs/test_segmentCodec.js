@@ -42,6 +42,30 @@ describe('segmentCodec', function() {
         assert.throws(() => { return decode({...body,pieces:[{...head,end:3000,duration:2},tail],processorOutput}); }, /overlap/u);
     });
 
+    it('admits closed phase coverage in a replica delivery and keeps legacy deliveries readable', function() {
+        const machine = 'line-1';
+        const startTime = new Date(2000).toISOString();
+        const row = {machine,kind:'phase',name:'running',start_time:startTime,
+            end_time:new Date(5000).toISOString(),duration:3,updated_at:startTime};
+        const change = {origin:'01234567-89ab-cdef-0123-456789abcdef',position:'23',kind:'phase',startTime,row};
+        const receipt = {machine,committedOutputId:'closed-23'};
+        const decode = body => { return decodeSegment({payload:JSON.stringify({...receipt,...body})}); };
+        const segment = {type:'segment',timelineChange:change};
+        const correction = {type:'timeline-correction',timelineChanges:[change]};
+        assert.equal(decode(segment).phaseCoverage,undefined);
+        assert.deepEqual(decode({...segment,phaseCoverage:[[2000,5000]]}).phaseCoverage,[[2000,5000]]);
+        assert.deepEqual(decode({...correction,phaseCoverage:[[1000,5000],[6000,7000]]}).phaseCoverage,[[1000,5000],[6000,7000]]);
+        assert.throws(() => { return decode({...segment,phaseCoverage:[[1000,5000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({...correction,phaseCoverage:[[1000,3000],[3000,6000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({...correction,phaseCoverage:[[1000,3000]]}); }, /coverage/u);
+        const open = {...change,row:{...row,duration:0}};
+        assert.throws(() => { return decode({...segment,timelineChange:open,phaseCoverage:[[2000,5000]]}); }, /coverage/u);
+        const deleted = {...change,row:null};
+        assert.throws(() => { return decode({...correction,timelineChanges:[deleted],phaseCoverage:[[2001,5000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({...segment,type:'segment-delete',timelineChange:deleted,phaseCoverage:[[2000,5000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({type:'segment',name:'running',start:2000,end:5000,duration:3,phaseCoverage:[[2000,5000]]}); }, /coverage/u);
+    });
+
     it('transforms valid segment payload to record', async function() {
         const received = [];
         const collector = { accept: (record) => { return received.push(record); } };

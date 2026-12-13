@@ -1,4 +1,5 @@
 import http from 'http';
+import workerCheckpointRoutes from './workerCheckpointRoutes.js';
 import ingestHealthRoutes from './routes/ingestHealthRoutes.js';
 import historyRoutes from './routes/history/historyRoutes.js';
 import historyObservationRoute from './routes/history/historyObservationRoute.js';
@@ -33,6 +34,7 @@ export function createEdgeApi(dataAccess, options) {
         ...historyObservationRoute(dataAccess.history, opt.historyObservationMachines),
         ...historyRoutes(token, dataAccess.history, dataAccess.liveSegments),
         ...checkpointRoutes(token, checkpoints),
+        ...(opt.workerCheckpoint ? workerCheckpointRoutes(opt.workerCheckpoint) : []),
         ...metricRoutes
     ], { requestTimeoutMs: opt.requestTimeoutMs });
 }

@@ -103,6 +103,7 @@ export default function amqpSource(url, queue, collector, options = {}) {
         throw new TypeError('A predeclared AMQP source requires a queue name and forbids topology declarations');
     }
     if (![undefined, true, false].includes(settings.exclusive)) { throw new TypeError('AMQP exclusive must be boolean'); }
+    if (![undefined, true, false].includes(settings.requeueOnStop)) { throw new TypeError('AMQP requeueOnStop must be boolean'); }
     const pending = new Set();
     const state = {};
     const session = amqpSession(url, async (channel) => {

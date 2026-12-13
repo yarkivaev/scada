@@ -81,6 +81,18 @@ object TimelineWriter:
 
   private val canonical = Printer.noSpaces.copy(sortKeys = true)
 
+  // The checkpoint gateway round-trips JSON through JavaScript numbers.
+  private def checkpointJson(value: Json): Json = value.fold(
+    Json.Null, Json.fromBoolean,
+    number => Json.fromDoubleOrNull(if number.toDouble == 0 then 0d else number.toDouble),
+    Json.fromString,
+    values => Json.fromValues(values.map(checkpointJson)),
+    fields => Json.fromFields(fields.toIterable.map((key, item) => key -> checkpointJson(item)))
+  )
+
+  private[runtime] def checkpointIdentity(id: Option[OutputId], payload: Json): String =
+    identity(id, checkpointJson(payload))
+
   private[runtime] def identity(id: Option[OutputId], payload: Json): String =
     val context = id.fold(Json.Null): output =>
       val task = output.task

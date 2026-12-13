@@ -1,3 +1,6 @@
+import { correctionCoverage } from './phaseReplicaCoverage.js';
+import { decodePhaseCoverage } from './timelineReplica.js';
+
 export const historyReplicaProtocol = 'transactional-history-outbox-v2';
 
 export function historyReplication(value) {
@@ -23,9 +26,11 @@ function metadata(value, expected) {
     } catch { return null; }
 }
 
-function envelope({id, machine, segment: row, output_id: committedOutputId, epoch, origin}) {
+function envelope({id, machine, segment, output_id: committedOutputId, epoch, origin}) {
+    const row = segment.observedSingle ? segment.timelineChanges[0].row : segment;
+    const {phaseCoverage} = segment;
     if (Array.isArray(row.timelineChanges)) {
-        return JSON.stringify({type:'timeline-correction',machine,committedOutputId,timelineChanges:row.timelineChanges});
+        return JSON.stringify({type:'timeline-correction',machine,committedOutputId,timelineChanges:row.timelineChanges,phaseCoverage});
     }
     const deleted = !Object.hasOwn(row, 'name');
     const timelineChange = origin ? {
@@ -41,7 +46,7 @@ function envelope({id, machine, segment: row, output_id: committedOutputId, epoc
         start: new Date(row.start_time).getTime(), end: new Date(row.end_time).getTime(),
         duration: row.duration ?? 0, status: row.duration ? 'completed' : 'pending', tags,
         options: metadata(row.options, 'array'), properties: metadata(row.properties, 'object'),
-        ...(tags && { resolved: true }), ...(epoch !== null && { epoch: Number(epoch) }), committedOutputId, timelineChange
+        ...(tags && { resolved: true }), ...(epoch !== null && { epoch: Number(epoch) }), committedOutputId, timelineChange, phaseCoverage
     });
 }
 
@@ -54,8 +59,21 @@ export async function enableHistoryReplicaCapture(client, machine, fence, replic
     await client.query("SELECT set_config('scada.history_replica',$1,true)", [setting]);
 }
 
+function confirmedCoverage({expected,pieces,observedSingle,sealedReplay},timelineChanges) {
+    const coverage = sealedReplay ? undefined : correctionCoverage(expected,pieces);
+    if (!coverage || timelineChanges.some(change => { return !change.origin; })) { return undefined; }
+    if (observedSingle) {
+        const [change] = timelineChanges;
+        if (timelineChanges.length !== 1 || !change.row || coverage[0][0] !== Date.parse(change.row.start_time) ||
+            coverage[0][1] !== Date.parse(change.row.end_time)) { return undefined; }
+    }
+    try { return decodePhaseCoverage(coverage,timelineChanges); }
+    catch { return undefined; }
+}
+
 /** Repack only this output's trigger entries, while retaining each segment's monotonic position. */
-export async function compactHistoryReplicaCorrection(client, {machine,expected,pieces}, outputId) {
+export async function compactHistoryReplicaCorrection(client, correction, outputId) {
+    const {machine,expected,pieces,observedSingle} = correction;
     const starts = [...new Set([...expected,...pieces].map(row => { return row.start_time; }))];
     const {rows} = await client.query(`SELECT id,origin,segment FROM history_replica_outbox
         WHERE machine=$1 AND output_id IN (
@@ -68,8 +86,10 @@ export async function compactHistoryReplicaCorrection(client, {machine,expected,
         return {origin,position:id,kind:segment.kind,startTime:segment.start_time,
             row:Object.hasOwn(segment,'name') ? segment : null};
     });
+    const phaseCoverage = confirmedCoverage(correction,timelineChanges);
+    if (observedSingle && !phaseCoverage) { return; }
     await client.query('UPDATE history_replica_outbox SET segment=$2::jsonb WHERE id=$1',
-        [rows[0].id,JSON.stringify({timelineChanges})]);
+        [rows[0].id,JSON.stringify({timelineChanges,phaseCoverage,observedSingle})]);
     await client.query('DELETE FROM history_replica_outbox WHERE id = ANY($1::bigint[])',
         [rows.slice(1).map(row => { return row.id; })]);
 }

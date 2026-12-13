@@ -169,7 +169,8 @@ def main(args):
             nonlocal worker
             if worker is not None:
                 if not args.native:
-                    subprocess.run(["docker", "rm", "-f", prefix], stdout=subprocess.DEVNULL, timeout=30)
+                    subprocess.run(["docker", "stop", "--time", "3", prefix], stdout=subprocess.DEVNULL, check=True, timeout=60)
+                    subprocess.run(["docker", "rm", prefix], stdout=subprocess.DEVNULL, check=True, timeout=60)
                 elif worker.poll() is None:
                     worker.terminate()
                 worker.wait(timeout=30)

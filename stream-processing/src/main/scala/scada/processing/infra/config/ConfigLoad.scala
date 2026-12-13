@@ -28,12 +28,17 @@ final class ConfigLoad(
     val lease = leaseUrl(raw)
     val role = writerRole(raw)
     val held = env.contains("SUPERVISOR_LEASE_URL") || !env.contains("SUPERVISOR_LEASE_URL_HELD")
-    val brokerOutput = env.get("SUPERVISOR_SEGMENT_COMMAND_DESTINATION").filter(_.nonEmpty)
+    val brokerOutput = StreamProcessorEnvironment.commandDestination(env)
+    val declaredMachines = machines(raw)
+    val inputs = classifierInputs(raw, declaredMachines.map(_.id).toSet)
+    val activeMachines = classifyGroup(declaredMachines)
+    require(inputs.isEmpty || activeMachines.forall(machine => inputs.exists(_.machine == machine.id)),
+      "Every active calculation requires a declared input queue")
     require(brokerOutput.isDefined || !historyOn || epoch.exists(_ >= 1L), "Local history requires a positive writer epoch")
     require(!historyOn || lease.exists(_.nonEmpty), "Local history requires a lease url")
     val loaded = AppConfig(
       connectivity(raw),
-      classifyGroup(machines(raw)),
+      activeMachines,
       routing(raw.getConfig("routing")),
       seeding(raw),
       health(raw),
@@ -43,10 +48,47 @@ final class ConfigLoad(
       lease,
       role,
       held,
-      brokerOutput
+      brokerOutput,
+      inputs
     )
     profile.validate(raw, loaded)
     loaded
+
+  private def classifierInputs(raw: Config, machines: Set[MachineId]): List[ClassifierInput] =
+    if !raw.hasPath("classifier-inputs") then Nil
+    else
+      val inputs = raw.getConfigList("classifier-inputs").asScala.toList.map: source =>
+        val machine = MachineId(source.getString("machine"))
+        val host = source.getString("address.host")
+        val port = source.getInt("address.port")
+        val vhost = source.getString("vhost")
+        val queue = source.getString("queue")
+        val login = source.getString("credentials.login")
+        val passcode = source.getString("credentials.passcode")
+        require(machines(machine) && host.nonEmpty && port >= 1 && port <= 65535
+          && vhost.nonEmpty && queue.matches("[^\\s/]+") && login.nonEmpty && passcode.nonEmpty,
+          "Invalid assigned classifier input")
+        ClassifierInput(machine, host, port, vhost, queue, login, passcode,
+          !source.hasPath("tls") || source.getBoolean("tls"), classifierStream(source))
+      val unique = inputs.map(source => (source.machine, source.host, source.port, source.vhost, source.queue)).distinct
+      require(inputs.nonEmpty && unique.size == inputs.size, "Classifier input queues must be nonempty and unique")
+      inputs.groupBy(_.machine).values.foreach: assigned =>
+        val streams = assigned.flatMap(_.stream)
+        require(streams.isEmpty || streams.size == assigned.size &&
+          streams.map(_.sourceId).distinct.size == streams.size && streams.exists(_.decisionDestination.isEmpty),
+          "An assigned stream set requires unique sources and at least one observation stream")
+      inputs
+
+  private def classifierStream(input: Config): Option[ClassifierStream] =
+    Option.when(input.hasPath("stream")) {
+      val source = input.getConfig("stream")
+      val id = source.getString("source-id")
+      val incarnation = source.getString("incarnation")
+      val destination = Option.when(source.hasPath("decision-destination"))(source.getString("decision-destination"))
+      require(id.matches("[A-Za-z0-9._:/-]{1,160}") && incarnation.matches("[A-Za-z0-9._-]{1,160}") &&
+        destination.forall(_.matches("/amq/queue/[^\\s/]+")), "Invalid assigned classifier stream")
+      ClassifierStream(id, incarnation, destination, source.hasPath("binding-input") && source.getBoolean("binding-input"))
+    }
 
   private def writerEpoch(raw: Config): Option[Long] =
     val configured = if raw.hasPath("history.writer-epoch") then Some(raw.getLong("history.writer-epoch")) else None
@@ -154,7 +196,8 @@ final class ConfigLoad(
       raw.getConfigList("segments").asScala.toList.map(segmentDef),
       if raw.hasPath("tags") then raw.getConfigList("tags").asScala.toList.map(tagDef) else Nil,
       raw.getInt("window"),
-      profile.mode(raw)
+      profile.mode(raw),
+      raw.hasPath("close-transition-at-next-observation") && raw.getBoolean("close-transition-at-next-observation")
     )
 
   private def segmentDef(raw: Config): SegmentDef =

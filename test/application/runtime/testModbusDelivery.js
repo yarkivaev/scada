@@ -14,6 +14,21 @@ describe('Queued Modbus measurements', () => {
         assert.equal(typeof queued[0].event.eventId,'string');
         assert.deepEqual(queued[0].recipients,destinations);
     });
+    it('stores the configured origin alongside the unchanged measurement before publication', async () => {
+        const queued = [];
+        const spec = { delivery: 'spooled', url: 'mqtt://unused', config: {}, observationOrigin: 'edge-1',
+            sinks: [{ id: 'legacy-owner', type: 'amqp', url: 'amqp://owner' }] };
+        const context = { deliveryQueue: { async accept(event) { queued.push(event); } } };
+        const publish = (_url, config) => {
+            return {
+                start() { return config.output.write([{ topic: 'MX210/icht-2/GET/AI1/VALUE', payload: '{"ts":1,"value":4}' }]); }
+            };
+        };
+        await modbusDelivery(spec, context, publish).start();
+        assert.equal(queued[0].body.toString(), '{"ts":1,"value":4}');
+        assert.deepEqual(queued[0].options, { headers: { 'scada-collector-origin': 'edge-1' } });
+        assert.throws(() => { return modbusDelivery({ ...spec, observationOrigin: '' }, context, publish); }, /Invalid Modbus observation origin/u);
+    });
 });
 it('routes grouped serial bus observations only to each owning history receiver', async () => {
     const queued = [];

@@ -26,9 +26,10 @@ private[runtime] object ClassifyTape:
           next.state.parameters.keySet == head.values.keySet
       yield segment(continuing.copy(end = head.phase.end))
 
-  def project(classifier: ObservedSegmentation, history: History, prefix: Option[HistoryState]): Projection =
+  def project(classifier: ObservedSegmentation, history: History, prefix: Option[HistoryState],
+      transitionWindow: Option[Int] = None): Projection =
     val closed = Vector.newBuilder[HistorySegment]
-    val last = advance(classifier, history.rows.iterator, prefix, segments => closed ++= segments)
+    val last = advance(classifier, history.rows.iterator, prefix, segments => closed ++= segments, transitionWindow)
     Projection(closed.result() ++ last.segment.map(segment), last)
 
   def calculate(classifier: ObservedSegmentation, history: History, prefix: Option[HistoryState]): Vector[HistorySegment] =
@@ -39,7 +40,7 @@ private[runtime] object ClassifyTape:
     val remove = history.rows.size - retain
     if remove <= 0 then history -> prefix
     else
-      val last = advance(classifier, history.rows.iterator.take(remove), prefix, _ => ())
+      val last = advance(classifier, history.rows.iterator.take(remove), prefix, _ => (), None)
       val tail = TreeMap.from(history.rows.iterator.drop(remove))
       val retainedIds = tail.valuesIterator.flatMap(_.valuesIterator).map(_.eventId).toSet
       History(tail, retainedIds) -> checkpoint(last)
@@ -47,19 +48,19 @@ private[runtime] object ClassifyTape:
   def checkpoint(state: State): Option[HistoryState] =
     state.time.map(time => HistoryState(time, state.parameters, state.segment.map(segment)))
 
-  def step(classifier: ObservedSegmentation, state: State, time: Long, group: Map[String, Observation])
+  def step(classifier: ObservedSegmentation, state: State, time: Long, group: Map[String, Observation], transitionWindow: Option[Int] = None)
       : ObservedSegmentation.Result =
-    classifier.step(state, Sample(time, values(group)))
+    ObservedPhaseStep(classifier, state, Sample(time, values(group)), transitionWindow)
 
   private def values(group: Map[String, Observation]): Map[String, Double] =
     group.map((channel, point) => channel -> point.value)
 
   private def advance(classifier: ObservedSegmentation, rows: Iterator[(Long, Map[String, Observation])],
-      prefix: Option[HistoryState], emit: Vector[HistorySegment] => Unit): State =
+      prefix: Option[HistoryState], emit: Vector[HistorySegment] => Unit, transitionWindow: Option[Int]): State =
     val initial = prefix.fold(classifier.initial(None)): seed =>
       State(Some(seed.position), seed.parameters, seed.segment.map(s => Timeline.Interval(s.name, s.start, s.end)))
     rows.foldLeft(initial):
       case (state, (time, group)) =>
-        val next = step(classifier, state, time, group)
+        val next = step(classifier, state, time, group, transitionWindow)
         emit(next.outputs)
         next.state

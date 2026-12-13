@@ -1,6 +1,6 @@
 import segmentNormalize from '../../../domain/segment/normalize.js';
 import { writeFence } from '../../persistence/pg/segmentWriteFence.js';
-import { decodeTimelineChange, decodeTimelineChanges } from '../../persistence/pg/timelineReplica.js';
+import { decodePhaseCoverage, decodeTimelineChange, decodeTimelineChanges } from '../../persistence/pg/timelineReplica.js';
 import processingErrorLog from '../processingErrorLog.js';
 
 /**
@@ -74,6 +74,7 @@ function correctionRecord(body) {
 }
 
 function persistedRecord(parsed) {
+    if (Object.hasOwn(parsed,'phaseCoverage')) { throw new TypeError('Phase coverage requires a timeline replica delivery'); }
     if (parsed.type === 'split-family') { return familyRecord(parsed); }
     if (parsed.type === 'phase-transition') { return transitionRecord(parsed); }
     return segmentNormalize(parsed);
@@ -83,6 +84,17 @@ function timelineDelivery(body, committedOutputId, hasFence) {
     if (hasFence) { throw new TypeError('A timeline change must be a replica delivery'); }
     writeFence({outputId:committedOutputId});
     const record = body.type === 'timeline-correction' ? decodeTimelineChanges(body) : decodeTimelineChange(body);
+    if (Object.hasOwn(body,'phaseCoverage')) {
+        const coverage = decodePhaseCoverage(body.phaseCoverage,record.timelineChanges ?? [record.timelineChange]);
+        if (record.timelineChange) {
+            const {row} = record.timelineChange;
+            if (!row || coverage.length !== 1 || coverage[0][0] !== Date.parse(row.start_time) ||
+                coverage[0][1] !== Date.parse(row.end_time)) {
+                throw new TypeError('Invalid observed phase replica coverage');
+            }
+        }
+        record.phaseCoverage = coverage;
+    }
     return {...record,committedOutputId,body};
 }
 
@@ -108,7 +120,7 @@ function recoveredJoin(record, body) {
 
 function processorDelivery(parsed, body, output) {
     if (Object.hasOwn(parsed,'fence') || Object.hasOwn(parsed,'committedOutputId') ||
-        Object.hasOwn(body,'timelineChange') || Object.hasOwn(body,'timelineChanges') ||
+        Object.hasOwn(body,'timelineChange') || Object.hasOwn(body,'timelineChanges') || Object.hasOwn(body,'phaseCoverage') ||
         ['segment-delete','timeline-correction'].includes(body.type)) {
         throw new TypeError('Invalid processor output envelope');
     }

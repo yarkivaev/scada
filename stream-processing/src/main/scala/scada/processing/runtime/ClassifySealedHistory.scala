@@ -10,6 +10,13 @@ private[runtime] object ClassifySealedHistory:
     val page = Json.obj("until" -> Json.fromLong(points.lastOption.fold(0L)(_.time)))
     LocalHistory.commitRows(machine, result, Json.obj("page" -> page))
 
+  /** Recover completed spans only inside the requested interval. */
+  def closedRows(machine: MachineConfig, accepted: Vector[Observation], start: Long, end: Long): Vector[Json] =
+    rows(machine, accepted.sortBy(_.time)).map(HistoryBus.message(machine.id, _)).filter: row =>
+      val cursor = row.hcursor
+      cursor.get[Double]("duration").exists(_ > 0) &&
+        cursor.get[Long]("start").exists(_ >= start) && cursor.get[Long]("end").exists(_ <= end)
+
   /** Compare complete projections. Leave a changing open phase to the live classifier. */
   def replacements(machine: MachineConfig, accepted: Vector[Observation], delayed: Vector[Observation]): Vector[Json] =
     val original = accepted.sortBy(_.time)

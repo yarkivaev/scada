@@ -12,11 +12,14 @@ function reportFailure(error) {
     process.stderr.write(`amqp consume failed ${error.message}\n`);
 }
 async function closeLive(live, ctx) {
+    function closeChannel() { return live.channel?.close(); }
+    function drain() { return ctx.drain?.(live.channel); }
+    function cancel() { return live.tag ? live.channel.cancel(live.tag) : undefined; }
+    // Closing returns unsettled deliveries before RabbitMQ promotes the next single active consumer.
+    const actions = ctx.requeueOnStop ? [closeChannel, drain] : [cancel, drain, closeChannel];
     try {
         await brokerClose([
-            () => { return live.tag ? live.channel.cancel(live.tag) : undefined; },
-            () => { return ctx.drain?.(live.channel); },
-            () => { return live.channel?.close(); },
+            ...actions,
             () => { return live.connection?.close(); }
         ], ctx.stopTimeoutMs, 'AMQP cleanup', () => { destroyConnection(live.connection); });
     } catch (error) { ctx.state.fatal = error; throw error; }
@@ -117,7 +120,7 @@ export default function amqpSession(url, subscribeChannel, options = {}) {
     positive(options.connectTimeoutMs ?? 5000, 'connectTimeoutMs');
     const ctx = {
         stopTimeoutMs: options.stopTimeoutMs ?? 5000, connectTimeoutMs: options.connectTimeoutMs ?? 5000,
-        url, subscribe: subscribeChannel, drain: options.drain,
+        url, subscribe: subscribeChannel, drain: options.drain, requeueOnStop: options.requeueOnStop,
         connect: options.connect || connectBroker,
         schedule: options.schedule || setTimeout,
         clear: options.clear || clearTimeout,
