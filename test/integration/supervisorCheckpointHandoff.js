@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
@@ -368,6 +369,18 @@ async function assignedStreamHandoff(configFile, firstBroker) {
     const queueA = 'fixture.jvm.stream.telemetry-a.v1';
     const queueB = 'fixture.jvm.stream.telemetry-b.v1';
     const kiosk = 'fixture.jvm.stream.kiosk.v1';
+    const journalId = (kind, id) => {
+        return `v1:${createHash('sha256').update(JSON.stringify([kind, id])).digest('hex')}`;
+    };
+    async function append(brokerInput, queue, { kind, id, body, originalRoute }) {
+        const eventId = journalId(kind, id);
+        brokerInput.sendToQueue(queue, Buffer.from(JSON.stringify(body)), { persistent: true, messageId: eventId,
+            headers: { 'x-journal-event-id': eventId, 'x-journal-routing-key': originalRoute } });
+        await brokerInput.waitForConfirms();
+    }
+    async function appendPoint(brokerInput, queue, id, ts, value) {
+        await append(brokerInput, queue, { kind: 'telemetry', id, body: { eventId: id, ts, value }, originalRoute: route });
+    }
     const streamGateway = spawnGateway('stream');
     const jar = process.env.SCADA_TEST_SUPERVISOR_JAR ?? process.argv[2];
     let originalWorker;
@@ -401,46 +414,45 @@ async function assignedStreamHandoff(configFile, firstBroker) {
         await configure(proxyA.port, proxyB.port);
         await appoint(gateway, 7);
         originalWorker = await startWorker(configFile, 7, gateway, outputQueue, jar);
-        await send(home, 'stream-open', start, 42, queueA);
+        await appendPoint(home, queueA, 'stream-open', start, 42);
         const opened = await collect(home, row => { return row.name === 'hot' && row.duration === 0; }, outputQueue);
         assert.equal(opened.start, start);
         assert.equal(opened.processorOutput.generation, 7);
         const segmentId = await apply(opened, 0);
-        const decision = { eventId: 'stream-kiosk-decision', machine, segmentId, reason: 'inspection',
-            properties: { operatorId: 'fixture-operator' } };
-        home.sendToQueue(kiosk, Buffer.from(JSON.stringify(decision)), { persistent: true, messageId: decision.eventId });
-        await home.waitForConfirms();
-        await send(alternate, 'stream-continue-b', start + 2000, 43, queueB);
-        const received = await collect(home, row => { return row.eventId === decision.eventId; }, decisionQueue);
-        assert.deepEqual(received, { ...decision, streamGeneration: 7 });
-        const annotation = { targetId: phase, commandId: received.eventId, expectedRevision: 1,
+        const decision = { event_id: 'stream-kiosk-decision', machine, start: start / 1000, tags: ['inspection'],
+            user: 'fixture-operator', decided_at: start / 1000 + 1, properties: { source: 'kiosk' } };
+        await append(home, kiosk, { kind: 'kiosk', id: decision.event_id, body: decision, originalRoute: 'icht2' });
+        await appendPoint(alternate, queueB, 'stream-continue-b', start + 2000, 43);
+        const received = await collect(home, row => { return row.event_id === decision.event_id; }, decisionQueue);
+        assert.deepEqual(received, decision);
+        const annotation = { targetId: phase, commandId: received.event_id, expectedRevision: 1,
             markup: [{ segmentId, expectedSegmentRevision: 1, start: start + 500, end: start + 1500,
-                value: received.reason, data: received.properties }] };
+                value: received.tags[0], data: received.properties }] };
         const note = await canonical.commit(annotation, { writer: segmentWriter, markup: editor });
         await until(() => { return proxyA.acknowledgements.length >= 2 && proxyB.acknowledgements.length >= 1; },
             'The JVM did not reach ACK for the three Stream inputs');
         const before = await checkpointRecord(offsetPaths.checkpoint);
         assert.deepEqual(before.checkpoint.state.streamAnchors, {
-            a: { incarnation: 'a-v1', offset: '0', eventId: 'stream-open' },
-            b: { incarnation: 'b-v1', offset: '0', eventId: 'stream-continue-b' },
-            kiosk: { incarnation: 'kiosk-v1', offset: '0', eventId: decision.eventId }
+            a: { incarnation: 'a-v1', offset: '0', eventId: journalId('telemetry', 'stream-open') },
+            b: { incarnation: 'b-v1', offset: '0', eventId: journalId('telemetry', 'stream-continue-b') },
+            kiosk: { incarnation: 'kiosk-v1', offset: '0', eventId: journalId('kiosk', decision.event_id) }
         });
         await stopProcess(originalWorker, 'SIGKILL');
         await configure(addresses.port, secondPort);
         await appoint(gateway, 8);
         nextWorker = await startWorker(configFile, 8, gateway, outputQueue, jar);
 
-        await send(alternate, 'stream-resumed', start + 3000, 44, queueB);
+        await appendPoint(alternate, queueB, 'stream-resumed', start + 3000, 44);
         await until(async () => {
             return (await checkpointRecord(offsetPaths.checkpoint)).checkpoint.state.streamAnchors.b.offset === '1';
         }, 'The cold JVM did not continue from the saved telemetry position');
-        await send(home, 'stream-closing', start + 4000, 0, queueA);
+        await appendPoint(home, queueA, 'stream-closing', start + 4000, 0);
         const closed = await collect(home, row => { return row.name === 'hot' && row.duration > 0; }, outputQueue);
         assert.equal(closed.start, start);
         assert.ok(closed.end >= start + 3000 && closed.end <= start + 4000);
         assert.equal(closed.processorOutput.generation, 8);
         assert.equal(await apply(closed, 2, segmentId), segmentId);
-        assert.deepEqual((await canonical.readReceipt(phase, decision.eventId)).result, note);
+        assert.deepEqual((await canonical.readReceipt(phase, decision.event_id)).result, note);
         assert.equal((await canonical.readChange(phase, 2)).markup[0].value, 'inspection');
         assert.equal((await home.checkQueue(decisionQueue)).messageCount, 0);
         const after = await checkpointRecord(offsetPaths.checkpoint);

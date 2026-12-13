@@ -88,10 +88,11 @@ final class ProcessingApplication(profile: RuntimeProfile):
                 database.fold(ClassifyLateInput.forward(sender, machine.id.raw, observations, predeclared = checkpoint.isDefined))(
                   ClassifyLateInput.save(_, machine.id.raw, observations)) *>
                   Logger[IO].warn(s"Deferred ${observations.size} observations beyond the replay window for ${machine.id.raw}"),
-                decide = (destination, body, owner) => IO.randomUUID.flatMap { receipt =>
-                  val identified = body.mapObject(_.add("streamGeneration", Json.fromLong(owner)))
+                decide = (destination, body, owner, legacyWire) => IO.randomUUID.flatMap { receipt =>
+                  val identified = if legacyWire then body else body.mapObject(_.add("streamGeneration", Json.fromLong(owner)))
                   val frame = StompFrame.send(destination, "", identified.noSpaces)
-                  sender.send(frame.copy(headers = frame.headers.updated("receipt", receipt.toString)))
+                  val headers = frame.headers.updated("receipt", receipt.toString).updated("x-scada-stream-generation", owner.toString)
+                  sender.send(frame.copy(headers = headers))
                 })
               checkpoint match
                 case Some(edge) => Stream.resource(ClassifyStreams.openEdge(machine, ports, edge)).flatMap: (classifier, renewal) =>

@@ -139,7 +139,8 @@ final class ClassifyStreams private (
             ()
           })
     } *> output.value.deferred.traverse_(points => journal.fold(ports.defer(points))(_.defer(points))) *>
-      output.value.decision.traverse_(decision => ports.decide(decision.destination, decision.body, ownership))
+      output.value.decision.traverse_(decision =>
+        ports.decide(decision.destination, decision.body, ownership, decision.legacyWire.contains(true)))
     ports.outputScope.fold(attempt)(_.within(output.id)(attempt))
 
   private val brokerWorker = StreamWorker(processor, store, (_, output) => publish(output))
@@ -271,7 +272,8 @@ final case class ClassifyPorts(
     outputScope: Option[OutputScope] = None,
     defer: Vector[Observation] => IO[Unit] = _ => IO.raiseError(IllegalStateException("A late observation store is required")),
     coalescePending: Boolean = false,
-    decide: (String, Json, Long) => IO[Unit] = (_, _, _) => IO.raiseError(IllegalStateException("A durable decision output is required"))
+    decide: (String, Json, Long, Boolean) => IO[Unit] =
+      (_, _, _, _) => IO.raiseError(IllegalStateException("A durable decision output is required"))
 )
 final case class StreamState(
     pool: HistoryPool, tapes: Map[Long, History], stored: Vector[Json],

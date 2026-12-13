@@ -38,6 +38,9 @@ private[processing] object AmqpClassifierInput:
 
   private def text(delivery: Delivery): String = new String(delivery.getBody, StandardCharsets.UTF_8)
 
+  private def header(delivery: Delivery, name: String): Option[String] =
+    Option(delivery.getProperties.getHeaders).flatMap(values => Option(values.get(name))).map(_.toString)
+
   /** Deliver only observations and an ACK bound to the broker channel that delivered each one. */
   def stream(input: ClassifierInput, aliases: List[AliasMapping], prefetch: Int): Stream[IO, (Observation, IO[Unit])] =
     deliveries(input, prefetch, None).flatMap { (channel, delivery) =>
@@ -84,16 +87,25 @@ private[processing] object AmqpClassifierInput:
   private def record(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping],
       delivery: Delivery, eventId: String): Either[StreamDecision, Observation] =
     val body = text(delivery)
+    val journal = header(delivery, "x-journal-event-id")
+    require(journal.forall(_ == eventId), "Journal event ID differs from the AMQP message ID")
     descriptor.decisionDestination match
       case Some(destination) =>
         val decision = parse(body).fold(error => throw error, identity)
-        require(decision.hcursor.get[String]("eventId").contains(eventId) &&
-          decision.hcursor.get[String]("machine").contains(input.machine.raw), "Invalid operator decision stream delivery")
-        Left(StreamDecision(destination, decision))
+        val cursor = decision.hcursor
+        val legacy = journal.nonEmpty && cursor.get[String]("event_id").exists(_.matches("[A-Za-z0-9_-]{1,120}"))
+        require((legacy || cursor.get[String]("eventId").contains(eventId)) &&
+          cursor.get[String]("machine").contains(input.machine.raw), "Invalid operator decision stream delivery")
+        Left(StreamDecision(destination, decision, Option.when(legacy)(true)))
       case None =>
-        val point = observation(delivery, aliases, body, Some(eventId)).filter(_.eventId == eventId)
+        val point = journal match
+          case Some(_) =>
+            header(delivery, "x-journal-routing-key")
+              .flatMap(ClassifierObservation.decode(_, body, aliases, Some(eventId))).map(_.copy(eventId = eventId))
+          case None => observation(delivery, aliases, body, Some(eventId)).filter(_.eventId == eventId)
+        val decoded = point
           .getOrElse(throw IllegalStateException("Invalid observation stream delivery"))
-        Right(point)
+        Right(decoded)
 
   /** A Stream is replayed from its last applied event, inclusive, so retention/recreation cannot silently skip data. */
   def replay(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping],
