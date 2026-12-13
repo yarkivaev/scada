@@ -23,7 +23,7 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
   private val journalIds = assigned.map((_, stream) => stream.sourceId -> stream.incarnation).toMap
   private val telemetry = assigned.collect { case (_, stream) if stream.decisionDestination.isEmpty => stream.sourceId }
   private val classifier = ObservedSegmentation(machine.segments, machine.window, Vector.empty)
-  private val rules = ClassifyStreams.rulesOf(machine)
+  private val rules = CompactClassifyStreams.rulesOf(machine, aliases)
   private val maxBuffered = 24000
   private val batchCredit = 24000
   private final case class Running(checkpoint: Option[StreamRecovery], classifier: State,
@@ -162,3 +162,14 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
             "properties" -> computed.properties.asJson)
           geometry.mapObject(_.add("data", data))
     }
+
+private[runtime] object CompactClassifyStreams:
+  def rulesOf(machine: MachineConfig, aliases: List[AliasMapping]): String =
+    HistoryClient.fingerprint(Json.obj(
+      "implementation" -> "compact-phase/1".asJson,
+      "window" -> machine.window.asJson,
+      "closeTransitionAtNextObservation" -> machine.closeTransitionAtNextObservation.asJson,
+      "segments" -> machine.segments.map(_.toString).asJson,
+      "tags" -> machine.tags.map(_.toString).asJson,
+      "aliases" -> aliases.map(row => Json.arr(row.topic.asJson, row.metric.asJson)).asJson
+    ))

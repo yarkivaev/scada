@@ -30,6 +30,14 @@ final class ProcessingApplication(profile: RuntimeProfile):
         "historyProtocols" -> io.circe.Json.arr(profile.historyProtocols.map(io.circe.Json.fromString)*)).noSpaces).as(ExitCode.Success)
       case "--check" :: path :: Nil => configure(path, sys.env).as(ExitCode.Success)
       case "--check" :: _ => IO.raiseError(IllegalArgumentException("Usage: supervisor --check CONFIG"))
+      case "--compact-rules" :: path :: Nil =>
+        configure(path, sys.env).flatMap { (config, _) =>
+          config.machines.sortBy(_.id.raw).traverse_ { machine =>
+            val aliases = config.routing.aliases.getOrElse(machine.id, Nil)
+            IO.println(s"${machine.id.raw} ${CompactClassifyStreams.rulesOf(machine, aliases)}")
+          }
+        }.as(ExitCode.Success)
+      case "--compact-rules" :: _ => IO.raiseError(IllegalArgumentException("Usage: supervisor --compact-rules CONFIG"))
       case _ => configure(args.headOption.getOrElse(defaultPath), sys.env).flatMap { case (config, checkpoint) =>
         config.streamProcessorCommandDestination.fold(legacyLive(config))(brokerLive(config, _, checkpoint))
       }.as(ExitCode.Success)
