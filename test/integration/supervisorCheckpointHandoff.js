@@ -177,8 +177,8 @@ async function restartInfrastructure() {
     }, 'RabbitMQ did not accept AMQP after restarting', 300);
 }
 
-async function checkpointRecord(path) {
-    const { kvs } = await stateCall('/v3/kv/range', { key: Buffer.from(path).toString('base64') });
+async function checkpointRecord(path, call = stateCall) {
+    const { kvs } = await call('/v3/kv/range', { key: Buffer.from(path).toString('base64') });
     return kvs?.[0] ? JSON.parse(Buffer.from(kvs[0].value, 'base64').toString()) : null;
 }
 
@@ -347,11 +347,55 @@ let gatewayProcess;
 let writer;
 let markup;
 const gatewayScript = fileURLToPath(new URL('./edgeCheckpointServer.js', import.meta.url));
-function spawnGateway(scenario = "queue") {
-    const env = { ...process.env, ETCD_TEST_URL: infrastructure.stateUrl, EDGE_CHECKPOINT_CONTROL_TEST_URL: infrastructure.controlUrl, EDGE_CHECKPOINT_TEST_SCENARIO: scenario };
+function spawnGateway(scenario = 'queue', stateUrl = infrastructure.stateUrl) {
+    const env = { ...process.env, ETCD_TEST_URL: stateUrl, EDGE_CHECKPOINT_CONTROL_TEST_URL: infrastructure.controlUrl, EDGE_CHECKPOINT_TEST_SCENARIO: scenario };
     return spawn(process.execPath, [gatewayScript], { env, stdio: ['ignore', 'pipe', 'inherit'] });
 }
-async function assignedStreamHandoff(configFile, firstBroker, compact = false) {
+
+async function withCompactQuorum(run) {
+    const network = `compact-jvm-quorum-${process.pid}`;
+    const names = [0, 1, 2].map(index => { return `${network}-${index}`; });
+    const members = names.map(name => { return `${name}=http://${name}:2380`; }).join(',');
+    const image = process.env.SCADA_TEST_ETCD_IMAGE ?? 'gcr.io/etcd-development/etcd:v3.5.17';
+    await docker('docker', ['network', 'create', network]);
+    try {
+        const starts = await Promise.allSettled(names.map(name => {
+            return docker('docker', ['run', '-d', '--name', name, '--network', network, '--memory', '256m',
+                '-p', '127.0.0.1::2379', '--entrypoint', '/usr/local/bin/etcd', image, '--name', name,
+                '--listen-client-urls', 'http://0.0.0.0:2379', '--advertise-client-urls', `http://${name}:2379`,
+                '--listen-peer-urls', 'http://0.0.0.0:2380', '--initial-advertise-peer-urls', `http://${name}:2380`,
+                '--initial-cluster', members]);
+        }));
+        const failed = starts.find(result => { return result.status === 'rejected'; });
+        if (failed) { throw failed.reason; }
+        const endpoints = await Promise.all(names.slice(0, 2).map(async name => {
+            return `http://127.0.0.1:${await fixturePort(name, 2379)}`;
+        }));
+        const call = controlClient({ endpoints, timeoutMs: 1000 });
+        async function available() {
+            try {
+                await call('/v3/kv/range', { key: Buffer.from('/fixture/jvm-compact/ready').toString('base64') });
+                return true;
+            } catch { return false; }
+        }
+        await until(available, 'Three-member fixture did not establish a quorum');
+        await docker('docker', ['stop', '-t', '1', names[2]]);
+        await until(available, 'Two-member majority did not establish a quorum');
+        const statuses = await Promise.all(endpoints.map(endpoint => {
+            return controlClient({ endpoints: [endpoint], timeoutMs: 1000 })('/v3/maintenance/status', {});
+        }));
+        assert.equal(statuses[0].header.cluster_id, statuses[1].header.cluster_id);
+        assert.equal(statuses[0].leader, statuses[1].leader);
+        await run({ stateUrl: endpoints[0], call });
+        process.stdout.write('Compact JVM fixture used a three-member etcd cluster with exactly two running members under 256 MiB limits\n');
+    } finally {
+        await Promise.allSettled(names.map(name => { return docker('docker', ['rm', '-f', name]); }));
+        await docker('docker', ['network', 'rm', network]);
+    }
+}
+async function assignedStreamHandoff(configFile, firstBroker, quorum) {
+    const compact = Boolean(quorum);
+    const catalogCall = quorum?.call ?? stateCall;
     const secondContainer = process.env.EDGE_CHECKPOINT_TEST_SECOND_BROKER;
     const secondPort = await fixturePort(secondContainer, 5672);
     const secondUrl = new URL(addresses.href);
@@ -361,7 +405,7 @@ async function assignedStreamHandoff(configFile, firstBroker, compact = false) {
     const [proxyA, proxyB] = await Promise.all([holdAcks(addresses.port), holdAcks(secondPort)]);
     const root = compact ? '/fixture/jvm-compact' : '/fixture/jvm-stream';
     const offsetPaths = checkpointAddresses(`${root}/state`, { targetId: target, task }, null, null, true);
-    const streamStore = etcdSegmentStore(stateCall, { prefix: `${root}/state`, ttl: 120 });
+    const streamStore = etcdSegmentStore(catalogCall, { prefix: `${root}/state`, ttl: 120 });
     const canonical = segmentAuthority(streamStore);
     const phase = compact ? 'fixture/compact-phase' : 'fixture/stream-phase';
     const queuePrefix = compact ? 'fixture.jvm.compact' : 'fixture.jvm.stream';
@@ -382,7 +426,7 @@ async function assignedStreamHandoff(configFile, firstBroker, compact = false) {
     async function appendPoint(brokerInput, queue, id, ts, value) {
         await append(brokerInput, queue, { kind: 'telemetry', id, body: { eventId: id, ts, value }, originalRoute: route });
     }
-    const streamGateway = spawnGateway(compact ? 'compact' : 'stream');
+    const streamGateway = spawnGateway(compact ? 'compact' : 'stream', quorum?.stateUrl);
     const jar = process.env.SCADA_TEST_SUPERVISOR_JAR ?? process.argv[2];
     let originalWorker;
     let nextWorker;
@@ -433,11 +477,11 @@ async function assignedStreamHandoff(configFile, firstBroker, compact = false) {
             assert.equal(savedOpen.checkpoint.kind, 'rabbitmq-stream-recovery-v1');
             assert.equal(savedOpen.checkpoint.sources.length, 3);
             assert.ok(Buffer.byteLength(JSON.stringify(savedOpen.checkpoint)) < 4096);
-            assert.deepEqual((await checkpointRecord(offsetPaths.checkpoint)).checkpoint,
+            assert.deepEqual((await checkpointRecord(offsetPaths.checkpoint, catalogCall)).checkpoint,
                 { revision: 0, kind: 'stream-recovery-lease' });
             await until(() => { return proxyA.acknowledgements.length >= 1 && proxyB.acknowledgements.length >= 1; },
                 'Compact JVM did not reach ACK on both brokers after snapshot');
-            const expired = await checkpointRecord(offsetPaths.owner);
+            const expired = await checkpointRecord(offsetPaths.owner, catalogCall);
             const decision = { event_id: 'compact-kiosk-decision', machine, start: start / 1000, tags: ['inspection'],
                 user: 'fixture-operator', decided_at: start / 1000 + 1, properties: { source: 'kiosk' },
                 splits: [{ start: start / 1000, end: start / 1000 + 0.5, tag: 'inspection' },
@@ -484,7 +528,7 @@ async function assignedStreamHandoff(configFile, firstBroker, compact = false) {
                 [opened.segmentId, start, start + 500, 'inspection', decision.properties],
                 [opened.segmentId, start + 500, start + 1000, 'maintenance', decision.properties]
             ]);
-            assert.deepEqual((await checkpointRecord(offsetPaths.checkpoint)).checkpoint,
+            assert.deepEqual((await checkpointRecord(offsetPaths.checkpoint, catalogCall)).checkpoint,
                 { revision: 0, kind: 'stream-recovery-lease' });
             assert.equal((await home.checkQueue(outputQueue)).messageCount, 0);
             process.stdout.write('Real JVM rebuilt compact recovery after SIGKILL and closed the original phase UUID without full checkpoints\n');
@@ -636,7 +680,7 @@ try {
     await until(async () => { return !(await workerOwner()); }, 'Prior worker lease did not expire', 225);
     await assignedHandoff(config, recoveredGateway, broker);
     await assignedStreamHandoff(config, broker);
-    await assignedStreamHandoff(config, broker, true);
+    await withCompactQuorum(quorum => { return assignedStreamHandoff(config, broker, quorum); });
 } finally {
     await Promise.all([first, second, restarted, gatewayProcess].map(child => { return stopProcess(child, 'SIGKILL'); }));
     if (writer) { await store.release(writer); }
