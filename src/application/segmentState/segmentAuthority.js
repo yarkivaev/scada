@@ -2,7 +2,7 @@ import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
 import segmentChanges from './segmentChanges.js';
 import segmentCommand, { commandError } from './segmentCommand.js';
 import { checkMarkupBase, independentMarkup } from './segmentMarkupEdits.js';
-import { canAdvanceStreamRecovery } from './streamRecoveryCheckpoint.js';
+import { canAdvanceStreamRecovery, canReplaceStreamRules } from './streamRecoveryCheckpoint.js';
 
 const commitAttempts = 3;
 const auditedRefusals = new Set([
@@ -18,12 +18,16 @@ function replay(receipt, fingerprint) {
     return receipt.result;
 }
 
-function nextCommit(command, view) {
+function nextCommit(command, view, processing) {
     const { targetId, commandId, checkpoint } = command;
     if (view.dependencies.some(({ expected, position }) => { return expected !== position; })) {
         throw commandError('STALE_DEPENDENCY', 'An input target changed after the command was calculated');
     }
-    if (!canAdvanceStreamRecovery(view.head.checkpoint, checkpoint)) {
+    const advance = command.previousRulesVersion === undefined
+        ? canAdvanceStreamRecovery(view.head.checkpoint, checkpoint)
+        : processing && !command.segments.length && !command.retire.length && !command.markup.length && !command.sourceRevisions.length
+            && canReplaceStreamRules(view.head.checkpoint, checkpoint, command.previousRulesVersion);
+    if (!advance) {
         throw commandError('INVALID_STREAM_RECOVERY_TRANSITION', 'The Stream recovery would discard or rewind its saved position');
     }
     const { segments, markup, segmentIds, markupFields } = segmentChanges(command, view);
@@ -33,10 +37,10 @@ function nextCommit(command, view) {
     return { head, result, markupFields, event: { position, targetId, commandId, segments, markup } };
 }
 
-async function decide(command, view, readChange) {
+async function decide(command, view, readChange, processing) {
     try {
         await checkMarkupBase(command, view.head.revision, readChange);
-        return nextCommit(command, view);
+        return nextCommit(command, view, processing);
     } catch (error) {
         if (!independentMarkup(command) || !auditedRefusals.has(error.code)) { throw error; }
         return { refusal: { code: error.code, message: error.message, request: command, targetRevision: view.head.revision } };
@@ -44,7 +48,7 @@ async function decide(command, view, readChange) {
 }
 
 async function applyDecision(store, command, tokens, view, fingerprint) {
-    const { refusal, ...change } = await decide(command, view, store.readChange);
+    const { refusal, ...change } = await decide(command, view, store.readChange, tokens.processing);
     const receipt = refusal ? { fingerprint, refusal } : { fingerprint, result: change.result };
     const transaction = { command, tokens, view, ...change, receipt };
     const saved = refusal ? await store.refuse(transaction) : await store.commit(transaction);

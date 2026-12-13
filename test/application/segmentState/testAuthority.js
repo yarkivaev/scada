@@ -70,6 +70,37 @@ describe('segment state authority', () => {
         assert.deepEqual(await authority.readTarget(targetId), { revision: 1, checkpoint: snapshot.checkpoint });
     });
 
+    it('changes the rules with a newer worker fence and keeps the original UUID and replay checkpoint', async () => {
+        const { etcd, authority, writer } = await setup();
+        const checkpoint = {
+            kind: 'rabbitmq-stream-recovery-v1', generation: 1, rulesVersion: 'phase-v1',
+            warmupStart: 800, watermark: 2000,
+            sources: [{ sourceId: 'collector-a', incarnation: 'stream-a', replayOffset: '0',
+                nextOffset: '10', lastAppliedEventId: 'point-9' }]
+        };
+        const { segmentIds: [segmentId] } = await authority.commit(
+            change('first', 0, [{ ...stop, end: null }], { checkpoint }), { writer });
+        const upgraded = { ...checkpoint, generation: 2, rulesVersion: 'phase-v2' };
+        const request = change('upgrade', 1, [], { checkpoint: upgraded, previousRulesVersion: checkpoint.rulesVersion });
+        const key = '/worker/assignment';
+        const value = Buffer.from('new owner').toString('base64');
+        const processing = { key, value };
+        await assert.rejects(authority.commit(request, { writer }), { code: 'INVALID_STREAM_RECOVERY_TRANSITION' });
+        await assert.rejects(authority.commit(request, { writer, processing }), { code: 'CONFLICT' });
+        await etcd.call('/v3/kv/txn', { compare: [], failure: [],
+            success: [{ request_put: { key: Buffer.from(key).toString('base64'), value } }] });
+        await assert.rejects(authority.commit({ ...request, checkpoint: { ...upgraded, watermark: 2500 } }, { writer, processing }),
+            { code: 'INVALID_STREAM_RECOVERY_TRANSITION' });
+        await assert.rejects(authority.commit({ ...request, segments: [stop] }, { writer, processing }),
+            { code: 'INVALID_STREAM_RECOVERY_TRANSITION' });
+        assert.deepEqual(await authority.commit(request, { writer, processing }), { position: 2, segmentIds: [], annotationIds: [] });
+        assert.deepEqual(await authority.readTarget(targetId), { revision: 2, checkpoint: upgraded });
+        const segment = await authority.readSegment(targetId, segmentId);
+        assert.equal(segment.end, null);
+        assert.equal(segment.revision, 1);
+        assert.deepEqual((await authority.readChange(targetId, 2)).segments, []);
+    });
+
     it('rejects a former leader if its lease is revoked during a commit', async () => {
         const { etcd, authority, writer } = await setup();
         etcd.atCommit(() => { etcd.revoke(writer.lease); });

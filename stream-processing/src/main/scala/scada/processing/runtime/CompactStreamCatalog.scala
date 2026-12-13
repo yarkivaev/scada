@@ -29,9 +29,10 @@ private[runtime] final class CompactStreamCatalog(edge: EdgeCheckpointConfig, ta
     val body = Json.obj("identity" -> lease.identity(task))
     api.request("POST", "/v1/stream-recovery/load", body).flatMap(value => IO.fromEither(value.as[CompactCatalogSnapshot]))
 
-  def commit(base: Long, recovery: StreamRecovery, changes: Vector[Json]): IO[Long] =
+  def commit(base: Long, recovery: StreamRecovery, changes: Vector[Json], previousRules: Option[String] = None): IO[Long] =
     val content = Json.obj("targetId" -> target.asJson, "expectedRevision" -> base.asJson,
-      "segments" -> changes.asJson, "checkpoint" -> recovery.asJson)
+      "segments" -> changes.asJson, "checkpoint" -> recovery.asJson,
+      "previousRulesVersion" -> previousRules.asJson).dropNullValues
     val command = content.mapObject(_.add("commandId", s"stream-recovery:${HistoryClient.fingerprint(content)}".asJson))
     val body = Json.obj("identity" -> lease.identity(task), "command" -> command)
     val attempt = api.request("POST", "/v1/stream-recovery/commit", body)

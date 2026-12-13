@@ -78,6 +78,14 @@ function canAdvanceLegacy(previous, next) {
     });
 }
 
+export function canReplaceStreamRules(previous, next, expectedRules) {
+    if (!isAnchoredStreamRecovery(previous) || !isAnchoredStreamRecovery(next) || previous.rollback || next.rollback ||
+        previous.rulesVersion !== expectedRules || next.rulesVersion === expectedRules || next.generation <= previous.generation) {
+        return false;
+    }
+    return jsonDigest({ ...previous, rulesVersion: next.rulesVersion, generation: next.generation }) === jsonDigest(next);
+}
+
 /** Changes to the input journals or rules require an explicit recovery procedure. */
 export function canAdvanceStreamRecovery(previous, next) {
     if (next === undefined) { return true; }

@@ -59,8 +59,12 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
             IllegalStateException("An existing canonical timeline requires a certified compact recovery seed")
           ).as(Running(None, initial(None), Vector.empty))
         case Some(recovery) =>
-          IO(recovery.verifyAssignment(journalIds, rules, generation)) *>
-            verifyReplay(saved, recovery).map(Running(Some(recovery), _, Vector.empty))
+          val upgraded = CompactClassifyStreams.adjacentRulesUpgrade(machine, aliases, recovery, generation)
+          val resume = upgraded.getOrElse(recovery)
+          IO(resume.verifyAssignment(journalIds, rules, generation)) *>
+            verifyReplay(saved, resume).flatMap: state =>
+              upgraded.traverse_(candidate => catalog.commit(saved.revision, candidate, Vector.empty, Some(recovery.rulesVersion))) *>
+                IO.pure(Running(Some(resume), state, Vector.empty))
 
   private def verifyReplay(saved: CompactCatalogSnapshot, recovery: StreamRecovery): IO[State] =
     val sources = recovery.sources.map(source => source.sourceId -> source).toMap
@@ -164,6 +168,13 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
     }
 
 private[runtime] object CompactClassifyStreams:
+  def adjacentRulesUpgrade(machine: MachineConfig, aliases: List[AliasMapping], recovery: StreamRecovery,
+      generation: Long): Option[StreamRecovery] =
+    Option.when(machine.closeTransitionAtNextObservation && generation > recovery.generation &&
+      recovery.rulesVersion == rulesOf(machine.copy(closeTransitionAtNextObservation = false), aliases)) {
+      recovery.copy(generation = generation, rulesVersion = rulesOf(machine, aliases))
+    }
+
   def rulesOf(machine: MachineConfig, aliases: List[AliasMapping]): String =
     HistoryClient.fingerprint(Json.obj(
       "implementation" -> "compact-phase/1".asJson,

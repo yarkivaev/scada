@@ -37,6 +37,7 @@ const command = z.strictObject({
     retire: z.array(retire).max(32).default([]),
     markup: z.array(markup).max(32).default([]),
     sourceRevisions: z.array(z.strictObject({ targetId: id, expectedRevision: position })).max(16).default([]),
+    previousRulesVersion: id.optional(),
     checkpoint: z.json().transform(parseStreamRecovery).optional()
 });
 

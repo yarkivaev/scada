@@ -275,8 +275,9 @@ async function assignedHandoff(configFile, gateway, firstBroker) {
     const [proxyA, proxyB] = await Promise.all([holdAcks(addresses.port), holdAcks(amqpPort)]);
     let initial;
     let successor;
-    async function configure(portA, portB) {
+    async function configure(portA, portB, adjacent = false) {
         const config = classifierConfig();
+        if (adjacent) { config.machines[0]['close-transition-at-next-observation'] = true; }
         config['classifier-inputs'] = [[portA, queueA], [portB, queueB]].map(([port, queue]) => {
             return { machine, address: { host: '127.0.0.1', port: Number(port) }, vhost: '/', queue, tls: false,
                 credentials: { login: username, passcode: password } };
@@ -499,16 +500,9 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
                 user: 'fixture-operator', decided_at: start / 1000 + 1, properties: { source: 'kiosk' },
                 splits: [{ start: start / 1000, end: start / 1000 + 0.5, tag: 'inspection' },
                     { start: start / 1000 + 0.5, end: start / 1000 + 1, tag: 'maintenance' }] };
-            await publishRaw(home, decisionsExchange, '', { ...decision, event_id: 'other-kiosk', machine: 'different-machine' });
-            await publishRaw(home, decisionsExchange, '', decision);
-            const crossing = { eventId: 'compact-close', ts: start + 4000, value: 0 };
-            await publishRaw(home, telemetryExchange, route, crossing);
-            await north('compact-close', 4, 0);
-            await publishRaw(alternate, telemetryExchange, route, { ts: start + 5000, value: 0 });
-            await publishRaw(home, telemetryExchange, route, { ts: start + 6000, value: 0 });
             await stopProcess(originalWorker, 'SIGKILL');
             assert.equal((await canonical.readTarget(phase)).revision, 1);
-            await configure(addresses.port, secondPort);
+            await configure(addresses.port, secondPort, true);
             await appoint(gateway, 8);
             nextWorker = await startWorker(configFile, 8, gateway, outputQueue, { jar, extras: options });
             const stale = await fetch(`${gateway}/v1/stream-recovery/commit`, { method: 'POST',
@@ -516,16 +510,32 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
                 body: JSON.stringify({ identity: { targetId: target, task, generation: 7, sessionId: expired.sessionId },
                     command: { targetId: phase, commandId: 'stale-after-handoff', expectedRevision: 1, checkpoint: savedOpen.checkpoint } }) });
             assert.equal(stale.status, 409);
+            const migrated = await until(async () => {
+                const head = await canonical.readTarget(phase);
+                return head.revision === 2 ? head : null;
+            }, 'The cold JVM did not verify and migrate the saved phase rules');
+            assert.notEqual(migrated.checkpoint.rulesVersion, savedOpen.checkpoint.rulesVersion);
+            assert.deepEqual(migrated.checkpoint.sources, savedOpen.checkpoint.sources);
+            assert.equal(migrated.checkpoint.watermark, savedOpen.checkpoint.watermark);
+            assert.equal((await canonical.readSegment(phase, opened.segmentId)).end, null);
+            assert.deepEqual((await canonical.readChange(phase, 2)).segments, []);
+            await publishRaw(home, decisionsExchange, '', { ...decision, event_id: 'other-kiosk', machine: 'different-machine' });
+            await publishRaw(home, decisionsExchange, '', decision);
+            const crossing = { eventId: 'compact-close', ts: start + 4000, value: 0 };
+            await publishRaw(home, telemetryExchange, route, crossing);
+            await north('compact-close', 4, 0);
+            await publishRaw(alternate, telemetryExchange, route, { ts: start + 5000, value: 0 });
+            await publishRaw(home, telemetryExchange, route, { ts: start + 6000, value: 0 });
             const received = await collect(home, row => { return row.event_id === decision.event_id; }, decisionQueue);
             assert.deepEqual(received, decision);
             const after = await until(async () => {
                 const head = await canonical.readTarget(phase);
-                return head.checkpoint?.generation === 8 ? head : null;
+                return head.revision >= 3 && head.checkpoint?.sources.find(row => { return row.sourceId === 'kiosk'; }).nextOffset === '2' ? head : null;
             }, 'The cold JVM did not advance compact recovery');
             const phases = (await canonical.readChange(phase, after.revision)).segments;
             assert.equal(phases[0].segmentId, opened.segmentId);
             assert.equal(phases[0].start, start);
-            assert.ok(phases[0].end > start);
+            assert.equal(phases[0].end, start + 4000);
             assert.equal(after.checkpoint.sources.find(row => { return row.sourceId === 'kiosk'; }).nextOffset, '2');
             assert.equal((await home.checkQueue(decisionQueue)).messageCount, 0);
             const annotation = { targetId: phase, commandId: received.event_id, expectedRevision: after.revision,
