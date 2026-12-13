@@ -1,6 +1,6 @@
 package scada.processing.infra.checkpoint
 
-import io.circe.{Decoder, Encoder}
+import io.circe.{Decoder, DecodingFailure, Encoder}
 import io.circe.generic.semiauto.{deriveDecoder, deriveEncoder}
 import io.yarkivaev.segmentation.HistorySegment
 import scada.processing.infra.ClassifierStreamAnchor
@@ -74,10 +74,14 @@ private[processing] object StreamRecovery:
     "Invalid classifier seed for Stream warmup")
 
   given Encoder[StreamRecovery] = deriveEncoder[StreamRecovery].mapJson(_.dropNullValues)
-  given Decoder[StreamRecovery] = deriveDecoder[StreamRecovery].ensure(
+  private val decodeRecovery = deriveDecoder[StreamRecovery].ensure(
     recovery => recovery.kind == format && recovery.generation > 0 && recovery.generation <= maxSafe &&
       id(recovery.rulesVersion) && timestamp(recovery.warmupStart) && timestamp(recovery.watermark) &&
       recovery.warmupStart <= recovery.watermark && recovery.sources.nonEmpty && recovery.sources.size <= 16 &&
       recovery.seed.forall(_.position <= recovery.warmupStart) &&
       recovery.sources.map(_.sourceId).distinct.size == recovery.sources.size,
     "Invalid compact Stream recovery")
+  given Decoder[StreamRecovery] = Decoder.instance: cursor =>
+    if cursor.downField("rollback").succeeded then
+      Left(DecodingFailure("Compact recovery was handed to a legacy worker and requires an explicit migration", cursor.history))
+    else decodeRecovery(cursor)

@@ -25,7 +25,8 @@ export default function compactStreamSnapshots({ targetId, workerTargetId, worke
             const { identity, processing } = await identityFor(input);
             const command = segmentCommand(changes);
             if (command.targetId !== targetId || command.sourceRevisions.length
-                || !isAnchoredStreamRecovery(command.checkpoint) || command.checkpoint.generation !== identity.generation) {
+                || !isAnchoredStreamRecovery(command.checkpoint) || command.checkpoint.rollback
+                || command.checkpoint.generation !== identity.generation) {
                 throw commandError('INVALID_STREAM_RECOVERY', 'Recovery command must match the current assignment and input anchors');
             }
             return await commit(command, { processing });

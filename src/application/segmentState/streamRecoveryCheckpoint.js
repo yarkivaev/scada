@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseStreamOffset } from '../streamProcessing/streamCursor.js';
+import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
 
 const kind = 'rabbitmq-stream-recovery-v1';
 const id = z.string().min(1).max(240);
@@ -24,6 +25,13 @@ const seed = z.strictObject({
     return (row.phase === undefined || row.phase.end <= row.position) &&
         Object.values(row.parameters).every(([time]) => { return time <= row.position; });
 });
+const legacySource = z.strictObject({ sourceId: id, incarnation: id, nextOffset: offset, lastAppliedEventId: id.optional() })
+    .refine(row => { return (row.nextOffset === '0') === (row.lastAppliedEventId === undefined); });
+const rollback = z.strictObject({
+    sourcePosition: z.number().int().positive(),
+    observedThrough: z.number().int(),
+    sources: z.array(legacySource).min(1).max(16)
+});
 const recovery = z.strictObject({
     kind: z.literal(kind),
     generation: z.number().int().positive(),
@@ -31,7 +39,8 @@ const recovery = z.strictObject({
     warmupStart: z.number().int(),
     watermark: z.number().int(),
     sources: z.array(source).min(1).max(16),
-    seed: seed.optional()
+    seed: seed.optional(),
+    rollback: rollback.optional()
 });
 
 function isRecovery(checkpoint) { return checkpoint?.kind === kind; }
@@ -55,9 +64,25 @@ export function isAnchoredStreamRecovery(checkpoint) {
     });
 }
 
+function canAdvanceLegacy(previous, next) {
+    const { rollback: before, ...frozen } = previous;
+    const { rollback: after, ...snapshot } = next;
+    if (!after || jsonDigest(frozen) !== jsonDigest(snapshot)
+        || after.observedThrough < (before?.observedThrough ?? previous.watermark)
+        || after.sourcePosition < (before?.sourcePosition ?? 0)) { return false; }
+    const updated = new Map(after.sources.map(row => { return [row.sourceId, row]; }));
+    return after.sources.length === previous.sources.length && (before?.sources ?? previous.sources).every(row => {
+        const candidate = updated.get(row.sourceId);
+        return candidate?.incarnation === row.incarnation && BigInt(candidate.nextOffset) >= BigInt(row.nextOffset)
+            && (candidate.nextOffset !== row.nextOffset || candidate.lastAppliedEventId === row.lastAppliedEventId);
+    });
+}
+
 /** Changes to the input journals or rules require an explicit recovery procedure. */
 export function canAdvanceStreamRecovery(previous, next) {
-    if (!isRecovery(previous) || next === undefined) { return true; }
+    if (next === undefined) { return true; }
+    if (!isRecovery(previous)) { return !isRecovery(next) || next.rollback === undefined; }
+    if (isRecovery(next) && (previous.rollback || next.rollback)) { return canAdvanceLegacy(previous, next); }
     if (!isRecovery(next) || next.generation < previous.generation || next.rulesVersion !== previous.rulesVersion ||
         next.watermark < previous.watermark || next.warmupStart < previous.warmupStart ||
         previous.sources.length !== next.sources.length) { return false; }

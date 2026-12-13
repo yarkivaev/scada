@@ -26,3 +26,4 @@ export { default as workerCheckpointStore, openEdgeWorkerCheckpoint } from '../.
 export { default as workerCheckpointRoutes } from '../../infrastructure/http/edge/workerCheckpointRoutes.js';
 export { default as compactStreamSnapshots } from './compactStreamSnapshots.js';
 export { default as compactStreamSnapshotRoutes } from '../../infrastructure/http/edge/compactStreamSnapshotRoutes.js';
+export { default as rabbitStreamReplay } from '../../infrastructure/streams/rabbitStreamReplay.js';
