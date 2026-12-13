@@ -18,9 +18,12 @@ const phase = z.strictObject({ name: id, start: z.number().int(), end: z.number(
     .refine(row => { return row.start <= row.end; });
 const seed = z.strictObject({
     position: z.number().int(),
-    parameters: z.record(id, z.number()).refine(values => { return Object.keys(values).length <= 64; }),
+    parameters: z.record(id, z.tuple([z.number().int(), z.number()])).refine(values => { return Object.keys(values).length <= 64; }),
     phase: phase.optional()
-}).refine(row => { return row.phase === undefined || row.phase.end <= row.position; });
+}).refine(row => {
+    return (row.phase === undefined || row.phase.end <= row.position) &&
+        Object.values(row.parameters).every(([time]) => { return time <= row.position; });
+});
 const recovery = z.strictObject({
     kind: z.literal(kind),
     generation: z.number().int().positive(),

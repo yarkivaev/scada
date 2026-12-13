@@ -2,7 +2,7 @@ package scada.processing.infra.checkpoint
 
 import io.circe.{Decoder, Encoder}
 import io.circe.generic.semiauto.{deriveDecoder, deriveEncoder}
-import io.yarkivaev.segmentation.{HistorySegment, HistoryState}
+import io.yarkivaev.segmentation.HistorySegment
 import scada.processing.infra.ClassifierStreamAnchor
 
 /** The only Stream positions persisted in the canonical timeline head. */
@@ -39,9 +39,8 @@ private[processing] final case class StreamRecovery(
     require(sources.map(source => source.sourceId -> source.incarnation).toMap == assigned,
       "The saved Stream recovery belongs to different input journals")
 
-private[processing] final case class StreamRecoverySeed(position: Long, parameters: Map[String, Double],
-    phase: Option[HistorySegment]):
-  def state: HistoryState = HistoryState(position, parameters, phase)
+private[processing] final case class StreamRecoverySeed(position: Long, parameters: Map[String, (Long, Double)],
+    phase: Option[HistorySegment])
 
 private[processing] object StreamRecovery:
   val format = "rabbitmq-stream-recovery-v1"
@@ -68,8 +67,9 @@ private[processing] object StreamRecovery:
   private given Decoder[HistorySegment] = deriveDecoder
   private given Encoder[StreamRecoverySeed] = deriveEncoder[StreamRecoverySeed].mapJson(_.dropNullValues)
   private given Decoder[StreamRecoverySeed] = deriveDecoder[StreamRecoverySeed].ensure(
-    seed => timestamp(seed.position) && seed.parameters.size <= 64 && seed.parameters.forall((key, value) =>
-      id(key) && value.isFinite) && seed.phase.forall(row =>
+    seed => timestamp(seed.position) && seed.parameters.size <= 64 && seed.parameters.forall { case (key, (time, value)) =>
+      id(key) && timestamp(time) && time <= seed.position && value.isFinite
+    } && seed.phase.forall(row =>
       id(row.name) && timestamp(row.start) && row.start <= row.end && row.end <= seed.position),
     "Invalid classifier seed for Stream warmup")
 

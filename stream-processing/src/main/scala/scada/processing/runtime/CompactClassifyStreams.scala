@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import io.circe.Json
 import io.circe.syntax.*
-import io.yarkivaev.segmentation.{HistorySegment, ObservedSegmentation, Timeline}
+import io.yarkivaev.segmentation.{HistorySegment, ObservedSegmentation, Segment, Tagging, Timeline, Timestamp}
 import io.yarkivaev.segmentation.ObservedSegmentation.{Sample, State, segment}
 import io.yarkivaev.temporal.Observation
 import scada.processing.core.MachineConfig
@@ -151,7 +151,14 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
     }, "Compact calculation does not continue the canonical open UUID")
     updated.map { (row, end) =>
       val geometry = Json.obj("start" -> row.start.asJson, "end" -> end.asJson, "state" -> row.name.asJson)
-      prior.filter(existing => existing.start == row.start && existing.state == row.name).fold(geometry) { existing =>
-        geometry.deepMerge(Json.obj("segmentId" -> existing.segmentId.asJson, "expectedRevision" -> existing.revision.asJson))
-      }
+      prior.filter(existing => existing.start == row.start && existing.state == row.name) match
+        case Some(existing) =>
+          geometry.deepMerge(Json.obj("segmentId" -> existing.segmentId.asJson, "expectedRevision" -> existing.revision.asJson))
+        case None =>
+          val duration = end.fold(0.0)(time => (time - row.start) / 1000.0)
+          val phase = Segment(row.name, Timestamp(row.start / 1000.0), Timestamp(row.end / 1000.0), duration)
+          val computed = Tagging().resolve(machine.tags, phase)
+          val data = Json.obj("tags" -> computed.tags.asJson, "options" -> computed.options.asJson,
+            "properties" -> computed.properties.asJson)
+          geometry.mapObject(_.add("data", data))
     }
