@@ -42,7 +42,17 @@ final class ProcessingApplication(profile: RuntimeProfile):
       ) *> IO(StreamProcessorCheckpointOptions.forBroker(config, env)).flatMap: checkpoint =>
         IO.raiseWhen(config.classifierInputs.nonEmpty && checkpoint.isEmpty)(
           IllegalArgumentException("Assigned classifier inputs require a fenced broker checkpoint")
-        ).as(config -> checkpoint)
+        ) *> IO(compactSnapshotOptions(config, checkpoint, env)).as(config -> checkpoint)
+
+  private def compactSnapshotOptions(config: AppConfig, checkpoint: Option[EdgeCheckpointConfig],
+      env: collection.Map[String, String]): Option[(String, FiniteDuration)] =
+    env.get("SCADA_STREAM_PROCESSOR_COMPACT_TARGET").map: target =>
+      require(target.trim.nonEmpty && target.length <= 240 && checkpoint.exists(_.targetId != target) &&
+        config.classifierInputs.nonEmpty && config.classifierInputs.forall(_.stream.nonEmpty),
+        "Compact snapshots require an independent canonical target and assigned RabbitMQ Streams")
+      val interval = env.get("SCADA_STREAM_PROCESSOR_SNAPSHOT_INTERVAL_MS").fold(300000L)(_.toLong)
+      require(interval >= 500 && interval <= 300000, "Invalid compact snapshot interval")
+      target -> interval.millis
 
   private def certifyPublication(checkpoint: Option[EdgeCheckpointConfig]): (Option[OutputId], String, Json) => IO[Unit] =
     checkpoint match
@@ -53,6 +63,7 @@ final class ProcessingApplication(profile: RuntimeProfile):
           .flatMap(position => certificate.certify(position, id, body))
 
   private def brokerLive(config: AppConfig, destination: String, checkpoint: Option[EdgeCheckpointConfig]): IO[Unit] =
+    val compact = compactSnapshotOptions(config, checkpoint, sys.env)
     (for
       state <- Resource.eval(Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty))
       owners <- Resource.eval(Ref.of[IO, Map[String, Long]](Map.empty))
@@ -95,6 +106,13 @@ final class ProcessingApplication(profile: RuntimeProfile):
                   sender.send(frame.copy(headers = headers))
                 })
               checkpoint match
+                case Some(edge) if compact.nonEmpty =>
+                  val (target, interval) = compact.get
+                  val task = io.yarkivaev.streamworker.TaskIdentity(machine.id.raw, "amqp-classify", "live")
+                  val catalog = new CompactStreamCatalog(edge, target, task)
+                  new CompactClassifyStreams(machine, catalog, assignedInputs, aliases, edge.generation, interval,
+                    ports.defer, decision => ports.decide(decision.destination, decision.body, edge.generation,
+                      decision.legacyWire.contains(true))).run
                 case Some(edge) => Stream.resource(ClassifyStreams.openEdge(machine, ports, edge)).flatMap: (classifier, renewal) =>
                   val processing = if assignedInputs.exists(_.stream.nonEmpty) then
                     consumeAssignedStreams(classifier, assignedInputs, aliases, prefetch)

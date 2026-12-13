@@ -112,14 +112,14 @@ export default function segmentTargetRuntime(options) {
             if (!entry || entry.context.signal.aborted) { return {state:'unassigned'}; }
             return {state:writerFor(targetId) ? 'writable' : 'read-only',generation:entry.context.generation};
         },
-        async commit(command,{markup} = {}) {
+        async commit(command,{markup,processing} = {}) {
             const {targetId} = command;
             const writer = writerFor(targetId);
             if (!writer) { throw commandError('WRITER_REQUIRED','No active writer for the assigned target'); }
             if (command.markup?.length && !validMarkup(markup)) {
                 throw commandError('MARKUP_LEADER_REQUIRED','A current edge markup token is required');
             }
-            return await edges.get(targetId).lifecycle.authority.commit(command,{writer,markup});
+            return await edges.get(targetId).lifecycle.authority.commit(command,{writer,markup,processing});
         }
     };
 }

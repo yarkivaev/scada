@@ -1,0 +1,157 @@
+package scada.processing.runtime
+
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import fs2.Stream
+import io.circe.Json
+import io.circe.syntax.*
+import io.yarkivaev.segmentation.{HistorySegment, ObservedSegmentation, Timeline}
+import io.yarkivaev.segmentation.ObservedSegmentation.{Sample, State, segment}
+import io.yarkivaev.temporal.Observation
+import scada.processing.core.MachineConfig
+import scada.processing.infra.{ClassifierStreamRecord, StreamDecision}
+import scada.processing.infra.checkpoint.{StreamRecovery, StreamRecoverySeed, StreamRecoverySource}
+import scada.processing.infra.config.{AliasMapping, ClassifierInput}
+import scada.processing.infra.rabbitmq.AmqpClassifierInput
+import scala.concurrent.duration.*
+
+private[runtime] final class CompactClassifyStreams(machine: MachineConfig, catalog: CompactStreamCatalog,
+    inputs: List[ClassifierInput], aliases: List[AliasMapping], generation: Long, snapshotInterval: FiniteDuration,
+    publishLate: Vector[Observation] => IO[Unit], publishDecision: StreamDecision => IO[Unit]):
+  private val assigned = inputs.map(input => input -> input.stream.getOrElse(
+    throw IllegalArgumentException("Compact recovery requires RabbitMQ Streams for all inputs")))
+  private val journalIds = assigned.map((_, stream) => stream.sourceId -> stream.incarnation).toMap
+  private val telemetry = assigned.collect { case (_, stream) if stream.decisionDestination.isEmpty => stream.sourceId }
+  private val classifier = ObservedSegmentation(machine.segments, machine.window, Vector.empty)
+  private val rules = ClassifyStreams.rulesOf(machine)
+  private val maxBuffered = 24000
+  private val batchCredit = 24000
+  private final case class Running(checkpoint: Option[StreamRecovery], classifier: State,
+      pending: Vector[ClassifierStreamRecord])
+
+  require(journalIds.size == assigned.size && assigned.size <= 16 && telemetry.nonEmpty,
+    "Compact recovery requires distinct input journals and telemetry")
+
+  def run: Stream[IO, Unit] =
+    Stream.resource(catalog.owned).flatMap { _ =>
+      Stream.eval(restore).flatMap { restored =>
+        val sources = restored.checkpoint.toVector.flatMap(_.sources).map(source => source.sourceId -> source).toMap
+        val inputs = assigned.map { (input, stream) =>
+          AmqpClassifierInput.replay(input, stream, aliases, batchCredit, sources.get(stream.sourceId).flatMap(_.resume))
+        }
+        val records = Stream.emits(inputs).covary[IO].parJoin(inputs.size)
+        Stream.eval(Ref.of[IO, Running](restored)).flatMap: running =>
+          records.groupWithin(maxBuffered, snapshotInterval).evalMap: batch =>
+            running.get.flatMap(state => snapshot(state, state.pending ++ batch.toVector)).flatMap(running.set)
+      }.concurrently(Stream.awakeEvery[IO](5.seconds).evalMap(_ => catalog.renew))
+    }
+
+  private def initial(seed: Option[StreamRecoverySeed]): State =
+    seed.fold(classifier.initial(None)) { value =>
+      State(Some(value.position), value.parameters, value.phase.map(row => Timeline.Interval(row.name, row.start, row.end)))
+    }
+
+  private def restore: IO[Running] =
+    catalog.load.flatMap: saved =>
+      saved.checkpoint match
+        case None =>
+          IO.raiseWhen(saved.latest.nonEmpty || saved.revision != 0)(
+            IllegalStateException("An existing canonical timeline requires a certified compact recovery seed")
+          ).as(Running(None, initial(None), Vector.empty))
+        case Some(recovery) =>
+          IO(recovery.verifyAssignment(journalIds, rules, generation)) *>
+            verifyReplay(saved, recovery).map(Running(Some(recovery), _, Vector.empty))
+
+  private def verifyReplay(saved: CompactCatalogSnapshot, recovery: StreamRecovery): IO[State] =
+    val sources = recovery.sources.map(source => source.sourceId -> source).toMap
+    assigned.parTraverse { (input, stream) =>
+      AmqpClassifierInput.warmup(input, stream, aliases, 64, sources(stream.sourceId), maxBuffered)
+    }.flatMap { points =>
+      val observations = points.flatten.toVector.filter(point =>
+        point.time >= recovery.warmupStart && point.time <= recovery.watermark && recovery.seed.forall(_.position < point.time))
+      val (state, _) = classify(initial(recovery.seed), observations)
+      val tail = saved.latest.filter(_.end.isEmpty)
+      IO.raiseUnless(state.time.contains(recovery.watermark) && state.segment.map(row => (row.name, row.start)) ==
+        tail.map(row => (row.state, row.start)))(
+        IllegalStateException("Replay did not reconstruct the canonical open phase and watermark")).as(state)
+    }
+
+  private def classify(start: State, readings: Vector[Observation]): (State, Vector[HistorySegment]) =
+    val points = readings.sortBy(row => (row.time, row.eventId)).distinctBy(_.eventId)
+    val completed = Vector.newBuilder[HistorySegment]
+    val state = points.groupBy(_.time).toVector.sortBy(_._1).foldLeft(start) { case (before, (time, sameTime)) =>
+      val values = sameTime.distinctBy(_.channel).map(row => row.channel -> row.value).toMap
+      val step = ObservedPhaseStep(classifier, before, Sample(time, values),
+        Option.when(machine.closeTransitionAtNextObservation)(machine.window))
+      completed ++= step.outputs
+      step.state
+    }
+    state -> completed.result()
+
+  private def snapshot(running: Running, pending: Vector[ClassifierStreamRecord]): IO[Running] =
+    // Advance only through the per-broker prefix covered by the common measured frontier.
+    val bySource = pending.groupBy(_.sourceId)
+    val times = telemetry.map(id => bySource.getOrElse(id, Vector.empty).flatMap(_.payload.toOption.map(_.time)).maxOption)
+    val cutoff = Option.when(times.forall(_.nonEmpty))(times.flatten.min - 1L)
+    val ready = pending.filter(_.payload.isLeft) ++ telemetry.flatMap { id =>
+      bySource.getOrElse(id, Vector.empty).takeWhile(row => row.payload.exists(point => cutoff.exists(_ >= point.time)))
+    }
+    if ready.isEmpty then
+      IO.raiseWhen(pending.size >= maxBuffered)(IllegalStateException("No common Stream frontier inside the snapshot budget"))
+        .as(running.copy(pending = pending))
+    else
+      IO.raiseWhen(pending.size > maxBuffered * 2)(IllegalStateException("Compact snapshot input exceeds its budget")) *>
+        catalog.load.flatMap { snapshot =>
+          IO.raiseUnless(snapshot.checkpoint == running.checkpoint)(
+            IllegalStateException("The compact Stream frontier changed during classification")
+          ) *> IO.defer {
+            val state = running.classifier
+            val (fresh, late) = ready.flatMap(_.payload.toOption).partition(point => state.time.forall(_ < point.time))
+            if fresh.isEmpty && state.time.isEmpty then IO.pure(running.copy(pending = pending))
+            else
+              val (next, completed) = classify(state, fresh)
+              val changes = phaseChanges(snapshot.latest, completed, next.segment.map(segment))
+              val checkpoint = advance(snapshot.checkpoint, ready.toVector, state, next)
+              val ids = ready.map(row => (row.sourceId, row.anchor.offset)).toSet
+              IO.raiseWhen(changes.size > 32)(IllegalStateException("Too many phase changes for one canonical snapshot")) *>
+                IO.whenA(late.nonEmpty)(publishLate(late.toVector.distinctBy(_.eventId))) *>
+                ready.toVector.flatMap(_.payload.swap.toOption).traverse_(publishDecision) *>
+                catalog.commit(snapshot.revision, checkpoint, changes) *>
+                ready.toVector.traverse_(_.acknowledge) *>
+                IO.pure(Running(Some(checkpoint), next, pending.filterNot(row => ids((row.sourceId, row.anchor.offset)))))
+          }
+        }
+
+  private def advance(prior: Option[StreamRecovery], ready: Vector[ClassifierStreamRecord], state: State,
+      next: State): StreamRecovery =
+    val previous = prior.toVector.flatMap(_.sources).map(source => source.sourceId -> source).toMap
+    val advanced = ready.groupBy(_.sourceId)
+    val seed = state.time.map(time => StreamRecoverySeed(time, state.parameters, state.segment.map(segment)))
+    val watermark = next.time.getOrElse(throw IllegalStateException("Missing Stream classification watermark"))
+    val start = seed.fold(ready.flatMap(_.payload.toOption.map(_.time)).min)(_.position)
+    val sources = assigned.map { (_, stream) =>
+      val rows = advanced.getOrElse(stream.sourceId, Vector.empty)
+      val last = rows.lastOption.map(_.anchor).orElse(previous.get(stream.sourceId).flatMap(_.resume))
+      val offset = last.fold("0")(anchor => (BigInt(anchor.offset) + 1).toString)
+      val replay = rows.headOption.map(_.anchor).filter(_ => stream.decisionDestination.isEmpty)
+      StreamRecoverySource(stream.sourceId, stream.incarnation, replay.fold(offset)(_.offset), offset,
+        last.map(_.eventId), replay.map(_.eventId))
+    }
+    StreamRecovery(StreamRecovery.format, generation, rules, start, watermark, sources.toVector, seed)
+
+  private def phaseChanges(latest: Option[CompactCatalogSegment], closed: Vector[HistorySegment],
+      open: Option[HistorySegment]): Vector[Json] =
+    val prior = latest.filter(_.end.isEmpty)
+    val computed = closed.map(row => (row, Some(row.end))) ++ open.toVector.map(row => (row, None))
+    val updated = computed.filterNot { (row, end) =>
+      end.isEmpty && prior.exists(existing => existing.start == row.start && existing.state == row.name)
+    }
+    require(prior.isEmpty || computed.headOption.exists { (row, _) =>
+      prior.exists(existing => existing.start == row.start && existing.state == row.name)
+    }, "Compact calculation does not continue the canonical open UUID")
+    updated.map { (row, end) =>
+      val geometry = Json.obj("start" -> row.start.asJson, "end" -> end.asJson, "state" -> row.name.asJson)
+      prior.filter(existing => existing.start == row.start && existing.state == row.name).fold(geometry) { existing =>
+        geometry.deepMerge(Json.obj("segmentId" -> existing.segmentId.asJson, "expectedRevision" -> existing.revision.asJson))
+      }
+    }

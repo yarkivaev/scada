@@ -10,6 +10,7 @@ import io.circe.parser.parse
 import javax.net.ssl.SSLContext
 import scala.concurrent.duration.*
 import scada.processing.infra.{ClassifierObservation, ClassifierStreamAnchor, ClassifierStreamRecord, StreamDecision}
+import scada.processing.infra.checkpoint.StreamRecoverySource
 import scada.processing.infra.config.{AliasMapping, ClassifierInput, ClassifierStream}
 
 private[processing] object AmqpClassifierInput:
@@ -130,4 +131,37 @@ private[processing] object AmqpClassifierInput:
           }
         }
       }
+    }
+
+  /** Rebuild classifier input from the inclusive, already committed recovery range. */
+  def warmup(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping], prefetch: Int,
+      saved: StreamRecoverySource, maxRows: Int): IO[Vector[Observation]] =
+    IO.defer {
+      require(descriptor.sourceId == saved.sourceId && descriptor.incarnation == saved.incarnation,
+        "Stream warmup belongs to a different source assignment")
+      require(maxRows > 0 && maxRows < Int.MaxValue, "Invalid Stream warmup capacity")
+      if saved.start == saved.next then IO.pure(Vector.empty)
+      else
+        val first = saved.start.bigInteger.longValueExact()
+        val end = saved.resume.getOrElse(throw IllegalStateException("Missing terminal Stream replay anchor"))
+        val last = end.offset.toLong
+        val seek: Object = if first == 0 then "first" else java.lang.Long.valueOf(first)
+        cats.effect.Ref.of[IO, Option[Long]](None).flatMap: previous =>
+          deliveries(input, prefetch, Some(seek))
+            .evalMap { (channel, delivery) =>
+              IO(position(delivery, descriptor)).flatMap { (offset, anchor) =>
+                previous.getAndSet(Some(offset)).flatMap: seen =>
+                  val validOrder = seen.fold(offset == first && saved.replayAnchor.forall(_ == anchor))(_ < offset)
+                  IO.raiseUnless(validOrder && offset <= last && (offset != last || anchor == end))(
+                    IllegalStateException("The saved RabbitMQ Stream warmup is unavailable")
+                  ) *> IO(record(input, descriptor, aliases, delivery, anchor.eventId))
+                    .flatTap(_ => ack(channel, delivery)).map(payload => offset -> payload.toOption)
+              }
+            }
+            .takeThrough(_._1 < last)
+            .take(maxRows.toLong + 1)
+            .compile.toVector.timeout(60.seconds).flatMap: rows =>
+              IO.raiseUnless(rows.size <= maxRows && rows.lastOption.exists(_._1 == last))(
+                IllegalStateException("The saved RabbitMQ Stream warmup exceeds its budget or is incomplete")
+              ).as(rows.flatMap(_._2))
     }

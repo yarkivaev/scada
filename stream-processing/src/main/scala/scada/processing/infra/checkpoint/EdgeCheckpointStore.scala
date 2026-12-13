@@ -57,6 +57,14 @@ final class EdgeCheckpointStore[S: Encoder: Decoder, O: Encoder: Decoder](config
   def load(task: TaskIdentity, ownership: Long): IO[Checkpoint[S, O]] =
     post("load", task, ownership).flatMap(decodeCheckpoint(_, task, None))
 
+  /** Compact recovery keeps its state at the canonical head. This record only establishes the lease. */
+  private[processing] def claimForRecovery(task: TaskIdentity): IO[Unit] =
+    post("claim", task, config.generation, "checkpoint" -> Json.obj(
+      "revision" -> Json.fromInt(0), "kind" -> Json.fromString("stream-recovery-lease")
+    )).flatMap: reply =>
+      IO.raiseUnless(reply.hcursor.get[Json]("checkpoint").isRight)(
+        IllegalStateException("Compact recovery could not confirm its worker lease"))
+
   override def loadCompatible(task: TaskIdentity, version: ProcessorVersion, ownership: Long): IO[Checkpoint[S, O]] =
     post("load", task, ownership).flatMap(decodeCheckpoint(_, task, Some(version)))
 
@@ -124,12 +132,7 @@ final class EdgeCheckpointStore[S: Encoder: Decoder, O: Encoder: Decoder](config
 
   private def post(operation: String, task: TaskIdentity, ownership: Long, payload: (String, Json)*): IO[Json] =
     IO.raiseUnless(ownership == config.generation)(StaleOwnership(task, ownership)) *> IO.defer {
-      val taskJson = Json.obj("machineId" -> Json.fromString(task.taskId), "source" -> Json.fromString(task.inputId),
-        "runId" -> Json.fromString(task.runId))
-      val body = Json.obj((Vector(
-        "targetId" -> Json.fromString(config.targetId), "task" -> taskJson, "generation" -> Json.fromLong(ownership),
-        "sessionId" -> Json.fromString(config.claimId)
-      ) ++ payload)*).noSpaces.getBytes(UTF_8)
+      val body = identity(task).deepMerge(Json.obj(payload*)).noSpaces.getBytes(UTF_8)
       IO.raiseWhen(body.length > maxHttpBytes)(IllegalArgumentException("Edge checkpoint HTTP request is too large")) *>
         exchange(operation, body).flatMap: (status, reply) =>
           val parsed = parse(reply)
@@ -138,6 +141,12 @@ final class EdgeCheckpointStore[S: Encoder: Decoder, O: Encoder: Decoder](config
           else if status == 409 && code.contains("STALE_OWNERSHIP") then IO.raiseError(StaleOwnership(task, ownership))
           else IO.raiseError(EdgeCheckpointStatus(operation, status, status == 409 && code.contains("CHECKPOINT_CONFLICT")))
     }
+
+  private[processing] def identity(task: TaskIdentity): Json =
+    val taskJson = Json.obj("machineId" -> Json.fromString(task.taskId), "source" -> Json.fromString(task.inputId),
+      "runId" -> Json.fromString(task.runId))
+    Json.obj("targetId" -> Json.fromString(config.targetId), "task" -> taskJson,
+      "generation" -> Json.fromLong(config.generation), "sessionId" -> Json.fromString(config.claimId))
 
   private def exchange(operation: String, body: Array[Byte]): IO[(Int, String)] =
     val request = HttpRequest.newBuilder(URI.create(s"${base.toString}/v1/edge-checkpoint/$operation"))

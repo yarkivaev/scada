@@ -7,21 +7,35 @@ const offset = z.string().refine(value => {
     try { parseStreamOffset(value); return true; } catch { return false; }
 });
 const source = z.strictObject({
-    sourceId: id, incarnation: id, replayOffset: offset, nextOffset: offset, lastAppliedEventId: id.optional()
-}).refine(row => { return row.nextOffset !== '0' || row.lastAppliedEventId === undefined; });
+    sourceId: id, incarnation: id, replayOffset: offset, nextOffset: offset, lastAppliedEventId: id.optional(),
+    replayEventId: id.optional()
+}).refine(row => {
+    return (row.nextOffset !== '0' || row.lastAppliedEventId === undefined) &&
+        (row.replayEventId === undefined || BigInt(row.replayOffset) < BigInt(row.nextOffset) &&
+            (BigInt(row.replayOffset) !== BigInt(row.nextOffset) - 1n || row.replayEventId === row.lastAppliedEventId));
+});
+const phase = z.strictObject({ name: id, start: z.number().int(), end: z.number().int() })
+    .refine(row => { return row.start <= row.end; });
+const seed = z.strictObject({
+    position: z.number().int(),
+    parameters: z.record(id, z.number()).refine(values => { return Object.keys(values).length <= 64; }),
+    phase: phase.optional()
+}).refine(row => { return row.phase === undefined || row.phase.end <= row.position; });
 const recovery = z.strictObject({
     kind: z.literal(kind),
     generation: z.number().int().positive(),
     rulesVersion: id,
     warmupStart: z.number().int(),
     watermark: z.number().int(),
-    sources: z.array(source).min(1).max(16)
+    sources: z.array(source).min(1).max(16),
+    seed: seed.optional()
 });
 
 function isRecovery(checkpoint) { return checkpoint?.kind === kind; }
 
-function validCoverage({ sources, warmupStart, watermark }) {
+function validCoverage({ sources, warmupStart, watermark, seed: prefix }) {
     return warmupStart <= watermark && new Set(sources.map(row => { return row.sourceId; })).size === sources.length &&
+        (prefix === undefined || prefix.position <= warmupStart) &&
         sources.every(row => { return BigInt(row.replayOffset) <= BigInt(row.nextOffset); });
 }
 
@@ -29,6 +43,13 @@ function validCoverage({ sources, warmupStart, watermark }) {
 export function parseStreamRecovery(checkpoint) {
     if (!isRecovery(checkpoint)) { return checkpoint; }
     return recovery.refine(validCoverage, 'Invalid Stream replay coverage').parse(checkpoint);
+}
+
+export function isAnchoredStreamRecovery(checkpoint) {
+    return isRecovery(checkpoint) && checkpoint.sources.every(row => {
+        return (row.nextOffset === '0') === (row.lastAppliedEventId === undefined) &&
+            (row.replayOffset === '0' || row.replayOffset === row.nextOffset || row.replayEventId !== undefined);
+    });
 }
 
 /** Changes to the input journals or rules require an explicit recovery procedure. */
@@ -42,6 +63,7 @@ export function canAdvanceStreamRecovery(previous, next) {
         const updated = sources.get(row.sourceId);
         return updated?.incarnation === row.incarnation && BigInt(updated.nextOffset) >= BigInt(row.nextOffset) &&
             BigInt(updated.replayOffset) >= BigInt(row.replayOffset) &&
+            (row.replayEventId === undefined || updated.replayOffset !== row.replayOffset || updated.replayEventId === row.replayEventId) &&
             (row.lastAppliedEventId === undefined || updated.lastAppliedEventId !== undefined &&
                 (updated.nextOffset !== row.nextOffset || updated.lastAppliedEventId === row.lastAppliedEventId));
     });

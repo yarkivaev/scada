@@ -173,7 +173,7 @@ export default function processingCheckpointStore(call, { assigned, prefix = '/s
     const actions = evidence ? [...processingCheckpointActions, 'evidence'] : processingCheckpointActions;
     const writers = { claim, renew };
     const readers = { load, commit, release, evidence: certify };
-    return Object.fromEntries(actions.map(action => {
+    const store = Object.fromEntries(actions.map(action => {
         return [action, async input => {
             const identity = parseProcessingCheckpoint(action, input, evidence?.parse);
             const keys = checkpointAddresses(prefix, identity, producer, evidenceRoot, legacyTaskOwnership);
@@ -184,6 +184,17 @@ export default function processingCheckpointStore(call, { assigned, prefix = '/s
             return await readers[action](call, keys, identity, evidence?.build);
         }];
     }));
+    return Object.assign(store, {
+        async activeFence(input) {
+            const identity = parseProcessingCheckpoint('load', input);
+            const keys = checkpointAddresses(prefix, identity, producer, evidenceRoot, legacyTaskOwnership);
+            if (await assigned(identity) !== true) { throw stale(); }
+            const rows = await view(call, keys);
+            active(keys, rows, identity);
+            // Renewal preserves the owner value. Release, expiry and a successor all invalidate the compare.
+            return { key: keys.owner, value: rows.owner.value };
+        }
+    });
 }
 
 export async function openProcessingCheckpoint({

@@ -336,7 +336,7 @@ object ClassifyStreams:
   def start(machine: MachineConfig, seed: Vector[Json], announce: (Vector[Json], Boolean) => IO[Unit]): IO[ClassifyStreams] =
     open(machine, seed, ClassifyPorts(_ => IO.unit, announce))
 
-  private def rulesOf(machine: MachineConfig): String =
+  private[runtime] def rulesOf(machine: MachineConfig): String =
     HistoryClient.fingerprint(Json.arr(Json.fromInt(machine.window), Json.fromString(machine.segments.toString)))
 
   private def initial(machine: MachineConfig, task: TaskIdentity, seed: Vector[Json], rules: Option[String]): Checkpoint[StreamState, Command] =

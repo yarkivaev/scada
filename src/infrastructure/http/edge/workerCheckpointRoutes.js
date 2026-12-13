@@ -16,12 +16,12 @@ function sendError(response, error) {
     }
 }
 
-async function readBody(request) {
+export async function readCheckpointBody(request, maximum = limit) {
     let size = 0;
     const chunks = [];
     for await (const chunk of request.iterator({ destroyOnReturn: false })) {
         size += chunk.length;
-        if (size > limit) {
+        if (size > maximum) {
             request.resume();
             throw commandError('BODY_TOO_LARGE', 'Worker checkpoint request exceeded its byte limit');
         }
@@ -38,7 +38,7 @@ function scopedAction(action, { assigned, store, token }) {
     return route('POST', `/v1/edge-checkpoint/${action}`, async (request, response) => {
         if (!hasAccess(request, token)) { sendForbidden(response); return; }
         try {
-            const input = parseWorkerCheckpoint(action, await readBody(request));
+            const input = parseWorkerCheckpoint(action, await readCheckpointBody(request));
             if (!assigned.has(input.targetId)) { sendForbidden(response); return; }
             jsonResponse(await store[action](input)).send(response);
         } catch (error) { sendError(response, error); }

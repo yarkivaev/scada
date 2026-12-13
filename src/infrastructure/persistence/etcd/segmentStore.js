@@ -132,6 +132,8 @@ async function prepareCommand(call, key, request, build) {
 function decisionChecks(root, markupKey, command, tokens, view) {
     return [
         ...fence(`${root}/writer`, tokens.writer), ...(command.markup.length ? fence(markupKey, tokens.markup) : []),
+        ...(tokens.processing ? [{ key: encoded(tokens.processing.key), target: 'VALUE', result: 'EQUAL',
+            value: tokens.processing.value }] : []),
         version(`${root}/head`, view.version), missing(receipt(root, command.commandId)),
         ...view.dependencies.map(source => { return version(source.key, source.version); })
     ];
