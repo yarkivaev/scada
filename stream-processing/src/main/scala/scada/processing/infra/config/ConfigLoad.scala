@@ -87,7 +87,7 @@ final class ConfigLoad(
       val destination = Option.when(source.hasPath("decision-destination"))(source.getString("decision-destination"))
       require(id.matches("[A-Za-z0-9._:/-]{1,160}") && incarnation.matches("[A-Za-z0-9._-]{1,160}") &&
         destination.forall(_.matches("/amq/queue/[^\\s/]+")), "Invalid assigned classifier stream")
-      ClassifierStream(id, incarnation, destination)
+      ClassifierStream(id, incarnation, destination, source.hasPath("binding-input") && source.getBoolean("binding-input"))
     }
 
   private def writerEpoch(raw: Config): Option[Long] =

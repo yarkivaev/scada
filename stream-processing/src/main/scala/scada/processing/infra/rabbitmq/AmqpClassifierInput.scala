@@ -6,6 +6,9 @@ import com.rabbitmq.client.{CancelCallback, Channel, Connection, ConnectionFacto
 import fs2.Stream
 import io.yarkivaev.temporal.Observation
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.HexFormat
+import io.circe.Json
 import io.circe.parser.parse
 import javax.net.ssl.SSLContext
 import scala.concurrent.duration.*
@@ -77,36 +80,61 @@ private[processing] object AmqpClassifierInput:
       Stream.repeatEval(receive).map(channel -> _)
     }
 
+  private def originalRoute(delivery: Delivery): String =
+    header(delivery, "x-routing-key").getOrElse(delivery.getEnvelope.getRoutingKey)
+
+  private def directEventId(delivery: Delivery, descriptor: ClassifierStream): String =
+    val body = parse(text(delivery)).toOption.map(_.hcursor)
+    val property = Option(delivery.getProperties.getMessageId).map(Json.fromString)
+    val existing = body.flatMap(cursor => cursor.downField("event_id").focus.filterNot(_.isNull)
+      .orElse(cursor.downField("eventId").focus.filterNot(_.isNull)))
+      .orElse(property).flatMap(_.asString).filter(id => id.nonEmpty && id.length <= 256)
+    val kind = if descriptor.decisionDestination.nonEmpty then "kiosk" else "telemetry"
+    val fields = existing.fold(Vector(kind, descriptor.sourceId, originalRoute(delivery)))(id => Vector(kind, id))
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update(Json.arr(fields.map(Json.fromString)*).noSpaces.getBytes(StandardCharsets.UTF_8))
+    if existing.isEmpty then digest.update(delivery.getBody)
+    "v1:" + HexFormat.of().formatHex(digest.digest())
+
   private def position(delivery: Delivery, descriptor: ClassifierStream): (Long, ClassifierStreamAnchor) =
     val offset = Option(delivery.getProperties.getHeaders).flatMap(headers => Option(headers.get("x-stream-offset"))) match
       case Some(value: java.lang.Long) if value >= 0L => value.longValue()
       case _ => throw IllegalStateException("Expected broker offset on an unfiltered RabbitMQ Stream")
-    val eventId = Option(delivery.getProperties.getMessageId).filter(_.nonEmpty)
+    val eventId = if descriptor.bindingInput && header(delivery, "x-journal-event-id").isEmpty then
+      directEventId(delivery, descriptor)
+    else Option(delivery.getProperties.getMessageId).filter(_.nonEmpty)
       .getOrElse(throw IllegalStateException("Missing AMQP message ID on a RabbitMQ Stream"))
     offset -> ClassifierStreamAnchor(descriptor.incarnation, offset.toString, eventId)
 
   private def record(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping],
-      delivery: Delivery, eventId: String): Either[StreamDecision, Observation] =
+      delivery: Delivery, eventId: String): Option[Either[StreamDecision, Observation]] =
     val body = text(delivery)
     val journal = header(delivery, "x-journal-event-id")
+    val direct = descriptor.bindingInput && journal.isEmpty
     require(journal.forall(_ == eventId), "Journal event ID differs from the AMQP message ID")
     descriptor.decisionDestination match
       case Some(destination) =>
-        val decision = parse(body).fold(error => throw error, identity)
-        val cursor = decision.hcursor
-        val legacy = journal.nonEmpty && cursor.get[String]("event_id").exists(_.matches("[A-Za-z0-9_-]{1,120}"))
-        require((legacy || cursor.get[String]("eventId").contains(eventId)) &&
-          cursor.get[String]("machine").contains(input.machine.raw), "Invalid operator decision stream delivery")
-        Left(StreamDecision(destination, decision, Option.when(legacy)(true)))
+        val parsed = parse(body)
+        val matching = parsed.toOption.filter(_.hcursor.get[String]("machine").contains(input.machine.raw))
+        if direct && matching.isEmpty then None
+        else
+          val decision = parsed.fold(error => throw error, identity)
+          val cursor = decision.hcursor
+          val legacy = (journal.nonEmpty || direct) && cursor.get[String]("event_id").exists(_.matches("[A-Za-z0-9_-]{1,120}"))
+          val modern = cursor.get[String]("eventId").exists(value => if direct then value.nonEmpty else value == eventId)
+          require((legacy || modern) && matching.nonEmpty, "Invalid operator decision stream delivery")
+          Some(Left(StreamDecision(destination, decision, Option.when(legacy)(true))))
       case None =>
         val point = journal match
           case Some(_) =>
             header(delivery, "x-journal-routing-key")
               .flatMap(ClassifierObservation.decode(_, body, aliases, Some(eventId))).map(_.copy(eventId = eventId))
+          case None if direct =>
+            val route = header(delivery, "scada-route").getOrElse(originalRoute(delivery))
+            ClassifierObservation.decode(route, body, aliases, Some(eventId)).map(_.copy(eventId = eventId))
           case None => observation(delivery, aliases, body, Some(eventId)).filter(_.eventId == eventId)
-        val decoded = point
-          .getOrElse(throw IllegalStateException("Invalid observation stream delivery"))
-        Right(decoded)
+        val decoded = point.getOrElse(throw IllegalStateException("Invalid observation stream delivery"))
+        Some(Right(decoded))
 
   /** A Stream is replayed from its last applied event, inclusive, so retention/recreation cannot silently skip data. */
   def replay(input: ClassifierInput, descriptor: ClassifierStream, aliases: List[AliasMapping],
@@ -155,7 +183,7 @@ private[processing] object AmqpClassifierInput:
                   IO.raiseUnless(validOrder && offset <= last && (offset != last || anchor == end))(
                     IllegalStateException("The saved RabbitMQ Stream warmup is unavailable")
                   ) *> IO(record(input, descriptor, aliases, delivery, anchor.eventId))
-                    .flatTap(_ => ack(channel, delivery)).map(payload => offset -> payload.toOption)
+                    .flatTap(_ => ack(channel, delivery)).map(payload => offset -> payload.flatMap(_.toOption))
               }
             }
             .takeThrough(_._1 < last)

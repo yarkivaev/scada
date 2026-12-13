@@ -61,7 +61,8 @@ final case class RabbitMqConfig(
     destinations: StompDestinations
 )
 
-final case class ClassifierStream(sourceId: String, incarnation: String, decisionDestination: Option[String])
+final case class ClassifierStream(sourceId: String, incarnation: String, decisionDestination: Option[String],
+    bindingInput: Boolean = false)
 
 /** A durable input assigned to a calculation, on its broker of origin. */
 final case class ClassifierInput(

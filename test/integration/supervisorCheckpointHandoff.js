@@ -414,6 +414,12 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
     const queueA = `${queuePrefix}.telemetry-a.v1`;
     const queueB = `${queuePrefix}.telemetry-b.v1`;
     const kiosk = `${queuePrefix}.kiosk.v1`;
+    const telemetryExchange = `${queuePrefix}.raw-points`;
+    const decisionsExchange = `${queuePrefix}.raw-decisions`;
+    async function publishRaw(publisher, exchange, routingKey, body) {
+        publisher.publish(exchange, routingKey, Buffer.from(JSON.stringify(body)), { persistent: true });
+        await publisher.waitForConfirms();
+    }
     const journalId = (kind, id) => {
         return `v1:${createHash('sha256').update(JSON.stringify([kind, id])).digest('hex')}`;
     };
@@ -434,6 +440,7 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
         const config = classifierConfig();
         config['classifier-inputs'] = [[portA, queueA, 'a'], [portB, queueB, 'b'], [portA, kiosk, 'kiosk']].map(([port, queue, sourceId]) => {
             const stream = { 'source-id': sourceId, incarnation: `${sourceId}-v1`,
+                ...(compact && { 'binding-input': true }),
                 ...(sourceId === 'kiosk' && { 'decision-destination': `/amq/queue/${decisionQueue}` }) };
             return { machine, address: { host: '127.0.0.1', port: Number(port) }, vhost: '/', queue, tls: false,
                 credentials: { login: username, passcode: password }, stream };
@@ -459,6 +466,12 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
         await configure(proxyA.port, proxyB.port);
         await appoint(gateway, 7);
         if (compact) {
+            await home.assertExchange(decisionsExchange, 'topic', { durable: true });
+            await home.bindQueue(kiosk, decisionsExchange, '#');
+            await Promise.all([[home, queueA], [alternate, queueB]].map(async ([publisher, queue]) => {
+                await publisher.assertExchange(telemetryExchange, 'topic', { durable: true });
+                await publisher.bindQueue(queue, telemetryExchange, route);
+            }));
             const options = { SCADA_STREAM_PROCESSOR_COMPACT_TARGET: phase, SCADA_STREAM_PROCESSOR_SNAPSHOT_INTERVAL_MS: '3500' };
             const north = (id, seconds, value) => { return appendPoint(home, queueA, id, start + seconds * 1000, value); };
             const south = (id, seconds, value) => { return appendPoint(alternate, queueB, id, start + seconds * 1000, value); };
@@ -486,10 +499,13 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
                 user: 'fixture-operator', decided_at: start / 1000 + 1, properties: { source: 'kiosk' },
                 splits: [{ start: start / 1000, end: start / 1000 + 0.5, tag: 'inspection' },
                     { start: start / 1000 + 0.5, end: start / 1000 + 1, tag: 'maintenance' }] };
-            await append(home, kiosk, { kind: 'kiosk', id: decision.event_id, body: decision, originalRoute: machine });
+            await publishRaw(home, decisionsExchange, '', { ...decision, event_id: 'other-kiosk', machine: 'different-machine' });
+            await publishRaw(home, decisionsExchange, '', decision);
+            const crossing = { eventId: 'compact-close', ts: start + 4000, value: 0 };
+            await publishRaw(home, telemetryExchange, route, crossing);
             await north('compact-close', 4, 0);
-            await south('compact-close-overlap', 5, 0);
-            await north('compact-north-advance', 6, 0);
+            await publishRaw(alternate, telemetryExchange, route, { ts: start + 5000, value: 0 });
+            await publishRaw(home, telemetryExchange, route, { ts: start + 6000, value: 0 });
             await stopProcess(originalWorker, 'SIGKILL');
             assert.equal((await canonical.readTarget(phase)).revision, 1);
             await configure(addresses.port, secondPort);
@@ -510,7 +526,8 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
             assert.equal(phases[0].segmentId, opened.segmentId);
             assert.equal(phases[0].start, start);
             assert.ok(phases[0].end > start);
-            assert.equal(after.checkpoint.sources.find(row => { return row.sourceId === 'kiosk'; }).nextOffset, '1');
+            assert.equal(after.checkpoint.sources.find(row => { return row.sourceId === 'kiosk'; }).nextOffset, '2');
+            assert.equal((await home.checkQueue(decisionQueue)).messageCount, 0);
             const annotation = { targetId: phase, commandId: received.event_id, expectedRevision: after.revision,
                 markup: received.splits.map(piece => { return { segmentId: opened.segmentId, expectedSegmentRevision: phases[0].revision,
                     start: piece.start * 1000, end: piece.end * 1000, value: piece.tag, data: received.properties }; }) };

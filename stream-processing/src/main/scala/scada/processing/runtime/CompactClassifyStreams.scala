@@ -91,10 +91,10 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
   private def snapshot(running: Running, pending: Vector[ClassifierStreamRecord]): IO[Running] =
     // Advance only through the per-broker prefix covered by the common measured frontier.
     val bySource = pending.groupBy(_.sourceId)
-    val times = telemetry.map(id => bySource.getOrElse(id, Vector.empty).flatMap(_.payload.toOption.map(_.time)).maxOption)
+    val times = telemetry.map(id => bySource.getOrElse(id, Vector.empty).flatMap(_.payload.flatMap(_.toOption).map(_.time)).maxOption)
     val cutoff = Option.when(times.forall(_.nonEmpty))(times.flatten.min - 1L)
-    val ready = pending.filter(_.payload.isLeft) ++ telemetry.flatMap { id =>
-      bySource.getOrElse(id, Vector.empty).takeWhile(row => row.payload.exists(point => cutoff.exists(_ >= point.time)))
+    val ready = pending.filter(row => row.payload.forall(_.isLeft)) ++ telemetry.flatMap { id =>
+      bySource.getOrElse(id, Vector.empty).takeWhile(row => row.payload.flatMap(_.toOption).exists(point => cutoff.exists(_ >= point.time)))
     }
     if ready.isEmpty then
       IO.raiseWhen(pending.size >= maxBuffered)(IllegalStateException("No common Stream frontier inside the snapshot budget"))
@@ -106,7 +106,7 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
             IllegalStateException("The compact Stream frontier changed during classification")
           ) *> IO.defer {
             val state = running.classifier
-            val (fresh, late) = ready.flatMap(_.payload.toOption).partition(point => state.time.forall(_ < point.time))
+            val (fresh, late) = ready.flatMap(_.payload.flatMap(_.toOption)).partition(point => state.time.forall(_ < point.time))
             if fresh.isEmpty && state.time.isEmpty then IO.pure(running.copy(pending = pending))
             else
               val (next, completed) = classify(state, fresh)
@@ -115,7 +115,7 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
               val ids = ready.map(row => (row.sourceId, row.anchor.offset)).toSet
               IO.raiseWhen(changes.size > 32)(IllegalStateException("Too many phase changes for one canonical snapshot")) *>
                 IO.whenA(late.nonEmpty)(publishLate(late.toVector.distinctBy(_.eventId))) *>
-                ready.toVector.flatMap(_.payload.swap.toOption).traverse_(publishDecision) *>
+                ready.toVector.flatMap(_.payload.flatMap(_.swap.toOption)).traverse_(publishDecision) *>
                 catalog.commit(snapshot.revision, checkpoint, changes) *>
                 ready.toVector.traverse_(_.acknowledge) *>
                 IO.pure(Running(Some(checkpoint), next, pending.filterNot(row => ids((row.sourceId, row.anchor.offset)))))
@@ -128,7 +128,7 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
     val advanced = ready.groupBy(_.sourceId)
     val seed = state.time.map(time => StreamRecoverySeed(time, state.parameters, state.segment.map(segment)))
     val watermark = next.time.getOrElse(throw IllegalStateException("Missing Stream classification watermark"))
-    val start = seed.fold(ready.flatMap(_.payload.toOption.map(_.time)).min)(_.position)
+    val start = seed.fold(ready.flatMap(_.payload.flatMap(_.toOption).map(_.time)).min)(_.position)
     val sources = assigned.map { (_, stream) =>
       val rows = advanced.getOrElse(stream.sourceId, Vector.empty)
       val last = rows.lastOption.map(_.anchor).orElse(previous.get(stream.sourceId).flatMap(_.resume))

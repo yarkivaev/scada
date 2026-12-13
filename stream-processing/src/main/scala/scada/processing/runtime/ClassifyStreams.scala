@@ -161,9 +161,9 @@ final class ClassifyStreams private (
   private[runtime] def consumeStreams(input: Stream[IO, ClassifierStreamRecord], batchSize: Int): Stream[IO, Unit] =
     input.groupWithin(batchSize, 500.millis).evalMap: batch =>
       val records = batch.toVector
-      val points = records.flatMap(_.payload.toOption).sortBy(point => (point.time, point.eventId))
+      val points = records.flatMap(_.payload.flatMap(_.toOption)).sortBy(point => (point.time, point.eventId))
       val anchors = records.map(record => record.sourceId -> record.anchor).toMap
-      val decisions = records.flatMap(_.payload.swap.toOption)
+      val decisions = records.flatMap(_.payload.flatMap(_.swap.toOption))
       processBrokerBatch(points, anchors, decisions) *> records.traverse_(_.acknowledge)
 
   private def processBrokerBatch(points: Vector[Observation], anchors: Map[String, ClassifierStreamAnchor],

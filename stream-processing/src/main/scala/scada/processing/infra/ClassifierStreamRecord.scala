@@ -12,6 +12,6 @@ private[processing] final case class StreamDecision(destination: String, body: J
 private[processing] final case class ClassifierStreamRecord(
     sourceId: String,
     anchor: ClassifierStreamAnchor,
-    payload: Either[StreamDecision, Observation],
+    payload: Option[Either[StreamDecision, Observation]],
     acknowledge: IO[Unit]
 )
