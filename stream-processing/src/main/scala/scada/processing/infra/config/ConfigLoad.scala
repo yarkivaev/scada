@@ -2,7 +2,7 @@ package scada.processing.infra.config
 
 import io.yarkivaev.segmentation.{Condition, CycleAnchors, CyclePhase, CyclePhases, SegmentDef, TagDef}
 import cats.effect.IO
-import com.typesafe.config.{Config, ConfigFactory, ConfigValueType}
+import com.typesafe.config.{Config, ConfigFactory, ConfigResolveOptions, ConfigValueType}
 import scada.processing.core.*
 import scala.jdk.CollectionConverters.*
 
@@ -21,6 +21,11 @@ final class ConfigLoad(
 ):
   def load(path: String): IO[AppConfig] = IO:
     parse(ConfigFactory.parseFile(java.io.File(path)).resolve())
+
+  /** Isolate HOCON substitutions when several assignments share the same JVM. */
+  private[processing] def loadAssigned(path: String): IO[AppConfig] = IO:
+    val input = ConfigFactory.parseFile(java.io.File(path)).withFallback(ConfigFactory.parseMap(env.toMap.asJava))
+    parse(input.resolve(ConfigResolveOptions.defaults().setUseSystemEnvironment(false)))
 
   private def parse(raw: Config): AppConfig =
     val historyOn = (raw.hasPath("history.enabled") && raw.getBoolean("history.enabled")) || env.get("SUPERVISOR_LOCAL_HISTORY").contains("true")

@@ -42,8 +42,20 @@ final class ProcessingApplication(profile: RuntimeProfile):
         config.streamProcessorCommandDestination.fold(legacyLive(config))(brokerLive(config, _, checkpoint))
       }.as(ExitCode.Success)
 
-  private[runtime] def configure(path: String, env: collection.Map[String, String]): IO[(AppConfig, Option[EdgeCheckpointConfig])] =
-    ConfigLoad(runtimeToken = env.get("STATE_HTTP_TOKEN"), env = env, profile = profile.configuration).load(path).flatMap: config =>
+  /** Run a broker assignment inside a shared worker, using the worker's health endpoint. */
+  def runAssigned(path: String, environment: Map[String, String], machine: String): IO[Unit] =
+    configure(path, environment, assigned = true).flatMap { case (config, checkpoint) =>
+      IO.raiseUnless(config.machines.map(_.id.raw) == List(machine))(
+        IllegalArgumentException("The assignment requires exactly its configured machine")
+      ) *> IO.fromOption(config.streamProcessorCommandDestination)(
+        IllegalArgumentException("Assigned processing requires a fenced broker destination")
+      ).flatMap(destination => brokerLive(config, destination, checkpoint, environment, serveHealth = false))
+    }
+
+  private[runtime] def configure(path: String, env: collection.Map[String, String],
+      assigned: Boolean = false): IO[(AppConfig, Option[EdgeCheckpointConfig])] =
+    val loader = ConfigLoad(runtimeToken = env.get("STATE_HTTP_TOKEN"), env = env, profile = profile.configuration)
+    (if assigned then loader.loadAssigned(path) else loader.load(path)).flatMap: config =>
       val outputEnabled = config.connectivity.rabbitmq.destinations.segments.isDefined
       IO.raiseWhen(outputEnabled && config.streamProcessorCommandDestination.isEmpty && config.connectivity.checkpointApi.isEmpty)(
         IllegalArgumentException("A timeline sink checkpoint API is required when segment output is enabled")
@@ -70,13 +82,14 @@ final class ProcessingApplication(profile: RuntimeProfile):
         (output, id, body) => IO.fromOption(output)(IllegalStateException("Checkpoint output identity required"))
           .flatMap(position => certificate.certify(position, id, body))
 
-  private def brokerLive(config: AppConfig, destination: String, checkpoint: Option[EdgeCheckpointConfig]): IO[Unit] =
-    val compact = compactSnapshotOptions(config, checkpoint, sys.env)
+  private def brokerLive(config: AppConfig, destination: String, checkpoint: Option[EdgeCheckpointConfig],
+      environment: collection.Map[String, String] = sys.env, serveHealth: Boolean = true): IO[Unit] =
+    val compact = compactSnapshotOptions(config, checkpoint, environment)
     (for
       state <- Resource.eval(Ref.of[IO, Map[MachineId, SortedMap[Timestamp, TaggedSegment]]](Map.empty))
       owners <- Resource.eval(Ref.of[IO, Map[String, Long]](Map.empty))
       scope <- Resource.eval(OutputScope.create)
-      _ <- HealthServer().serve(config.health.port)
+      _ <- if serveHealth then HealthServer().serve(config.health.port) else Resource.pure[IO, Unit](())
       publish <- stompConnection(config.connectivity.rabbitmq.copy(
         destinations = config.connectivity.rabbitmq.destinations.copy(segments = Some(destination))))
     yield (state, owners, scope, publish.get)).use: (state, owners, scope, sender) =>
