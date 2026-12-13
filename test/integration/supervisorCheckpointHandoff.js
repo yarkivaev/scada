@@ -437,8 +437,9 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
     const jar = process.env.SCADA_TEST_SUPERVISOR_JAR ?? process.argv[2];
     let originalWorker;
     let nextWorker;
-    async function configure(portA, portB) {
+    async function configure(portA, portB, closeAtNextObservation = false) {
         const config = classifierConfig();
+        config.machines[0]['close-transition-at-next-observation'] = closeAtNextObservation;
         config['classifier-inputs'] = [[portA, queueA, 'a'], [portB, queueB, 'b'], [portA, kiosk, 'kiosk']].map(([port, queue, sourceId]) => {
             const stream = { 'source-id': sourceId, incarnation: `${sourceId}-v1`,
                 ...(compact && { 'binding-input': true }),
