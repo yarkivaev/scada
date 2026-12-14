@@ -11,7 +11,8 @@ function selection({ from = null, to = null, segmentId = null, latest = false })
 export default async function segmentArchiveTimeline(pool, targetId, range) {
     const { rows: [snapshot] } = await pool.query(`WITH RECURSIVE selected AS (
         SELECT segment_id,start_time,document FROM segment_state_archive_segments
-        WHERE target_id=$1 AND NOT retired AND CASE WHEN $4::text IS NOT NULL THEN segment_id=$4
+        WHERE target_id=$1 AND NOT retired AND document #>> '{data,phaseObservation}' IS DISTINCT FROM 'true'
+            AND CASE WHEN $4::text IS NOT NULL THEN segment_id=$4
             WHEN $5::boolean THEN TRUE ELSE start_time < $3 AND (end_time IS NULL OR end_time > $2) END
         ORDER BY start_time DESC,segment_id LIMIT CASE WHEN $5 THEN 1 END
     ), lineage AS (

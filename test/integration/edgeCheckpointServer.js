@@ -41,7 +41,8 @@ if (scenario === 'compact') {
             if (!head.revision) { return { ...head, latest: null }; }
             const snapshot = await segments.readSnapshot(target, { limit: 32 });
             if (snapshot.position !== head.revision) { throw Object.assign(new Error('Read raced with a commit'), { code: 'CONFLICT' }); }
-            const latest = snapshot.segments.filter(row => { return !row.retired; }).sort((a, b) => { return b.start - a.start; })[0];
+            const latest = snapshot.segments.filter(row => { return !row.retired && row.data?.phaseObservation !== true; })
+                .sort((a, b) => { return b.start - a.start; })[0];
             return { ...head, latest };
         },
         commit(command, tokens) { return authority.commit(command, { ...tokens, writer }); }

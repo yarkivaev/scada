@@ -559,6 +559,38 @@ async function assignedStreamHandoff(configFile, firstBroker, quorum) {
             assert.deepEqual((await checkpointRecord(offsetPaths.checkpoint, catalogCall)).checkpoint,
                 { revision: 0, kind: 'stream-recovery-lease' });
             assert.equal((await home.checkQueue(outputQueue)).messageCount, 0);
+            await north('compact-short-on', 8, 42);
+            await south('compact-short-off', 9, 0);
+            await north('compact-isolated-on', 12, 42);
+            await south('compact-isolated-on', 12, 42);
+            await south('compact-after-gap', 50, 0);
+            await north('compact-continued-a', 51, 0);
+            await south('compact-continued-b', 52, 0);
+            await north('compact-continued-frontier', 53, 0);
+            const isolated = await until(async () => {
+                const head = await canonical.readTarget(phase);
+                return head.checkpoint?.watermark >= start + 51000 ? head : null;
+            }, 'The compact worker did not pass the isolated observation');
+            const readObservations = async () => {
+                const snapshot = await streamStore.readSnapshot(phase, { limit: 32 });
+                return snapshot.segments.filter(row => { return row.data?.phaseObservation === true; });
+            };
+            const observations = await readObservations();
+            assert.deepEqual(observations.map(row => { return [row.start, row.end, row.state]; }),
+                [[start + 12000, null, 'hot']]);
+            const { segments: recovered } = await streamStore.readSnapshot(phase, { limit: 32 });
+            assert.ok(recovered.some(row => { return row.start === start + 8000 && row.end === start + 9000 && row.state === 'hot'; }));
+            await stopProcess(nextWorker, 'SIGKILL');
+            await appoint(gateway, 9);
+            nextWorker = await startWorker(configFile, 9, gateway, outputQueue, { jar, extras: options });
+            await south('compact-restart-frontier-b', 54, 0);
+            await north('compact-restart-frontier-a', 55, 0);
+            await south('compact-restart-advanced', 56, 0);
+            await until(async () => {
+                const head = await canonical.readTarget(phase);
+                return head.revision > isolated.revision && head.checkpoint.generation === 9 && head.checkpoint.watermark >= start + 54000;
+            }, 'The cold JVM did not resume after an isolated point');
+            assert.deepEqual(await readObservations(), observations);
             process.stdout.write('Real JVM rebuilt compact recovery after SIGKILL and closed the original phase UUID without full checkpoints\n');
             return;
         }

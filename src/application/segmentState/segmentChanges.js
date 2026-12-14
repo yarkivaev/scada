@@ -17,11 +17,17 @@ function applySegment(change, known, retired) {
         throw commandError('SEGMENT_STATE_REPLACED', 'A replacement state must retire the old ID and create a new segment');
     }
     if (end !== null && end <= start) { throw commandError('INVALID_INTERVAL', 'Segment interval is empty or reversed'); }
+    const point = data?.phaseObservation === true;
+    if (previous?.data?.phaseObservation === true || point && (end !== null || predecessorIds
+        || previous && (previous.end !== null || previous.start !== start))) {
+        throw commandError('INVALID_INTERVAL', 'A phase observation must be a single instant');
+    }
     if (predecessorIds && (previous || predecessorIds.some(id => { return !retired.has(id); }))) {
         throw commandError('INVALID_LINEAGE', 'A new segment can only derive from segments retired in this command');
     }
     return {
-        ...previous, segmentId: segmentId ?? randomUUID(), start, end, state, ...(data !== undefined && { data }),
+        ...previous, segmentId: segmentId ?? randomUUID(), start, end, state,
+        ...(data !== undefined && { data: point ? { ...previous?.data, ...data } : data }),
         revision: (previous?.revision ?? 0) + 1, predecessorIds: predecessorIds ?? previous?.predecessorIds ?? [], retired: false
     };
 }

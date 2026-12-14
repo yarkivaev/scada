@@ -18,6 +18,25 @@ async function setup() {
 }
 
 describe('segment state authority', () => {
+    it('replays a point and the next open phase exactly once after writer handoff', async () => {
+        const { etcd, store, authority, writer } = await setup();
+        const { segmentIds: [id] } = await authority.commit(
+            change('observed first', 0, [{ start: 1000, end: null, state: 'on', data: { tags: ['heat'] } }]), { writer });
+        const point = { segmentId: id, expectedRevision: 1, start: 1000, end: null, state: 'on', data: { phaseObservation: true } };
+        const next = { start: 40000, end: null, state: 'off' };
+        await assert.rejects(authority.commit(change('empty interval', 1, [{ ...point, end: 1000 }, next]), { writer }),
+            { code: 'INVALID_INTERVAL' });
+        assert.equal((await authority.readTarget(targetId)).revision, 1);
+        const updated = change('save point', 1, [point, next], { checkpoint: { input: 42 } });
+        const receipt = await authority.commit(updated, { writer });
+        etcd.revoke(writer.lease);
+        const successor = await store.claimTarget(targetId);
+        assert.deepEqual(await authority.commit(updated, { writer: successor }), receipt);
+        assert.deepEqual((await authority.readSegment(targetId, id)).data, { tags: ['heat'], phaseObservation: true });
+        assert.deepEqual(await authority.readTarget(targetId), { revision: 2, checkpoint: { input: 42 } });
+        const closed = { ...next, segmentId: receipt.segmentIds[1], expectedRevision: 1, end: 42000 };
+        assert.equal((await authority.commit(change('continue', 2, [closed]), { writer: successor })).position, 3);
+    });
     it('keeps the catalog ID on a boundary correction and replays a receipt after handoff', async () => {
         const { etcd, store, authority, writer } = await setup();
         const add = change('add', 0, [stop], { checkpoint: { input: 12 } });

@@ -152,7 +152,8 @@ async function readContext(pool,targetId,{from,to}) {
     const {rows:[context]} = await pool.query(`SELECT
         coalesce((SELECT position FROM segment_state_archive_cursors WHERE target_id=$1),0) AS position,
         coalesce((SELECT jsonb_agg(document ORDER BY start_time,segment_id) FROM segment_state_archive_segments
-            WHERE target_id=$1 AND NOT retired AND start_time < $3 AND (end_time IS NULL OR end_time > $2)), '[]'::jsonb)
+            WHERE target_id=$1 AND NOT retired AND document #>> '{data,phaseObservation}' IS DISTINCT FROM 'true'
+                AND start_time < $3 AND (end_time IS NULL OR end_time > $2)), '[]'::jsonb)
             AS segments`,[targetId,from,to]);
     return {position:Number(context.position),segments:context.segments};
 }

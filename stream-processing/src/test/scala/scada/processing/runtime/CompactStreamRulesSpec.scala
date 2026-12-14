@@ -2,12 +2,32 @@ package scada.processing.runtime
 
 import io.circe.Json
 import io.circe.syntax.*
-import io.yarkivaev.segmentation.{Condition, SegmentDef}
+import io.yarkivaev.segmentation.{Condition, ObservedSegmentation, SegmentDef}
+import io.yarkivaev.segmentation.ObservedSegmentation.Sample
 import scada.processing.core.{MachineConfig, MachineId}
 import scada.processing.infra.checkpoint.{StreamRecovery, StreamRecoverySource}
 import scada.processing.infra.config.AliasMapping
 
 final class CompactStreamRulesSpec extends munit.FunSuite:
+  test("one sample closes as a short phase within observed continuity and stays a point across a gap"):
+    val definitions = List(SegmentDef("on", Condition.Above("power", 10)), SegmentDef("off", Condition.Below("power", 10)))
+    val classifier = ObservedSegmentation(definitions, 15, Vector.empty)
+    val observed = classifier.step(classifier.initial(None), Sample(1000L, Map("power" -> 20.0))).state
+    val short = ObservedPhaseStep(classifier, observed, Sample(1100L, Map("power" -> 0.0)), None, Some(15))
+    val gap = ObservedPhaseStep(classifier, observed, Sample(100000L, Map("power" -> 0.0)), None, Some(15))
+    assertEquals(short.outputs.map(row => (row.name, row.start, row.end)).toVector, Vector(("on", 1000L, 1100L)))
+    assertEquals(gap.outputs.map(row => (row.name, row.start, row.end)).toVector, Vector(("on", 1000L, 1000L)))
+    assertEquals(gap.state.segment.map(_.name), Some("off"))
+
+  test("large catch-up batches commit bounded prefixes without skipping any later transition"):
+    val times = (1L to 113L).toVector
+    def eligible(until: Option[Long]): Vector[Long] = times.takeWhile(t => until.exists(_ >= t))
+    val (prefix, (_, changes, _)) = CompactClassifyStreams.fitChanges(times, times, eligible,
+      (rows: Vector[Long]) => ((), rows.map(_.asJson), Vector.empty))
+    assert(prefix.nonEmpty && prefix.size <= 32)
+    assertEquals(changes, prefix.map(_.asJson))
+    assertEquals(prefix ++ times.drop(prefix.size), times)
+
   test("a recovery seed is tied to transition rules and the decoded input channels"):
     val machine = MachineConfig(MachineId("test-kiln"), List(SegmentDef("hot", Condition.Above("power", 10))), Nil, 15)
     val aliases = List(AliasMapping("test/power", "power"))

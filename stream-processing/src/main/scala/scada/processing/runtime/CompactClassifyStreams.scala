@@ -25,7 +25,7 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
   private val classifier = ObservedSegmentation(machine.segments, machine.window, Vector.empty)
   private val rules = CompactClassifyStreams.rulesOf(machine, aliases)
   private val maxBuffered = 24000
-  private val batchCredit = 24000
+  private val batchCredit = math.max(2, maxBuffered / inputs.size.max(1))
   private final case class Running(checkpoint: Option[StreamRecovery], classifier: State,
       pending: Vector[ClassifierStreamRecord])
 
@@ -42,7 +42,7 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
         val records = Stream.emits(inputs).covary[IO].parJoin(inputs.size)
         Stream.eval(Ref.of[IO, Running](restored)).flatMap: running =>
           records.groupWithin(maxBuffered, snapshotInterval).evalMap: batch =>
-            running.get.flatMap(state => snapshot(state, state.pending ++ batch.toVector)).flatMap(running.set)
+            running.get.flatMap(state => drain(state, state.pending ++ batch.toVector)).flatMap(running.set)
       }.concurrently(Stream.awakeEvery[IO](5.seconds).evalMap(_ => catalog.renew))
     }
 
@@ -86,23 +86,29 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
     val state = points.groupBy(_.time).toVector.sortBy(_._1).foldLeft(start) { case (before, (time, sameTime)) =>
       val values = sameTime.distinctBy(_.channel).map(row => row.channel -> row.value).toMap
       val step = ObservedPhaseStep(classifier, before, Sample(time, values),
-        Option.when(machine.closeTransitionAtNextObservation)(machine.window))
+        Option.when(machine.closeTransitionAtNextObservation)(machine.window), pointWindow = Some(machine.window))
       completed ++= step.outputs
       step.state
     }
     state -> completed.result()
+
+  private def drain(running: Running, pending: Vector[ClassifierStreamRecord]): IO[Running] =
+    snapshot(running, pending).flatMap { next =>
+      if next.pending.nonEmpty && next.pending.size < pending.size then IO.defer(drain(next, next.pending))
+      else IO.pure(next)
+    }
 
   private def snapshot(running: Running, pending: Vector[ClassifierStreamRecord]): IO[Running] =
     // Advance only through the per-broker prefix covered by the common measured frontier.
     val bySource = pending.groupBy(_.sourceId)
     val times = telemetry.map(id => bySource.getOrElse(id, Vector.empty).flatMap(_.payload.flatMap(_.toOption).map(_.time)).maxOption)
     val cutoff = Option.when(times.forall(_.nonEmpty))(times.flatten.min - 1L)
-    val ready = pending.filter(row => row.payload.forall(_.isLeft)) ++ telemetry.flatMap { id =>
-      bySource.getOrElse(id, Vector.empty).takeWhile(row => row.payload.flatMap(_.toOption).exists(point => cutoff.exists(_ >= point.time)))
+    val decisions = pending.filter(row => !telemetry.contains(row.sourceId))
+    def eligible(through: Option[Long]): Vector[ClassifierStreamRecord] = decisions ++ telemetry.flatMap { id =>
+      bySource.getOrElse(id, Vector.empty).takeWhile(row => row.payload.flatMap(_.toOption).forall(point => through.exists(_ >= point.time)))
     }
-    if ready.isEmpty then
-      IO.raiseWhen(pending.size >= maxBuffered)(IllegalStateException("No common Stream frontier inside the snapshot budget"))
-        .as(running.copy(pending = pending))
+    val ready = eligible(cutoff)
+    if ready.isEmpty then IO.pure(running.copy(pending = pending))
     else
       IO.raiseWhen(pending.size > maxBuffered * 2)(IllegalStateException("Compact snapshot input exceeds its budget")) *>
         catalog.load.flatMap { snapshot =>
@@ -110,18 +116,22 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
             IllegalStateException("The compact Stream frontier changed during classification")
           ) *> IO.defer {
             val state = running.classifier
-            val (fresh, late) = ready.flatMap(_.payload.flatMap(_.toOption)).partition(point => state.time.forall(_ < point.time))
-            if fresh.isEmpty && state.time.isEmpty then IO.pure(running.copy(pending = pending))
-            else
+            val candidates = ready.flatMap(_.payload.flatMap(_.toOption).map(_.time)).distinct.sorted
+            def plan(rows: Vector[ClassifierStreamRecord]): (State, Vector[Json], Vector[Observation]) =
+              val (fresh, late) = rows.flatMap(_.payload.flatMap(_.toOption)).partition(point => state.time.forall(_ < point.time))
               val (next, completed) = classify(state, fresh)
-              val changes = phaseChanges(snapshot.latest, completed, next.segment.map(segment))
-              val checkpoint = advance(snapshot.checkpoint, ready.toVector, state, next)
-              val ids = ready.map(row => (row.sourceId, row.anchor.offset)).toSet
+              (next, phaseChanges(snapshot.latest, completed, next.segment.map(segment)), late)
+            val (selected, (next, changes, late)) =
+              CompactClassifyStreams.fitChanges(candidates, ready, eligible, plan)
+            if next.time.isEmpty then IO.pure(running.copy(pending = pending))
+            else
+              val checkpoint = advance(snapshot.checkpoint, selected, state, next)
+              val ids = selected.map(row => (row.sourceId, row.anchor.offset)).toSet
               IO.raiseWhen(changes.size > 32)(IllegalStateException("Too many phase changes for one canonical snapshot")) *>
                 IO.whenA(late.nonEmpty)(publishLate(late.toVector.distinctBy(_.eventId))) *>
-                ready.toVector.flatMap(_.payload.flatMap(_.swap.toOption)).traverse_(publishDecision) *>
+                selected.flatMap(_.payload.flatMap(_.swap.toOption)).traverse_(publishDecision) *>
                 catalog.commit(snapshot.revision, checkpoint, changes) *>
-                ready.toVector.traverse_(_.acknowledge) *>
+                selected.traverse_(_.acknowledge) *>
                 IO.pure(Running(Some(checkpoint), next, pending.filterNot(row => ids((row.sourceId, row.anchor.offset)))))
           }
         }
@@ -154,8 +164,15 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
       prior.exists(existing => existing.start == row.start && existing.state == row.name)
     }, "Compact calculation does not continue the canonical open UUID")
     updated.map { (row, end) =>
-      val geometry = Json.obj("start" -> row.start.asJson, "end" -> end.asJson, "state" -> row.name.asJson)
-      prior.filter(existing => existing.start == row.start && existing.state == row.name) match
+      val point = end.contains(row.start)
+      val geometry = Json.obj("start" -> row.start.asJson, "end" -> end.filterNot(_ == row.start).asJson,
+        "state" -> row.name.asJson)
+      val existing = prior.filter(existing => existing.start == row.start && existing.state == row.name)
+      if point then
+        val marker = geometry.mapObject(_.add("data", Json.obj("phaseObservation" -> true.asJson)))
+        existing.fold(marker)(current => marker.deepMerge(Json.obj(
+          "segmentId" -> current.segmentId.asJson, "expectedRevision" -> current.revision.asJson)))
+      else existing match
         case Some(existing) =>
           geometry.deepMerge(Json.obj("segmentId" -> existing.segmentId.asJson, "expectedRevision" -> existing.revision.asJson))
         case None =>
@@ -168,6 +185,15 @@ private[runtime] final class CompactClassifyStreams(machine: MachineConfig, cata
     }
 
 private[runtime] object CompactClassifyStreams:
+  private[runtime] def fitChanges[A, B](times: Vector[Long], complete: Vector[A],
+      eligible: Option[Long] => Vector[A], plan: Vector[A] => (B, Vector[Json], Vector[Observation])
+  ): (Vector[A], (B, Vector[Json], Vector[Observation])) =
+    val result = plan(complete)
+    if result._2.size <= 32 || times.size < 2 then (complete, result)
+    else
+      val prefix = times.take((times.size + 1) / 2)
+      fitChanges(prefix, eligible(prefix.lastOption), eligible, plan)
+
   def adjacentRulesUpgrade(machine: MachineConfig, aliases: List[AliasMapping], recovery: StreamRecovery,
       generation: Long): Option[StreamRecovery] =
     Option.when(machine.closeTransitionAtNextObservation && generation > recovery.generation &&
