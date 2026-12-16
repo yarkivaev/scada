@@ -15,7 +15,9 @@ function relatedSegments(segment, ancestors) {
 
 function clippedMarkup(segment, related, annotations) {
     return annotations.filter(mark => { return mark.value !== null && related.has(mark.segmentId); }).map(mark => {
-        return { ...mark, start: Math.max(segment.start, mark.start), end: Math.min(segment.end ?? Infinity, mark.end) };
+        const follow = mark.segmentId === segment.segmentId && mark.field === undefined && mark.data?.followsPhaseEnd;
+        const end = follow && segment.end !== null ? segment.end : Math.min(segment.end ?? Infinity, mark.end);
+        return { ...mark, start: Math.max(segment.start, mark.start), end };
     }).filter(mark => { return mark.start < mark.end; });
 }
 
