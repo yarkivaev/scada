@@ -29,3 +29,4 @@ export { default as compactStreamSnapshots } from './compactStreamSnapshots.js';
 export { default as compactStreamSnapshotRoutes } from '../../infrastructure/http/edge/compactStreamSnapshotRoutes.js';
 export { default as rabbitStreamReplay } from '../../infrastructure/streams/rabbitStreamReplay.js';
 export { default as identifiedTimeline } from './identifiedTimeline.js';
+export { default as committedPhaseSink } from './committedPhaseSink.js';

@@ -1,3 +1,4 @@
+import committedPhaseSink from '../../src/application/segmentState/committedPhaseSink.js';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -46,6 +47,54 @@ describe('fenced segment recipient on Postgres', function() {
         }
     });
     after(async function() { await pool?.end(); await container?.stop(); });
+
+    it('continues a legacy tail atomically, rejects a gap and returns the committed receipt after reply loss', async function() {
+        const machine = randomUUID();
+        const anchors = {[machine]:new Date(1000).toISOString()};
+        const legacy = segmentRecipient(url,pool,{phaseAnchors:new Map(Object.entries(anchors))}).dispatch;
+        const first = {name:'working',start:1000,end:1000,duration:0};
+        await legacy.accept(decodeSegmentBody({machine,type:'segment',kind:'phase',...first}));
+        let enabled = false;
+        const receive = committedPhaseSink(pool,{anchors,authorize() { return enabled; }});
+        const transition = {machine,type:'phase-transition',committedOutputId:'phase:1',
+            pieces:[{...first,end:3000,duration:2},{name:'idle',start:3000,end:3000,duration:0}]};
+        await assert.rejects(receive(transition),/Unconfirmed/u);
+        enabled = true;
+        const update = {machine,type:'segment',kind:'phase',name:'idle',start:3000,end:5000,duration:0,committedOutputId:'phase:2'};
+        await assert.rejects(receive(update),/Unconfirmed/u);
+        const receipts = async () => { return (await pool.query('SELECT output_id FROM segment_write_receipts WHERE machine=$1',[machine])).rowCount; };
+        assert.equal(await receipts(),0);
+        const results = await Promise.all([receive(transition), receive(transition)]);
+        assert.equal(results[0].applied,true);
+        assert.deepEqual(results[1],results[0]);
+        assert.equal(await receipts(),1);
+        await assert.rejects(receive({...transition,pieces:[{...transition.pieces[0],name:'other'},transition.pieces[1]]}),/already identifies/u);
+        assert.equal((await receive(update)).applied,true);
+        await assert.rejects(receive({...update,end:4000,committedOutputId:'phase:3'}),/Unconfirmed/u);
+        assert.equal(await receipts(),2);
+        enabled = false;
+        assert.deepEqual(await receive(transition),results[0]);
+        const found = await pool.query('SELECT name,duration,end_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(found.rows.map(row => { return [row.name,row.duration,row.end_time.getTime()]; }),
+            [['working',2,3000],['idle',0,5000]]);
+    });
+
+    it('allows an explicit restart once and leaves the certified prefix untouched', async function() {
+        const machine = randomUUID();
+        const old = new Date(1000).toISOString();
+        const row = {machine,name:'idle',type:'segment',kind:'phase',start:1000,end:1000,duration:0};
+        const legacy = segmentRecipient(url,pool,{phaseAnchors:new Map([[machine,old]])}).dispatch;
+        await legacy.accept(decodeSegmentBody(row));
+        const receive = committedPhaseSink(pool,{anchors:{[machine]:new Date(3000).toISOString()},
+            restartFrom:{[machine]:old},authorize() { return true; }});
+        const open = {...row,start:5000,end:5000,name:'working',committedOutputId:'restart'};
+        await assert.rejects(receive({...open,start:2000,end:2000}),/Unconfirmed/u);
+        assert.equal((await receive(open)).applied,true);
+        await assert.rejects(receive({...open,start:8000,end:8000,committedOutputId:'again'}),/Unconfirmed/u);
+        const {rows} = await pool.query('SELECT name,start_time,end_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
+        assert.deepEqual(rows.map(item => { return [item.name,item.start_time.getTime(),item.end_time.getTime()]; }),
+            [['idle',1000,1000],['working',5000,5000]]);
+    });
 
     it('keeps deferred Supervisor observations readable until admitted to canonical historical work', async function() {
         const { default: lateObservationSource } = await import('../../src/infrastructure/persistence/pg/lateObservationSource.js');
