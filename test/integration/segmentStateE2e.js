@@ -6,7 +6,7 @@ import pg from 'pg';
 import { controlClient } from '../../src/application/control/index.js';
 import {
     canonicalTimelineRead, canonicalTimelineWrite, etcdHistoricalJobs, etcdSegmentStore, exportSegmentSnapshot, lateObservationDispatch,
-    lateObservationSource, recoverArchiveGap, segmentArchiveAmqp, segmentAuthority, segmentHistoricalRuntime, segmentJournalAmqp, segmentStateArchive
+    lateObservationSource, recoverArchiveGap, segmentArchiveAmqp, segmentAuthority, segmentCommandArchive, segmentHistoricalRuntime, segmentJournalAmqp, segmentStateArchive
 } from '../../src/application/segmentState/index.js';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -208,6 +208,11 @@ try {
     assert.equal(revised.start_time.getTime(), 400);
     assert.equal(revised.markup[0].value, 'inspection');
     await snapshotAfterRetention(markup);
+    const cold = etcdSegmentStore(call, { prefix: `/${root}`, commandArchive: segmentCommandArchive(pool) });
+    assert.ok(await cold.retireCommands(targetId, 'receipts', 1));
+    const replay = await segmentAuthority(cold).commit(creation, { writer: successor });
+    assert.equal(replay.segmentIds[0], segmentId);
+    await assert.rejects(store.readReceipt(targetId, 'open'), /archive required/u);
     process.stdout.write('canonical segment creation, markup, failover, duplicate/out-of-order delivery and stable archive ID passed\n');
 } finally {
     try { await Promise.all([sender.stop(), receiver.stop()]); }

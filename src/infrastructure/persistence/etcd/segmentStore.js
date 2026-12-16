@@ -1,3 +1,4 @@
+import { checkArchive, retireCommands } from './commandArchive.js';
 import { randomUUID } from 'node:crypto';
 import { markupFieldKey } from '../../../application/segmentState/segmentMarkupEdits.js';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
@@ -52,7 +53,7 @@ function rowsFromTxn(response, count) {
     });
 }
 
-async function readView(call, target, command) {
+async function readView(call, target, command, archive) {
     const root = target(command.targetId);
     const segmentIds = referenced(command);
     const annotationIds = command.markup.flatMap(row => { return row.annotationId ? [row.annotationId] : []; });
@@ -60,12 +61,14 @@ async function readView(call, target, command) {
     const fieldKeys = new Map(command.markup.filter(row => { return row.field !== undefined; }).map(row => {
         return [markupFieldKey(row), markupField(root, row)];
     }));
-    const keys = [`${root}/head`, receipt(root, command.commandId), ...segmentIds.map(id => { return segment(root, id); }),
+    const keys = [`${root}/command-archive`, `${root}/head`, receipt(root, command.commandId), ...segmentIds.map(id => { return segment(root, id); }),
         ...annotationIds.map(id => { return annotation(root, id); }), ...sources, ...fieldKeys.values()];
     const result = await call('/v3/kv/txn', { compare: [], success: keys.map(range), failure: [] });
-    const [head, stored, ...rows] = rowsFromTxn(result, keys.length);
+    const [marker, head, stored, ...rows] = rowsFromTxn(result, keys.length);
+    const guard = checkArchive(root, archive, marker);
+    const prior = decode(stored) ?? (guard.token ? await archive.read(keys[2], guard.token) : null);
     return {
-        head: decode(head) ?? emptyHead, version: head?.mod_revision, receipt: decode(stored),
+        archiveCheck: guard.compare, head: decode(head) ?? emptyHead, version: head?.mod_revision, receipt: prior,
         segments: new Map(segmentIds.map((id, index) => { return [id, decode(rows[index])]; })),
         markup: new Map(annotationIds.map((id, index) => { return [id, decode(rows[segmentIds.length + index])]; })),
         fieldKeys,
@@ -104,27 +107,35 @@ async function elect(call, key, ttl, previous) {
     return null;
 }
 
-async function readPrepared(call, key, fingerprint) {
-    const result = await call('/v3/kv/range', range(key).request_range);
-    const row = decode(result.kvs?.[0]);
-    if (row && row.fingerprint !== fingerprint) {
-        throw commandError('COMMAND_ID_REUSED', 'Command ID was already used for different input');
-    }
-    return row?.outcome ?? null;
+async function lookup(call, root, key, archive) {
+    const success = [range(`${root}/command-archive`), range(key)];
+    const [marker, entry] = rowsFromTxn(await call('/v3/kv/txn', { compare: [], success, failure: [] }), 2);
+    const { token, compare } = checkArchive(root, archive, marker);
+    const record = decode(entry) ?? (token ? await archive.read(key, token) : null);
+    return { record, compare };
 }
 
-async function prepareCommand(call, key, request, build) {
+async function readPrepared(call, root, request, archive) {
+    const key = prepared(root, request.commandId);
     const fingerprint = jsonDigest(request);
-    const prior = await readPrepared(call, key, fingerprint);
+    const { record, compare } = await lookup(call, root, key, archive);
+    if (record && record.fingerprint !== fingerprint) {
+        throw commandError('COMMAND_ID_REUSED', 'Command ID was already used for different input');
+    }
+    return { key, fingerprint, compare, outcome: record?.outcome ?? null };
+}
+
+async function prepareCommand(call, root, request, build, archive) {
+    const { key, fingerprint, compare, outcome: prior } = await readPrepared(call, root, request, archive);
     if (prior) { return prior; }
     const outcome = await build();
     const record = { fingerprint, outcome };
     if (!outcome || Buffer.byteLength(JSON.stringify(record)) > 128 * 1024) {
         throw commandError('COMMAND_CAPACITY', 'Cannot persist prepared command outcome');
     }
-    const decision = await call('/v3/kv/txn', { compare: [missing(key)], success: [put(key, record)], failure: [] });
+    const decision = await call('/v3/kv/txn', { compare: [missing(key), compare], success: [put(key, record)], failure: [] });
     if (decision.succeeded === true) { return outcome; }
-    const saved = await readPrepared(call, key, fingerprint);
+    const { outcome: saved } = await readPrepared(call, root, request, archive);
     if (!saved) { throw commandError('CONFLICT', 'Prepared command disappeared during admission'); }
     return saved;
 }
@@ -134,7 +145,7 @@ function decisionChecks(root, markupKey, command, tokens, view) {
         ...fence(`${root}/writer`, tokens.writer), ...(command.markup.length ? fence(markupKey, tokens.markup) : []),
         ...(tokens.processing ? [{ key: encoded(tokens.processing.key), target: 'VALUE', result: 'EQUAL',
             value: tokens.processing.value }] : []),
-        version(`${root}/head`, view.version), missing(receipt(root, command.commandId)),
+        view.archiveCheck, version(`${root}/head`, view.version), missing(receipt(root, command.commandId)),
         ...view.dependencies.map(source => { return version(source.key, source.version); })
     ];
 }
@@ -148,7 +159,7 @@ async function refuse(call, root, markupKey, { command, tokens, view, receipt: s
     return result.succeeded === true;
 }
 
-export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15 } = {}) {
+export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15, commandArchive: archive } = {}) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl <= 0) {
         throw new TypeError('Invalid segment state store options');
     }
@@ -183,14 +194,11 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         readChange(id, position) { return get(journal(target(id), position)); },
         async publishedPosition(id) { return await get(`${target(id)}/published`) ?? 0; },
         advancePublished(id, position) { return advancePublished(call, target(id), position); },
-        readReceipt(id, commandId) { return get(receipt(target(id), commandId)); },
-        readPreparedCommand(request) {
-            return readPrepared(call, prepared(target(request.targetId), request.commandId), jsonDigest(request));
-        },
-        prepareCommand(request, build) {
-            return prepareCommand(call, prepared(target(request.targetId), request.commandId), request, build);
-        },
-        readForCommit(command) { return readView(call, target, command); },
+        async readReceipt(id, commandId) { return (await lookup(call, target(id), receipt(target(id), commandId), archive)).record; },
+        async readPreparedCommand(request) { return (await readPrepared(call, target(request.targetId), request, archive)).outcome; },
+        prepareCommand(request, build) { return prepareCommand(call, target(request.targetId), request, build, archive); },
+        retireCommands(id, kind, keep) { return retireCommands(call, target(id), archive, kind, keep); },
+        readForCommit(command) { return readView(call, target, command, archive); },
         commit,
         refuse(transaction) { return refuse(call, target(transaction.command.targetId), markupKey, transaction); }
     };

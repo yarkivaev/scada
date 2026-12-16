@@ -79,7 +79,7 @@ wait_for node --input-type=module -e '
     });'
 for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts \
     V0020__segment_state_archive V0021__segment_state_archive_inbox V0022__segment_state_archive_projection_error \
-    V0023__segment_state_archive_snapshot \
+    V0023__segment_state_archive_snapshot V0024__segment_command_archive \
     E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input \
     E0031__classifier_observation_journal E0033__canonical_late_observation_dispatch; do
     docker exec -i "$postgres_container" psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d scada_test < "db/migrations/$migration.sql"

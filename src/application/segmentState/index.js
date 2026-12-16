@@ -1,3 +1,4 @@
+export { default as segmentCommandArchive } from '../../infrastructure/persistence/pg/segmentCommandArchive.js';
 export { default as segmentAuthority } from './segmentAuthority.js';
 export { default as targetLeadership } from './targetLeadership.js';
 export { default as segmentTargetRuntime } from './segmentTargetRuntime.js';
