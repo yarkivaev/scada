@@ -88,7 +88,7 @@ describe('fenced segment recipient on Postgres', function() {
         const receive = committedPhaseSink(pool,{anchors:{[machine]:new Date(3000).toISOString()},
             restartFrom:{[machine]:old},authorize() { return true; }});
         const open = {...row,start:5000,end:5000,name:'working',committedOutputId:'restart'};
-        await assert.rejects(receive({...open,start:2000,end:2000}),/Unconfirmed/u);
+        assert.throws(() => { receive({...open,start:2000,end:2000}); },/Unconfirmed/u);
         assert.equal((await receive(open)).applied,true);
         await assert.rejects(receive({...open,start:8000,end:8000,committedOutputId:'again'}),/Unconfirmed/u);
         const {rows} = await pool.query('SELECT name,start_time,end_time FROM segments WHERE machine=$1 ORDER BY start_time',[machine]);
