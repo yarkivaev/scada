@@ -18,6 +18,11 @@ jobs:
           for n in $(seq 1 30); do curl -fs http://127.0.0.1:32379/health && exit 0; sleep 1; done
           exit 1
       - run: npm ci
+      - uses: ./.github/actions/prepare-test-images
+        with:
+          images: >-
+            postgres:16-alpine rabbitmq:3.13-alpine rabbitmq:3.13-management
+            rabbitmq:3.13-management-alpine clickhouse/clickhouse-server:24
       - run: node test/integration/controlEtcd.js
       - run: node test/integration/controlQuorum.js
       - run: npx mocha --exit test/integration/historyPgContainer.js test/integration/historyNativeTailContainer.js test/integration/historyWriteFencePg.js test/integration/historyOutbox.js

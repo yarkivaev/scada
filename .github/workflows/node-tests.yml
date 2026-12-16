@@ -1,0 +1,22 @@
+name: Test
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - uses: ./.github/actions/prepare-test-images
+        with:
+          images: >-
+            postgres:16-alpine rabbitmq:3.13-management rabbitmq:3.13-management-alpine
+            clickhouse/clickhouse-server:24 grafana/loki:2.9.0 eclipse-mosquitto:2
+      - run: npm test

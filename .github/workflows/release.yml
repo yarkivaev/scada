@@ -18,9 +18,7 @@ jobs:
 
   test:
     if: github.ref == 'refs/heads/main'
-    uses: yarkivaev/npm-workflows/.github/workflows/test.yml@main
-    with:
-      node-version: '22'
+    uses: ./.github/workflows/node-tests.yml
 
   control:
     if: github.ref == 'refs/heads/main'
@@ -56,6 +54,9 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - uses: ./.github/actions/prepare-test-images
+        with:
+          images: postgres:16-alpine clickhouse/clickhouse-server:24
       - run: npx mocha --exit test/integration/mixedHistoryRetentionContainer.js
 
   stream-processing:
@@ -63,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       rabbitmq:
-        image: rabbitmq:3.13-management-alpine
+        image: mirror.gcr.io/library/rabbitmq:3.13-management-alpine
         env:
           RABBITMQ_DEFAULT_USER: history_test
           RABBITMQ_DEFAULT_PASS: history_test
@@ -76,7 +77,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: scada_test
           POSTGRES_PASSWORD: scada_test
@@ -179,8 +180,8 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA"
             --label "org.opencontainers.image.version=$VERSION"
           )
-          docker build "${labels[@]}" -t "$NODE_IMAGE:$VERSION" .
-          docker build "${labels[@]}" -t "$JVM_IMAGE:$VERSION" -f stream-processing/Dockerfile stream-processing
+          docker build "${labels[@]}" --build-arg NODE_BUILD_IMAGE=mirror.gcr.io/library/node:22-bookworm --build-arg NODE_RUNTIME_IMAGE=mirror.gcr.io/library/node:22-bookworm-slim -t "$NODE_IMAGE:$VERSION" .
+          docker build "${labels[@]}" --build-arg TEMURIN_JRE_IMAGE=mirror.gcr.io/library/eclipse-temurin:21-jre-alpine -t "$JVM_IMAGE:$VERSION" -f stream-processing/Dockerfile stream-processing
           docker run --rm "$NODE_IMAGE:$VERSION" --help
           docker run --rm --entrypoint kubectl "$NODE_IMAGE:$VERSION" version --client
           docker run --rm --entrypoint scada-install-app "$NODE_IMAGE:$VERSION" --help
