@@ -17,6 +17,7 @@ test-fast:
 		test/infrastructure/deploy/test_verifyCollectorCoverage.js \
 		test/infrastructure/deploy/test_edgeTelemetryApplication.js \
 		'test/infrastructure/ingest/codecs/test*.js' \
+		test/infrastructure/ingest/mysql40/test_scramble.js \
 		test/infrastructure/ingest/sinks/test_alertSink.js \
 		test/infrastructure/ingest/sinks/test_userDecisionSink.js \
 		test/infrastructure/persistence/pg/test_phaseReplicaCoverage.js \

@@ -72,10 +72,12 @@ function mix(password) {
 export default function scramble(message, password) {
     const pass = mix(password);
     const salt = mix(message);
-    let seed1 = xor(pass[0], salt[0]) % 1073741824;
-    let seed2 = xor(pass[1], salt[1]) % 1073741824;
-    const out = [];
+    // MySQL randominit uses the same modulus as each subsequent draw.
+    // Rounding it up by one changes the response for only some greetings.
     const span = 1073741823;
+    let seed1 = xor(pass[0], salt[0]) % span;
+    let seed2 = xor(pass[1], salt[1]) % span;
+    const out = [];
     for (let i = 0; i < message.length; i += 1) {
         seed1 = ((seed1 * 3) + seed2) % span;
         seed2 = (seed1 + seed2 + 33) % span;
