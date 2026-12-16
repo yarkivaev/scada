@@ -28,3 +28,4 @@ export { default as workerCheckpointRoutes } from '../../infrastructure/http/edg
 export { default as compactStreamSnapshots } from './compactStreamSnapshots.js';
 export { default as compactStreamSnapshotRoutes } from '../../infrastructure/http/edge/compactStreamSnapshotRoutes.js';
 export { default as rabbitStreamReplay } from '../../infrastructure/streams/rabbitStreamReplay.js';
+export { default as identifiedTimeline } from './identifiedTimeline.js';

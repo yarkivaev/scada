@@ -6,12 +6,7 @@ function canonicalInput({ segmentId, expectedRevision, commandId }) {
         && Number.isSafeInteger(expectedRevision) && expectedRevision > 0;
 }
 
-export default async function sendCanonical(canonical, parsed, { gate, res, rejectTags }) {
-    if (!canonical) { return errorResponse('SERVICE_UNAVAILABLE', 'Canonical timeline is unavailable', 503).send(res); }
-    if (!canonicalInput(parsed)) {
-        return errorResponse('BAD_REQUEST', 'Segment ID, expected revision and command ID are required', 400).send(res);
-    }
-    const audit = await gate.resolve(parsed);
+async function writeCanonical(canonical, parsed, { audit, res, rejectTags }) {
     const receipt = await canonical.replay?.(parsed, audit);
     if (receipt) { return jsonResponse(receipt).send(res); }
     const row = await canonical.rowById(parsed.segmentId);
@@ -19,6 +14,18 @@ export default async function sendCanonical(canonical, parsed, { gate, res, reje
     if (parsed.annotationEdits === undefined && await rejectTags(row)) { return undefined; }
     return jsonResponse(await canonical.update(parsed, audit)).send(res);
 }
+
+export default async function sendCanonical(canonical, parsed, { gate, res, rejectTags }) {
+    if (!canonical) { return errorResponse('SERVICE_UNAVAILABLE', 'Canonical timeline is unavailable', 503).send(res); }
+    if (!canonicalInput(parsed)) {
+        return errorResponse('BAD_REQUEST', 'Segment ID, expected revision and command ID are required', 400).send(res);
+    }
+    const audit = await gate.resolve(parsed);
+    if (canonical.forward) { return jsonResponse(await canonical.forward(parsed, audit)).send(res); }
+    return writeCanonical(canonical, parsed, {audit,res,rejectTags});
+}
+
+
 
 export function sendCanonicalError(res, err) {
     if (['CONFLICT', 'STALE_ENTITY', 'STALE_TARGET', 'COMMAND_ID_REUSED', 'MARKUP_CONFLICT',

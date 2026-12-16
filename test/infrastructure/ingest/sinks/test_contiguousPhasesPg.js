@@ -1,6 +1,8 @@
+import shopWithTimeline from '../../../../src/application/shopWithTimeline.js';
+import identifiedTimeline from '../../../../src/application/segmentState/identifiedTimeline.js';
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import contiguousPhases, { phaseAnchors, validatePhaseAnchors } from '../../../../src/infrastructure/ingest/sinks/contiguousPhases.js';
 import { segmentRecipient } from '../../../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
@@ -16,6 +18,44 @@ function phase(name, from, until) {
         type: 'segment', kind: 'phase', machine: track, name,
         start_time: iso(origin + from), end_time: iso(origin + until), duration: (until - from) / 1000
     };
+}
+
+async function editSequence(port,row,decisions) {
+    const audit = {displayName:'operator',decidedAt:new Date()};
+    function edit(part, body) {
+        return {segmentId:part.segmentId,expectedRevision:part.revision,targetRevision:part.targetRevision,
+            commandId:randomUUID(),...body};
+    }
+    const change = edit(row,{tags:['setup']});
+    await port.identified.update(change,audit);
+    await port.identified.update(change,audit);
+    assert.equal(decisions.length,1);
+    await assert.rejects(port.identified.update(edit(row,{tags:['old']}),audit), /Reload/u);
+    const [tagged] = await port.list({});
+    const first = {start:iso(origin),end:iso(origin+5000),tag:'setup'};
+    const second = {start:first.end,end:iso(origin+10000),tag:'idle'};
+    await port.identified.update(edit(tagged,{splits:[first,second]}),audit);
+    const parts = await port.list({});
+    assert.deepEqual(parts.map(part => {return part.segmentId;}),[row.segmentId,row.segmentId]);
+    await port.identified.update(edit(parts[1],{splits:[{...first,end:second.end}]}),audit);
+}
+
+async function exerciseIdentity(pool) {
+    const decisions = [];
+    const userDecisions = { publish(...args) { decisions.push(args); }, publishSplit(...args) { decisions.push(args); } };
+    const machine = 'test-furnace';
+    const timeline = shopWithTimeline(machine, { pool, userDecisions });
+    const port = identifiedTimeline({ pool, machine, timeline, apply:timeline.applyIdentified });
+    await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+        VALUES($1,'phase','off',$2,$3,10)`, [machine,iso(origin),iso(origin+10000)]);
+    const [row] = await port.list({});
+    assert.ok(row.segmentId);
+    await editSequence(port,row,decisions);
+    const [merged] = await port.list({});
+    assert.equal(merged.segmentId,row.segmentId);
+    assert.equal(merged.pieceCount,1);
+    assert.equal(decisions.length,3);
+    assert.equal(decisions[0].at(-1).segmentId,row.segmentId);
 }
 
 describe('contiguous PostgreSQL phase storage', function () {
@@ -190,5 +230,11 @@ describe('contiguous PostgreSQL phase storage', function () {
         const { rows } = await pool.query('SELECT segment_id,revision::int,closed FROM segment_worker_projection');
         assert.deepEqual(rows, [{ segment_id: row.segmentId, revision: 2, closed: true }]);
         assert.deepEqual(await visible(), expected([row]));
+    });
+
+    it('keeps the owner UUID through retag, split, replay and merge', async () => {
+        const migration = new URL('../../../../db/migrations/E0035__phase_identity.sql', import.meta.url);
+        await pool.query(await readFile(migration, 'utf8'));
+        await exerciseIdentity(pool);
     });
 });

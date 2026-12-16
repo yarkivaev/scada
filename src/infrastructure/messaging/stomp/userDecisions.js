@@ -49,12 +49,12 @@ export default function userDecisions(config) {
          * @param {object} audit - id, displayName, decidedAt
          */
         async publish(machine, start, tags, properties, audit) {
-            const body = { ...userDecisionBody(machine, start, tags, properties, audit), event_id: randomUUID() };
+            const body = { ...userDecisionBody(machine, start, tags, properties, audit), event_id: audit.commandId ?? randomUUID() };
             if (audit.phase) { body.phase = phaseReferenceWire(audit.phase); }
             await stompSend(config.stompUrl, destination, body, stompOptions);
         },
         async publishSplit(machine, start, splits, audit) {
-            const body = { ...userDecisionBody(machine, start, [], {}, audit), event_id: randomUUID() };
+            const body = { ...userDecisionBody(machine, start, [], {}, audit), event_id: audit.commandId ?? randomUUID() };
             body.splits = (splits || []).map(splitWire);
             await stompSend(config.stompUrl, destination, body, stompOptions);
         }

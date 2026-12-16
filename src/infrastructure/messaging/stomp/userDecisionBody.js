@@ -12,6 +12,7 @@ export default function userDecisionBody(machine, start, tags, properties, audit
     const epoch = start.getTime() / 1000;
     const body = {
         machine,
+        ...(audit.segmentId && { segmentId: audit.segmentId, commandId: audit.commandId }),
         start: epoch,
         user: audit.displayName,
         tags: tags || [],

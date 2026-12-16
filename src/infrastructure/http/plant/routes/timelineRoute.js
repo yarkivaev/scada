@@ -6,6 +6,22 @@ import timelineOperator from '../timelineOperator.js';
 import sendCanonical, { sendCanonicalError } from './canonicalTimelineUpdate.js';
 import { errorResponse, jsonResponse, readBody, route, sendRouteError } from '@yarkivaev/simple-server';
 
+function listOptions(query) {
+    const options = {};
+    if (query.from) {
+        options.from = query.from;
+    }
+    if (query.to) {
+        options.to = query.to;
+    }
+    if (query.kinds) {
+        options.kinds = query.kinds.split(',').filter((kind) => {
+            return kind.length > 0;
+        });
+    }
+    return options;
+}
+
 async function handleOperatorWrite(gate, parsed, write) {
     const audit = await gate.resolve(parsed);
     await write(audit);
@@ -58,7 +74,7 @@ async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
 async function handleSegmentWrite(timeline, parsed, context) {
     if (timeline.canonical || Object.hasOwn(parsed, 'segmentId')) {
         const { gate, res, machineId, decorate } = context;
-        await sendCanonical(timeline.canonical, parsed, { gate, res, rejectTags(row) {
+        await sendCanonical(timeline.canonical ?? timeline.identified, parsed, { gate, res, rejectTags(row) {
             return rejectTagsForRow(row, parsed, machineId, res, decorate);
         } });
         return;
@@ -111,17 +127,11 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 jsonResponse({ items: [] }).send(res);
                 return;
             }
-            const options = {};
-            if (query.from) {
-                options.from = query.from;
-            }
-            if (query.to) {
-                options.to = query.to;
-            }
-            if (query.kinds) {
-                options.kinds = query.kinds.split(',').filter((kind) => {
-                    return kind.length > 0;
-                });
+            const options = listOptions(query);
+            if (query.phaseIndex && result.machine.timeline.phaseIndex) {
+                const identities = await result.machine.timeline.phaseIndex(options, query.phaseIndex === 'pending');
+                jsonResponse({ identities }).send(res);
+                return;
             }
             const rows = await decorate(params.machineId, await result.machine.timeline.list(options), options);
             jsonResponse({ items: segmentItems(currentPhase ? currentPhase(params.machineId, rows) : rows) }).send(res);

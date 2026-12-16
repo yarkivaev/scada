@@ -1,3 +1,4 @@
+import applyEdit, { asPiece } from './segmentState/applyEdit.js';
 import { readPhaseReference, uniquePhase } from '../domain/segment/phaseReference.js';
 import canonicalTimelinePort from './segmentState/canonicalTimelinePort.js';
 import { phaseAtRange } from '../infrastructure/persistence/pg/phaseTarget.js';
@@ -11,7 +12,6 @@ import ownerTimeline from '../infrastructure/messaging/ownership/ownerTimeline.j
 import stompTimeline from '../infrastructure/messaging/stomp/timeline.js';
 import retagBody from '../infrastructure/messaging/stomp/retagBody.js';
 import { checkSplit, familyCover, loadFamily, replaceSplit, splitRows } from '../domain/segment/splitFamily.js';
-
 function parseStart(requestId) {
     const raw = decodeURIComponent(String(requestId));
     const start = new Date(raw);
@@ -20,7 +20,6 @@ function parseStart(requestId) {
     }
     return start;
 }
-
 function resolvedStub(start, tags, properties) {
     return {
         name: '',
@@ -31,7 +30,6 @@ function resolvedStub(start, tags, properties) {
         properties: JSON.stringify(properties)
     };
 }
-
 function memoryTimelinePort(store, bus) {
     const port = memoryTimelineRead(store, bus);
     return {
@@ -67,7 +65,6 @@ function memoryTimelinePort(store, bus) {
         }
     };
 }
-
 function writePort(name, decisions, owners) {
     if (!owners) {
         return stompTimeline(decisions, name);
@@ -76,21 +73,18 @@ function writePort(name, decisions, owners) {
         return stompTimeline(decisions, id);
     }, owners)(name);
 }
-
 function demandWrite(name, decisions, owners) {
     if (!decisions) {
         throw new Error(`Timeline write requires userDecisions for ${name}`);
     }
     return writePort(name, decisions, owners);
 }
-
 function ownsLocal(owners, name) {
     if (!owners) {
         return true;
     }
     return owners.resolve(name).kind !== 'edge';
 }
-
 async function persistTags(pool, patch) {
     const state = segmentStatePg(pool);
     const tagsJson = JSON.stringify(patch.tags);
@@ -103,16 +97,6 @@ async function persistTags(pool, patch) {
     }
     return state.rowAt(patch.machine, patch.start);
 }
-
-function asPiece(piece) {
-    return {
-        start: new Date(piece.start),
-        end: new Date(piece.end),
-        tag: piece.tag || '',
-        open: Boolean(piece.open)
-    };
-}
-
 async function applySplit(scope) {
     if (ownsLocal(scope.owners, scope.machine)) {
         const ordered = checkSplit(familyCover(await loadFamily(scope.pool, scope.machine, scope.start)), scope.splits);
@@ -125,7 +109,6 @@ async function applySplit(scope) {
     }
     await scope.write.respondSplit(scope.start, scope.splits.map(asPiece), scope.audit);
 }
-
 async function confirm(pool, patch, segments) {
     const row = patch.reference
         ? await serialSegmentTransaction(pool,patch.machine,async client => {
@@ -136,7 +119,6 @@ async function confirm(pool, patch, segments) {
     await segments?.publish(retagBody(patch.machine,row,patch.tags,patch.properties || {}));
     return row;
 }
-
 async function answer(scope, requestId, body, audit) {
     const start = parseStart(requestId);
     if (Array.isArray(body.splits)) {
@@ -198,6 +180,9 @@ export default function shopWithTimeline(name, options) {
             latest: port.latest,
             stream: port.stream,
             bus,
+            applyIdentified(client, row, body, audit) {
+                return applyEdit({client,row,body,audit,name,write:demandWrite(name,decisions,owners),confirm,segments});
+            },
             async retag(start, tags, properties, audit, reference) {
                 let target = reference;
                 const write = demandWrite(name, decisions, owners);
