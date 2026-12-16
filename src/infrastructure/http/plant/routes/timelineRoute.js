@@ -72,7 +72,7 @@ async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
 }
 
 async function handleSegmentWrite(timeline, parsed, context) {
-    if (timeline.canonical || Object.hasOwn(parsed, 'segmentId')) {
+    if (timeline.canonical || timeline.requireIdentity || Object.hasOwn(parsed, 'segmentId')) {
         const { gate, res, machineId, decorate } = context;
         await sendCanonical(timeline.canonical ?? timeline.identified, parsed, { gate, res, rejectTags(row) {
             return rejectTagsForRow(row, parsed, machineId, res, decorate);
@@ -182,7 +182,7 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 return;
             }
             try {
-                if (result.machine.timeline.canonical) {
+                if (result.machine.timeline.canonical || result.machine.timeline.requireIdentity) {
                     errorResponse('BAD_REQUEST', 'Use the segment ID to update a canonical segment', 400).send(res);
                     return;
                 }

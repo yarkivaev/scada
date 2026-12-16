@@ -27,7 +27,7 @@ async function register(pool, machine, starts) {
 export async function families(pool, machine, starts) {
     if (!starts.length) { return new Map(); }
     await register(pool, machine, starts);
-    const { rows } = await pool.query(`SELECT s.*,i.segment_id,i.start_time AS origin
+    const { rows } = await pool.query(`SELECT s.*,i.segment_id,i.name AS bound_name,i.start_time AS origin
         FROM segments s JOIN phase_identity i ON i.machine=s.machine AND i.kind=s.kind
             AND i.name=s.name AND i.start_time=${origin}
         WHERE s.machine=$1 AND s.kind='phase' AND i.start_time=ANY($2::timestamptz[])
@@ -42,13 +42,13 @@ export async function families(pool, machine, starts) {
 }
 
 export async function byIdentity(pool, machine, id, lock = false) {
-    const { rows } = await pool.query(`SELECT s.*,i.segment_id,i.start_time AS origin
+    const { rows } = await pool.query(`SELECT s.*,i.segment_id,i.name AS bound_name,i.start_time AS origin
         FROM phase_identity i JOIN segments s ON i.machine=s.machine AND i.kind=s.kind
-        WHERE i.machine=$1 AND i.segment_id=$2 AND ((s.start_time=i.start_time AND s.name=i.name) OR
+        WHERE i.machine=$1 AND i.segment_id=$2 AND (s.start_time=i.start_time OR
             CASE WHEN left(btrim(s.properties),1)='{' THEN s.properties::jsonb->>'split_of' END
                 = ((extract(epoch from i.start_time)*1000)::bigint)::text)
         ORDER BY s.start_time ${lock ? 'FOR UPDATE OF s,i' : ''}`, [machine, id]);
-    if (!rows.length) { return null; }
+    if (!rows.length || rows[0].bound_name !== rows[0].name) { return null; }
     if (lock) {
         const { rowCount } = await pool.query(`SELECT 1 FROM segments
             WHERE machine=$1 AND kind='phase' AND start_time>$2

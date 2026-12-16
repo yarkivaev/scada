@@ -11,6 +11,7 @@
 export default function segmentJson(row, clock) {
     const live = row.duration === 0 && typeof clock === 'function';
     const mapped = {
+        ...(row.identityUnavailable && { identityUnavailable: true }),
         name: row.name,
         start: row.start_time.toISOString(),
         end: live ? clock().toISOString() : row.end_time.toISOString(),

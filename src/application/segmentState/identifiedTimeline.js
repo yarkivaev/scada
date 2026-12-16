@@ -37,6 +37,9 @@ async function localIndex(pool, machine, rows, pending) {
 
 function command(machine, input, audit) {
     const { segmentId, commandId } = input;
+    if (input.start !== undefined || input.phase !== undefined || !Number.isSafeInteger(input.targetRevision)) {
+        throw commandError('INVALID_ANNOTATION', 'A UUID edit must use the current revision without legacy identifiers');
+    }
     const fingerprint = jsonDigest([machine, input, audit.id ?? audit.displayName]);
     return { machine, segmentId: valid(segmentId), commandId: valid(commandId), fingerprint };
 }
@@ -119,7 +122,7 @@ function remotePort(owner, machine) {
     };
 }
 
-export default function identifiedTimeline({ machine, timeline, pool, owners, apply }) {
+export default function identifiedTimeline({ machine, timeline, pool, owners, apply, requireIdentity = true }) {
     const owner = owners?.resolve(machine);
     const remote = owner?.kind === 'edge';
     const port = remote ? remotePort(owner, machine) : localPort(pool, machine, apply);
@@ -130,10 +133,10 @@ export default function identifiedTimeline({ machine, timeline, pool, owners, ap
         return rows.map(row => {
             if ((row.kind ?? 'phase') !== 'phase') { return row; }
             const info = index.get(key(row, pending));
-            return info ? { ...row, ...info, ...(pending && { id: info.segmentId }) } : row;
+            return info ? { ...row, ...info, ...(pending && { id: info.segmentId }) } : { ...row, identityUnavailable:true };
         });
     }
-    return { ...timeline, identified: port,
+    return { ...timeline, identified: port, requireIdentity,
         async phaseIndex(range, pending) {
             if (remote) { return []; }
             return read(await (pending ? timeline.pending() : timeline.list({ ...range, kinds: ['phase'] })), pending, true);

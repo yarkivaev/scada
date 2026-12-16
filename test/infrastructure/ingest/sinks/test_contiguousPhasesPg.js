@@ -233,7 +233,7 @@ describe('contiguous PostgreSQL phase storage', function () {
     });
 
     it('keeps the owner UUID through retag, split, replay and merge', async () => {
-        const migration = new URL('../../../../db/migrations/E0035__phase_identity.sql', import.meta.url);
+        const migration = new URL('../../../../db/migrations/V0025__phase_identity.sql', import.meta.url);
         await pool.query(await readFile(migration, 'utf8'));
         await exerciseIdentity(pool);
     });
