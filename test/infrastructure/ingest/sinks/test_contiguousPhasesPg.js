@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
@@ -175,4 +176,19 @@ describe('contiguous PostgreSQL phase storage', function () {
         it('uses the new tags when the contiguous phase changes and preserves tags on replay', () => {return checkTags('contiguous')});
     });
 
+    it('commits UUIDs atomically, rejects stale reopen and rolls back invalid phases', async () => {
+        const migration = new URL('../../../../db/migrations/V0024__segment_worker_projection.sql', import.meta.url);
+        await pool.query(await readFile(migration, 'utf8'));
+        await pool.query('TRUNCATE segments, contiguous_phase_inbox');
+        const { dispatch: writer } = segmentRecipient(connectionString, pool, { phaseAnchors: anchors });
+        const row = { ...phase('on', 0, 1500), segmentId: '398f28f6-7bd7-49fa-9ae3-17c39c484601',
+            revision: 1, targetRevision: 4, duration: 0 };
+        await writer.accept(row);
+        await writer.accept({ ...row, duration: 1.5, revision: 2, targetRevision: 5 });
+        await writer.accept(row);
+        await assert.rejects(writer.accept({ ...row, duration: 9, revision: 3, targetRevision: 6 }));
+        const { rows } = await pool.query('SELECT segment_id,revision::int,closed FROM segment_worker_projection');
+        assert.deepEqual(rows, [{ segment_id: row.segmentId, revision: 2, closed: true }]);
+        assert.deepEqual(await visible(), expected([row]));
+    });
 });

@@ -1,3 +1,13 @@
+function workerIdentity(parsed) {
+    if (!Object.hasOwn(parsed, 'segmentId')) { return {}; }
+    const { segmentId, revision, targetRevision } = parsed;
+    if (typeof segmentId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(segmentId)
+        || !Number.isSafeInteger(revision) || revision < 1 || !Number.isSafeInteger(targetRevision) || targetRevision < 1) {
+        throw new TypeError('Invalid worker segment identity');
+    }
+    return { segmentId, revision, targetRevision };
+}
+
 /**
  * Normalizes a parsed segment message into a persistence-ready record.
  *
@@ -17,6 +27,7 @@ export default function segmentNormalize(parsed) {
     const hasOpts = Array.isArray(parsed.options) && parsed.options.length > 0;
     const resolved = typeof parsed.resolved === 'boolean' ? parsed.resolved : !hasOpts;
     return {
+        ...workerIdentity(parsed),
         type: parsed.type || 'segment',
         machine: parsed.machine,
         name: parsed.name,

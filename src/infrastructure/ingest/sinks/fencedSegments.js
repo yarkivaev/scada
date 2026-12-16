@@ -1,3 +1,4 @@
+import workerProjection from './workerProjection.js';
 import { notifyPhaseChange } from '../../persistence/pg/phaseChanges.js';
 import phaseCorrection, { lockPhaseCorrection, phaseCorrectionConflict, recoveredPhaseCorrection } from '../../persistence/pg/phaseCorrection.js';
 import applyReplicaTimeline from './applyReplicaTimeline.js';
@@ -157,22 +158,30 @@ function lockMachine(client,machine) {
     return client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',[`history:${machine}`]);
 }
 
+function workerDelivery(record) {
+    return record.type === 'segment' && record.segmentId && !record.processorOutput && !record.fence && !record.committedOutputId;
+}
+
 function protectedRecord(record) {
-    return record.processorOutput || record.fence || record.committedOutputId;
+    return workerDelivery(record) || record.processorOutput || record.fence || record.committedOutputId;
 }
 
 /** Uses the same configured dispatch for broker deliveries and synchronous HTTP writes. */
 export default function fencedSegments(pool, dispatch, settings) {
     const policy = {...settings, computedProperties: new Set(['phase_revision', ...(settings.processorProperties ?? [])])};
+    function deliver(record, runner) {
+        if (workerDelivery(record)) { return workerProjection(dispatch,record,runner); }
+        return persist(dispatch,record,runner,policy);
+    }
     function accept(record, client) {
         if (!protectedRecord(record)) { return dispatch.accept(record,client); }
         if (!client) {
             return serialSegmentTransaction(pool,record.machine,runner => {
-                return persist(dispatch,record,runner,policy);
+                return deliver(record,runner);
             },settings.acceptTimeoutMs);
         }
         return lockMachine(client,record.machine)
-            .then(() => {return persist(dispatch,record,client,policy)});
+            .then(() => {return deliver(record,client)});
     }
     async function apply(input, replication) {
         let record;

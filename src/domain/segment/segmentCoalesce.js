@@ -30,7 +30,7 @@ function heartbeatKey(parsed) {
  * @returns {boolean}
  */
 function isHeartbeat(parsed) {
-    return parsed.type === 'segment' && parsed.duration === 0 && parsed.properties?.phase_revision === undefined &&
+    return parsed.type === 'segment' && !Object.hasOwn(parsed, 'segmentId') && parsed.duration === 0 && parsed.properties?.phase_revision === undefined &&
         !Object.hasOwn(parsed,'processorOutput') && !Object.hasOwn(parsed,'fence') && !Object.hasOwn(parsed,'committedOutputId');
 }
 
