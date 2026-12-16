@@ -33,8 +33,9 @@ async function transaction(pool,records,action,options) {
         await client.query('COMMIT');
     } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 }
-export async function assertHistoryReady(pool,machine) {
-    const result=await pool.query('SELECT 1 FROM history_admissions a JOIN history_topics t ON t.topic=a.topic WHERE t.machine=$1 LIMIT 1',[machine]);
+export async function assertHistoryReady(pool,machine,until=null) {
+    const result=await pool.query(`SELECT 1 FROM history_admissions a JOIN history_topics t ON t.topic=a.topic
+        WHERE t.machine=$1 AND ($2::bigint IS NULL OR a.time_ms<=$2) LIMIT 1`,[machine,until]);
     if (result.rowCount) { const error=new Error('Unfinished external telemetry admission'); error.statusCode=409; throw error; }
 }
 async function stamp(client,machine,time) {

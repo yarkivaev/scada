@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import pg from 'pg';
 import { GenericContainer } from 'testcontainers';
 import { readFile } from 'node:fs/promises';
@@ -45,6 +46,7 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         await pool.query(await readFile(new URL('../../db/migrations/E0010__history_admissions.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0011__history_classifier_checkpoints.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0033__history_classifier_transition.sql', import.meta.url), 'utf8'));
+        await pool.query(await readFile(new URL('../../db/migrations/E0034__history_classifier_resume_boundary.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0013__history_staged_corrections.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0015__history_retention_frontier.sql', import.meta.url), 'utf8'));
         await pool.query(await readFile(new URL('../../db/migrations/E0017__history_live_covering.sql', import.meta.url), 'utf8'));
@@ -238,6 +240,205 @@ describe('Historical telemetry PostgreSQL', function historyTests() {
         assert.deepEqual((await pool.query('SELECT * FROM segments WHERE machine=$1 AND start_time=$2',
             [machine, olderOpen.start_time])).rows[0], olderOpen);
     });
+    it('replays from a retained approved predecessor and closes the original opening', async () => {
+        const machine = 'approved-predecessor';
+        const time = Math.floor(Date.now()/30000)*30000-120000;
+        const from = time+2000; const until = time+6000; const at = time+1000;
+        const topics = [{ topic: 'approved/power', channel: 'power' }];
+        let value = 0;
+        const observations = stagedSource(time, [1000, 2000, 3000, 4000, 6000, 7000],
+            (offset) => { return offset===1000 ? value : offset; });
+        const prior = historyPg(pool, { observations });
+        const observationDigest = createHash('sha256').update(JSON.stringify([at, [['power', 0]]])).digest('hex');
+        const scope = { machine, fromKey: 'prior', toKey: 'candidate', from, until };
+        const predecessor = { at, observationDigest, state: { count: 1 } };
+        const candidate = historyPg(pool, { observations, classifierTransition: { ...scope, predecessor, action: 'activate' } });
+        const rollback = historyPg(pool, { observations, classifierTransition: { ...scope, action: 'rollback' } });
+        await prior.configure(machine, topics, 30000, 'prior');
+        await pool.query("INSERT INTO history_checkpoints VALUES($1,'prior',$2,'{}',true)", [machine, time]);
+        await pool.query("INSERT INTO segments(machine,kind,name,start_time,end_time,duration) VALUES($1,'phase','on',$2,$2,0)",
+            [machine, new Date(from)]);
+
+        async function start() {
+            await candidate.configure(machine, topics, 30000, 'candidate');
+            const [job] = (await candidate.work(machine)).items;
+            const request = { classifierKey: 'candidate', workId: job.id, workToken: job.token };
+            const first = await candidate.context(machine, from, until, 0, request);
+            assert.deepEqual(first.classifierSeed, { at, state: { count: 1 } });
+            assert.deepEqual(first.items.map((row) => { return row.time; }), [from, time+3000]);
+            assert.equal(first.context.page.next, time+4000);
+            return { job, request, first };
+        }
+        await start();
+        await rollback.configure(machine, topics, 30000, 'prior');
+        const staged = await start();
+        const open = { name: 'on', start_time: new Date(from), end_time: new Date(time+3000), duration: 0 };
+        await candidate.commit(machine, staged.job.id, [open], {
+            ...staged.first.context, revision: staged.first.revision, replace: true,
+            checkpoint: { key: 'candidate', at: time+3000, state: { count: 3 } }
+        });
+        const stagedRows = async () => {
+            const { rows } = await pool.query(`SELECT
+                (SELECT count(*)::integer FROM history_corrections WHERE work_id=$1) AS phases,
+                (SELECT count(*)::integer FROM history_staged_checkpoints WHERE work_id=$1) AS checkpoints`, [staged.job.id]);
+            return rows[0];
+        };
+        assert.deepEqual(await stagedRows(), { phases: 1, checkpoints: 1 });
+        const { rows: [unrelated] } = await pool.query(`INSERT INTO history_work(id,machine,from_ms,until_ms,started)
+            VALUES(gen_random_uuid(),$1,$2,$2,true) RETURNING id`, [machine, time]);
+        await assert.rejects(rollback.configure(machine, topics, 30000, 'prior'), /started or frozen/u);
+        await pool.query('DELETE FROM history_work WHERE id=$1', [unrelated.id]);
+        await rollback.configure(machine, topics, 30000, 'prior');
+        assert.deepEqual(await stagedRows(), { phases: 0, checkpoints: 0 });
+        const { rows: [original] } = await pool.query('SELECT end_time,duration FROM segments WHERE machine=$1', [machine]);
+        assert.deepEqual([original.end_time, Number(original.duration)], [new Date(from), 0]);
+
+        const { job, request, first } = await start();
+        const firstCommit = {
+            ...first.context, revision: first.revision, replace: true, checkpoint: { key: 'candidate', at: time+3000, state: { count: 3 } }
+        };
+        const shiftedOpening = { name: 'on', start_time: new Date(from+1000), end_time: new Date(from+1000), duration: 0 };
+        await assert.rejects(candidate.commit(machine, job.id, [shiftedOpening], firstCommit), /original start/u);
+        assert.equal((await candidate.commit(machine, job.id, [], firstCommit)).applied, true);
+
+        const [frozen] = (await candidate.work(machine)).items;
+        const continuation = { ...request, workToken: frozen.token, cursor: frozen.cursor, end: frozen.end };
+        value = 1;
+        await assert.rejects(candidate.context(machine, from, until, 0, continuation), /observations changed/u);
+        value = 0;
+        const last = await candidate.context(machine, from, until, 0, continuation);
+        assert.deepEqual(last.classifierSeed, { at: time+3000, state: { count: 3 } });
+        const commit = { ...last.context, revision: last.revision, replace: true, checkpoint: { key: 'candidate', at: until, state: { count: 5 } } };
+        const phase = { name: 'on', start_time: new Date(from), end_time: new Date(until), duration: 4 };
+        await assert.rejects(candidate.commit(machine, job.id, [{ ...phase, start_time: new Date(from+1000), duration: 3 }], commit),
+            /original start/u);
+        assert.equal((await candidate.commit(machine, job.id, [phase], commit)).applied, true);
+
+        await rollback.configure(machine, topics, 30000, 'prior');
+        const segment = (await pool.query('SELECT start_time,end_time,duration FROM segments WHERE machine=$1', [machine])).rows[0];
+        assert.deepEqual([segment.start_time, segment.end_time, Number(segment.duration)], [new Date(from), new Date(until), 4]);
+        const checkpoints = (await pool.query('SELECT classifier_key,time_ms FROM history_checkpoints WHERE machine=$1 ORDER BY time_ms',
+            [machine])).rows;
+        assert.deepEqual(checkpoints.map((checkpoint) => { return [checkpoint.classifier_key, Number(checkpoint.time_ms)]; }),
+            [['prior', time], ['candidate', time+3000], ['candidate', until]]);
+    });
+
+    it('keeps the approved opening and operator annotation when adjacent inputs prove the same phase', async () => {
+        const machine = 'approved-opening';
+        const time = Math.floor(Date.now()/30000)*30000-120000;
+        const from = time+1000; const until = time+3000; const at = from-47;
+        let boundary = 1;
+        const observations = stagedSource(time, [953, 1000, 3000, 4000, 5000, 65000], (offset) => { return offset===1000 ? boundary : 1; });
+        const topics = [{ topic: 'approved/power', channel: 'power' }];
+        const observationDigest = createHash('sha256').update(JSON.stringify([at, [['power', 1]]])).digest('hex');
+        const predecessor = { at, observationDigest, preserveOpening: true, state: { onSince: at } };
+        const prior = historyPg(pool, { observations });
+        const candidate = historyPg(pool, { observations, workPolicy: 'live',
+            classifierTransition: { machine, fromKey: 'prior', toKey: 'candidate', from, until, predecessor, action: 'activate' } });
+        const resumed = historyPg(pool, { observations, workPolicy: 'live',
+            classifierTransition: { machine, fromKey: 'prior', toKey: 'candidate', from, until, action: 'resume' } });
+        await prior.configure(machine, topics, 30000, 'prior');
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration,tags) VALUES
+            ($1,'phase','off',$2,$3,1,'["previous"]'),($1,'phase','on',$3,$3,0,'["operator"]')`,
+            [machine, new Date(time), new Date(from)]);
+        boundary = 0;
+        await assert.rejects(candidate.configure(machine, topics, 30000, 'candidate'), /do not prove the same opening/u);
+        boundary = 1;
+        await candidate.configure(machine, topics, 30000, 'candidate');
+        const [job] = (await candidate.work(machine)).items;
+        const request = { classifierKey: 'candidate', workId: job.id, workToken: job.token };
+        await pool.query(`INSERT INTO history_admissions(event_id,topic,time_ms) VALUES
+            ('approved-opening-late',$1,$2),('approved-opening-inside',$1,$3)`,[topics[0].topic,until+1,until]);
+        await assert.rejects(candidate.work(machine), /Unfinished external telemetry admission/u);
+        await pool.query("DELETE FROM history_admissions WHERE event_id='approved-opening-inside'");
+        assert.equal((await candidate.work(machine)).items[0].id,job.id);
+        await assert.rejects(resumed.configure(machine, topics, 30000, 'candidate'), /has not committed/u);
+        const page = await candidate.context(machine, from, until, 0, request);
+        const replay = { kind: 'phase', name: 'on', start_time: new Date(at), end_time: new Date(until), duration: 2.047 };
+        assert.equal((await candidate.commit(machine, job.id, [replay], {
+            ...page.context, revision: page.revision, replace: true, checkpoint: { key: 'candidate', at: until, state: { closed: true } }
+        })).applied, true);
+        const { rows } = await pool.query('SELECT name,start_time,end_time,duration,tags FROM segments WHERE machine=$1 ORDER BY start_time', [machine]);
+        assert.deepEqual(rows.map((row) => {
+            return [row.name, row.start_time.getTime(), row.end_time.getTime(), Number(row.duration), JSON.parse(row.tags)];
+        }), [
+            ['off', time, from, 1, ['previous']], ['on', from, until, 2, ['operator']]
+        ]);
+        await pool.query('UPDATE history_checkpoints SET valid=false WHERE machine=$1 AND time_ms=$2',[machine,until]);
+        await assert.rejects(resumed.configure(machine, topics, 30000, 'candidate'), /has not committed/u);
+        await pool.query('UPDATE history_checkpoints SET valid=true WHERE machine=$1 AND time_ms=$2',[machine,until]);
+        await pool.query(`INSERT INTO history_work(id,machine,from_ms,until_ms) VALUES
+            (gen_random_uuid(),$1,$2,$2),(gen_random_uuid(),$1,$3,$4),(gen_random_uuid(),$1,$5,$5)`,
+        [machine,from,until-500,until+1000,until+2000]);
+        await resumed.configure(machine, topics, 30000, 'candidate');
+        await resumed.configure(machine, topics, 30000, 'candidate');
+        await assert.rejects(resumed.work(machine), /Unfinished external telemetry admission/u);
+        await pool.query("DELETE FROM history_admissions WHERE event_id='approved-opening-late'");
+        const [fresh] = (await resumed.work(machine)).items;
+        assert.deepEqual([fresh.from,fresh.until],[until-500,until+1000]);
+        const freshPage = await resumed.context(machine, fresh.from, fresh.until, 0,
+            {classifierKey:'candidate',workId:fresh.id,workToken:fresh.token});
+        assert.deepEqual(freshPage.classifierSeed,{at:until,state:{closed:true}});
+        assert.deepEqual(freshPage.items.map(({time:timestamp}) => { return timestamp; }),[until+1000]);
+        const nextPhase = {kind:'phase',name:'off',start_time:new Date(until+1000),end_time:new Date(until+1000),duration:0};
+        assert.equal((await resumed.commit(machine, fresh.id, [nextPhase], {...freshPage.context,
+            revision:freshPage.revision,replace:true,checkpoint:{key:'candidate',at:until+1000,state:{closed:false}}})).applied,true);
+        const result = await pool.query(`SELECT
+            (SELECT count(*)::int FROM history_work WHERE machine=$1 AND until_ms=$2) AS preserved,
+            (SELECT count(*)::int FROM history_checkpoints WHERE machine=$1 AND time_ms=$3 AND valid) AS advanced`,
+        [machine,from,until+1000]);
+        assert.deepEqual(result.rows[0],{preserved:1,advanced:1});
+        const {rows:[beyondGap]} = await pool.query(`INSERT INTO history_work(id,machine,from_ms,until_ms)
+            VALUES(gen_random_uuid(),$1,$2,$2) RETURNING id,token`,[machine,time+65000]);
+        await assert.rejects(resumed.context(machine,time+65000,time+65000,0,
+            {classifierKey:'candidate',workId:beyondGap.id,workToken:beyondGap.token}),/continuity is missing/u);
+    });
+
+    it('resumes after a gap at a verified new checkpoint and preserves older work', async () => {
+        const machine='resume-after-gap';
+        const time=Math.floor(Date.now()/30000)*30000-120000;
+        const from=time+1000;
+        const until=time+2000;
+        const anchorFrom=time+40000;
+        const anchorAt=time+71000;
+        const observations=stagedSource(time,[1000,2000,40000,55000,71000,72000],()=>{return 0;});
+        const topics=[{topic:'resume/power',channel:'power'}];
+        await historyPg(pool,{observations}).configure(machine,topics,30000,'candidate');
+        await pool.query(`UPDATE history_classifiers SET previous_classifier_key='prior',
+            transition_work_id=gen_random_uuid(),transition_from_ms=$2,transition_until_ms=$3 WHERE machine=$1`,[machine,from,until]);
+        await pool.query(`INSERT INTO history_checkpoints(machine,classifier_key,time_ms,state,valid)
+            VALUES($1,'candidate',$2,'{"finished":true}',true)`,[machine,until]);
+        await pool.query(`INSERT INTO segments(machine,kind,name,start_time,end_time,duration)
+            VALUES($1,'phase','off',$2,$2,0)`,[machine,new Date(until)]);
+        await pool.query(`INSERT INTO history_work(id,machine,from_ms,until_ms) VALUES
+            (gen_random_uuid(),$1,$2,$2),(gen_random_uuid(),$1,$3,$3)`,[machine,anchorFrom,anchorAt+1000]);
+        const resume=(observationDigest)=>{return historyPg(pool,{observations,workPolicy:'live',classifierTransition:{
+            machine,fromKey:'prior',toKey:'candidate',from,until,action:'resume',
+            anchor:{from:anchorFrom,at:anchorAt,observationDigest,state:{observedIdle:true}}
+        }});};
+        const coordinates=[anchorFrom,time+55000,anchorAt].map((at)=>{return [at,'power',0];});
+        await assert.rejects(resume('0'.repeat(64)).configure(machine,topics,30000,'candidate'),/anchor observations have changed/u);
+        assert.equal((await pool.query('SELECT resume_after_ms FROM history_classifiers WHERE machine=$1',[machine])).rows[0].resume_after_ms,null);
+        const digest=createHash('sha256').update(JSON.stringify(coordinates)).digest('hex');
+        const resumed=resume(digest);
+        await resumed.configure(machine,topics,30000,'candidate');
+        await resumed.configure(machine,topics,30000,'candidate');
+        const {rows:[row]}=await pool.query(`SELECT transition_until_ms,resume_after_ms,
+            (SELECT count(*)::int FROM history_work WHERE machine=$1 AND until_ms=$2) AS preserved
+            FROM history_classifiers WHERE machine=$1`,[machine,anchorFrom]);
+        assert.deepEqual([Number(row.transition_until_ms),Number(row.resume_after_ms),row.preserved],[until,anchorAt,1]);
+        const [work]=(await resumed.work(machine)).items;
+        assert.equal(work.from,anchorAt+1000);
+        const snapshot=await resumed.context(machine,work.from,work.until,0,
+            {classifierKey:'candidate',workId:work.id,workToken:work.token});
+        assert.deepEqual(snapshot.classifierSeed,{at:anchorAt,state:{observedIdle:true}});
+        assert.deepEqual(snapshot.items.map(({time:timestamp})=>{return timestamp;}),[anchorAt+1000]);
+        assert.equal((await resumed.commit(machine,work.id,[],{...snapshot.context,revision:snapshot.revision,replace:true,
+            checkpoint:{key:'candidate',at:anchorAt+1000,state:{observedIdle:true}}})).applied,true);
+        const preserved=await pool.query('SELECT start_time,end_time FROM segments WHERE machine=$1',[machine]);
+        assert.deepEqual(preserved.rows,[{start_time:new Date(until),end_time:new Date(until)}]);
+    });
+
     it('invalidates late-data checkpoints and retires bounded replay only at an equal classifier state', async () => {
         const machine='checkpoint-convergence';
         const time=Math.floor(Date.now()/30000)*30000-60000;

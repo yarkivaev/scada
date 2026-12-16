@@ -29,7 +29,8 @@ describe('Mixed history retention', function () {
         client = createClient({ url: `http://${clickhouse.getHost()}:${clickhouse.getMappedPort(8123)}` });
         for (const migration of ['V0001__baseline', 'E0001__edge_metrics', 'E0006__historical_telemetry',
             'E0009__history_continuation', 'E0010__history_admissions', 'E0011__history_classifier_checkpoints',
-            'E0013__history_staged_corrections', 'E0015__history_retention_frontier', 'E0027__metric_claim_trigger', 'E0033__history_classifier_transition']) {
+            'E0013__history_staged_corrections', 'E0015__history_retention_frontier', 'E0027__metric_claim_trigger',
+            'E0033__history_classifier_transition', 'E0034__history_classifier_resume_boundary']) {
             // Migrations depend on preceding DDL.
             // eslint-disable-next-line no-await-in-loop
             await pool.query(await readFile(new URL(`../../db/migrations/${migration}.sql`, import.meta.url), 'utf8'));

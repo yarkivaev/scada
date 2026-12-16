@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { classifierClaim, classifierPage, configureClassifier } from '../../../../src/infrastructure/persistence/pg/historyCheckpoint.js';
-import { assertScopedWork, scopedReplay, transitionPolicy } from '../../../../src/infrastructure/persistence/pg/historyTransition.js';
+import { assertPredecessor, assertScopedWork, scopedReplay, transitionPolicy } from '../../../../src/infrastructure/persistence/pg/historyTransition.js';
 
 describe('classifier history pages', function() {
     it('does not reject a first-page retry that omitted the stored envelope', async function() {
@@ -90,6 +91,25 @@ function transitionFixture({ blocked = '', row = { classifier_key: 'prior' }, ac
 }
 
 describe('operator-scoped classifier replay', function () {
+    it('authenticates the retained predecessor without skipping any later observation', async function () {
+        const digest = createHash('sha256').update(JSON.stringify([1990, [['power', 0]]])).digest('hex');
+        const approval = { at: 1990, observationDigest: digest, state: { count: 3 } };
+        const parameters = { machine: 'machine-a', fromKey: 'prior', toKey: 'candidate', from: 2000, until: 8000, action: 'activate' };
+        const parsed = transitionPolicy({ ...parameters, predecessor: approval }, 1);
+        assert.deepEqual(parsed.predecessor, approval);
+        assert.throws(() => { transitionPolicy({ ...parameters, predecessor: { ...approval, at: 2000 } }, 1); }, /adjacent/u);
+        const data = [{ time: 1990, channel: 'power', value: 0 }];
+        const source = { async read(machine, from, until) {
+            assert.deepEqual([machine, from, until], ['machine-a', 1990, 1999]);
+            return { items: data };
+        } };
+        await assertPredecessor(source, 'machine-a', 2000, parsed.predecessor);
+        data[0].value = 1;
+        await assert.rejects(assertPredecessor(source, 'machine-a', 2000, parsed.predecessor), /observations changed/u);
+        data.push({ time: 1999, channel: 'power', value: 0 });
+        await assert.rejects(assertPredecessor(source, 'machine-a', 2000, parsed.predecessor), /no longer borders/u);
+    });
+
     it('registers just one bounded job without editing prior checkpoints, work, or tokens', async function () {
         const { statements, client, source, options } = transitionFixture();
         await configureClassifier(client, 'machine-a', 'candidate', source, options);
