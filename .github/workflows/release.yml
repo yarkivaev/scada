@@ -115,6 +115,13 @@ jobs:
           SCADA_HISTORY_TEST_STOMP_LOGIN: history_test
           SCADA_HISTORY_TEST_STOMP_PASSCODE: history_test
           SCADA_STREAM_WORKER_TEST_JDBC: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/scada_test
+      - name: Cache the JRE used by saturation_test.py
+        run: |
+          if docker pull mirror.gcr.io/library/eclipse-temurin:21-jre; then
+            docker tag mirror.gcr.io/library/eclipse-temurin:21-jre eclipse-temurin:21-jre
+          else
+            docker pull eclipse-temurin:21-jre
+          fi
       - name: Run constrained stream processing backlog test
         timeout-minutes: 9
         run: |
