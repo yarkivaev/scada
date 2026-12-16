@@ -6,6 +6,14 @@ Opaque operation kinds and generic ports (`latestForMachine`, list/upsert/stream
 
 The shared collector runtime lives under `src/`. The Scala stream processor lives in `stream-processing/`; plant profiles supply their own classifier and configuration.
 
+## Control plane boundary
+
+Reserve control etcd for infrastructure management. Keep collection, processing
+and delivery state out of the entire control cluster, including other prefixes.
+Never use it as a fallback data store. For changes to collectors or failover,
+check that control traffic and stored state stay bounded independently of data
+volume and backlog. See [the architecture rule](docs/architecture/high-availability.md#control-plane-boundary).
+
 ## Testing and release policy
 
 - CI runs test suites only on `main`. Feature branches and PRs/MRs do not run full CI tests.

@@ -11,6 +11,26 @@ SCADA can distribute collection and processing across edge nodes. Collection can
 | Processing | Stream Worker candidates and the readings and segment state they need | The deployment selects the eligible writer. When candidates share the same PostgreSQL lease database, a per-machine advisory lock grants one session ownership. |
 | Historical correction | A worker can resume durable work after a process restart or handoff | The state API validates the work token, cursor and context revision before writing a page. Stateful corrections stage output until completion or verified convergence. |
 
+## Control plane boundary
+
+Control etcd manages infrastructure. It holds the task catalog, placement,
+assignment generations, leadership leases and bounded agent health reports.
+Report health on a management schedule. A report may indicate that a reader
+is healthy, but it must never be required to reconstruct a source position.
+
+The data plane owns measurements, source cursors, processing checkpoints,
+deduplication records, receipts, retries and outboxes. Keep them in the
+appropriate data store. A separate prefix or account on control etcd still
+shares its disk, quota and consensus work. This restriction also applies
+during failover, replay and data store outages.
+
+When reviewing a change, hold the fleet size, assignments and reporting
+interval fixed. Compare idle operation with peak ingestion, a blocked
+destination and backlog replay. Control requests, payload sizes and key
+counts must stay independent of record count and backlog size. Check both
+reads and writes. A new owner gets its assignment from the control plane
+and its recovery position from the data plane.
+
 ## Controller and etcd quorum
 
 ![Controller replicas use an etcd quorum to coordinate agents. Agents send measurements straight to the site broker.](diagrams/managed-agents.svg)

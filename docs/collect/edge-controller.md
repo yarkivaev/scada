@@ -4,6 +4,11 @@
 
 The edge controller places collector tasks on eligible nodes. Collectors retain assignments in memory and fetch them again after a restart.
 
+Follow the [control plane boundary](../architecture/high-availability.md#control-plane-boundary).
+The legacy `controlStore.cursor` API is deprecated for collection state.
+Do not add callers. Migrate existing readers and writers together, verifying
+the confirmed position and pending deliveries before retiring old keys.
+
 Independent edge clusters run the etcd members and controller replicas declared by the deployment DSL; every collector embeds an assignment agent. Losing the control majority prevents new placement but leaves running assignments active. Serial tasks require a pinned node. Controller changes use etcd transactions comparing the leader value and lease.
 
 See [High availability](../architecture/high-availability.md) for collector copies, quorum loss and the separate Supervisor writer path.
