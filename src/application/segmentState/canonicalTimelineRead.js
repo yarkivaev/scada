@@ -48,6 +48,11 @@ export default function canonicalTimelineRead({ archive, targetId, kind = 'phase
         latest(kinds) {
             return kinds?.length && !kinds.includes(kind) ? [] : read({ latest: true });
         },
-        pending() { return []; }
+        async pending() {
+            const latest = await read({ latest: true });
+            return latest.filter(row => {
+                return row.duration === 0 && row.options?.length && !row.tags?.length && !row.markup.length;
+            }).map(row => { return { ...row, id: row.segmentId }; });
+        }
     };
 }

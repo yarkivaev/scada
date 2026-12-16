@@ -150,10 +150,11 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 return;
             }
             const rows = await decorate(params.machineId, await result.machine.timeline.pending());
-            const items = rows.map(({ id, name, start_time: startTime, end_time: endTime, duration, options }) => {
+            const items = rows.map(({ id, name, start_time: startTime, end_time: endTime, duration, options, segmentId, revision, targetRevision }) => {
                 return {
                     id,
                     segment: {
+                        ...(segmentId && { segmentId, revision, targetRevision }),
                         name,
                         start: startTime.toISOString(),
                         end: endTime.toISOString(),

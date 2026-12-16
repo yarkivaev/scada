@@ -71,7 +71,9 @@ function plan(patch, audit, { segments: [segment], markup }) {
     });
     const current = intervalPlan(patch, segment, audit.decidedAt).map(({ start, end, tags, properties: fields }) => {
         return { segmentId, expectedSegmentRevision: expectedRevision, start, end, value: tags[0] ?? '',
-            data: { tags, properties: fields, audit: operator } };
+            data: { tags, properties: fields, audit: operator,
+                ...(segment.end === null && end === (patch.splits ? new Date(patch.splits.at(-1).end).getTime()
+                    : audit.decidedAt.getTime()) && { followsPhaseEnd: true }) } };
     });
     return segmentCommand({ targetId, commandId, expectedRevision: targetRevision, markup: [...expired, ...current] });
 }

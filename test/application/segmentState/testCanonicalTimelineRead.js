@@ -58,3 +58,26 @@ describe('canonical timeline reads', () => {
     });
 
 });
+
+describe('pending markup identity', () => {
+    it('keeps the UUID on pending requests and follows only its own eventual closing boundary', async () => {
+        const { default: read } = await import('../../../src/application/segmentState/canonicalTimelineRead.js');
+        const segment = { ...example('current', 1000, null), data: { options: ['repair'] } };
+        const markup = [];
+        const archive = { async timelineSnapshot() {
+            return { position: 4, segments: [segment], lineage: [segment], markup };
+        } };
+        const port = read({ archive, targetId: 'oven/phase' });
+        const [pending] = await port.pending();
+        assert.equal(pending.id, 'current');
+        assert.equal(pending.targetRevision, 4);
+        markup.push({ annotationId: 'tag', segmentId: 'current', start: 1000, end: 1400, value: 'repair',
+            data: { followsPhaseEnd: true } });
+        assert.deepEqual(await port.pending(), []);
+        segment.end = 1700;
+        const row = await port.rowById('current');
+        assert.equal(row.markup[0].end, 1700);
+        assert.deepEqual(row.tags, ['repair']);
+        assert.equal(markup[0].end, 1400);
+    });
+});
