@@ -132,6 +132,23 @@ describe('historical replication outbox', function () {
         assert.equal((await channel.checkQueue(queue)).messageCount, 0, 'processor delivery was acknowledged');
     }
 
+    it('allocates identity for a legacy replica writer without access to worker projections', async function () {
+        const client = await replicaPool.connect();
+        try {
+            await client.query(`BEGIN;
+                CREATE ROLE archive_writer;
+                GRANT INSERT,SELECT ON segments TO archive_writer;
+                GRANT SELECT,INSERT,UPDATE ON segment_timeline_revisions TO archive_writer;
+                SET LOCAL ROLE archive_writer`);
+            const {rows} = await client.query(`INSERT INTO segments(machine,kind,name,start_time)
+                VALUES ('archive','phase','heat',now()) RETURNING segment_id`);
+            assert.ok(rows[0].segment_id);
+        } finally {
+            await client.query('ROLLBACK');
+            client.release();
+        }
+    });
+
     it('commits durable processor output and replicates it once across receiver replacement', async function () {
         const queue = 'processor-fixture';
         const machine = randomUUID();

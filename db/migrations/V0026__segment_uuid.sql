@@ -38,7 +38,10 @@ BEGIN
             AND NEW.kind IS NOT DISTINCT FROM OLD.kind) THEN RETURN NEW; END IF;
         NEW.segment_id := NULL;
     END IF;
-    IF NEW.segment_id IS NULL AND NEW.kind='phase' THEN
+    -- Replica-only writers can insert legacy rows without worker table privileges.
+    IF NEW.segment_id IS NULL AND NEW.kind='phase'
+       AND has_table_privilege('segment_worker_projection','SELECT')
+       AND has_table_privilege('segments','SELECT') THEN
         SELECT (array_agg(w.segment_id))[1] INTO NEW.segment_id FROM segment_worker_projection w
         WHERE w.machine=NEW.machine AND w.kind=NEW.kind AND w.projected_start=NEW.start_time AND w.name=NEW.name
           AND NOT EXISTS (SELECT FROM segments s WHERE s.segment_id=w.segment_id)
