@@ -12,6 +12,14 @@ function geometry(rows) {
 }
 
 describe('phase replica coverage', function() {
+    it('keeps the physical UUID only on the original start when a correction cuts a row', function() {
+        const prior = {...phase(1000,7000,'off'),segment_id:'a'};
+        const next = {...phase(2000,5000,'on'),segment_id:'b'};
+        const rows = projectCoveredPhases([prior],[next],[[2000,5000]],new Set());
+        assert.deepEqual(rows.map(row => { return row.segment_id; }),['a','b',undefined]);
+        assert.equal(prior.segment_id,'a');
+    });
+
     it('keeps archive exteriors, operator cuts and the open suffix around a proven gap', function() {
         const prior = [phase(1000,4000,'stopped',{tags:'["first"]'}),
             phase(4000,12000,'stopped',{tags:'["second"]',properties:'{"split_of":1000}',duration:0})];

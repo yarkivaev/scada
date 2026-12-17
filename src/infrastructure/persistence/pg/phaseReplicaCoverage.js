@@ -16,7 +16,10 @@ export function correctionCoverage(expected,pieces) {
 }
 
 function slice(row,from,to) {
-    return {...row,start_time:new Date(from).toISOString(),end_time:new Date(to).toISOString(),duration:(to-from)/1000};
+    // Only the piece retaining the source start can own its physical UUID.
+    const part = {...row,start_time:new Date(from).toISOString(),end_time:new Date(to).toISOString(),duration:(to-from)/1000};
+    if (from !== bounds(row)[0]) { delete part.segment_id; }
+    return part;
 }
 
 function exterior(row,ranges) {

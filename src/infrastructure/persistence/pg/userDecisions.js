@@ -29,8 +29,8 @@ function mapRow(row) {
 
 async function historyByIdentity(pool, machine, id) {
     const result = await pool.query(`SELECT d.username,d.operator_id,d.decided_at,d.payload
-        FROM user_decisions d JOIN phase_identity i ON i.machine=d.machine
-        WHERE i.machine=$1 AND i.segment_id=$2::text::uuid AND
+        FROM user_decisions d JOIN segments i ON i.machine=d.machine
+        WHERE i.kind='phase' AND i.machine=$1 AND i.segment_id=$2::text::uuid AND
             (d.payload::jsonb->>'segmentId'=$2::text OR
             (d.payload::jsonb->>'segmentId' IS NULL AND d.start_time=i.start_time
              AND (d.payload::jsonb->>'kind') IS DISTINCT FROM 'operation_op'))

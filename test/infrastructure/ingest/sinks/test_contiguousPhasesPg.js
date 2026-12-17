@@ -50,12 +50,36 @@ async function exerciseIdentity(pool) {
         VALUES($1,'phase','off',$2,$3,10)`, [machine,iso(origin),iso(origin+10000)]);
     const [row] = await port.list({});
     assert.ok(row.segmentId);
+    const ids = 'SELECT segment_id FROM segments WHERE machine=$1 ORDER BY start_time';
+    assert.equal((await pool.query(ids,[machine])).rows[0].segment_id,row.segmentId);
     await editSequence(port,row,decisions);
     const [merged] = await port.list({});
     assert.equal(merged.segmentId,row.segmentId);
     assert.equal(merged.pieceCount,1);
     assert.equal(decisions.length,3);
     assert.equal(decisions[0].at(-1).segmentId,row.segmentId);
+}
+
+async function verifyMigration(pool) {
+    const id = randomUUID();
+    await pool.query(`INSERT INTO segments(machine,kind,name,start_time) VALUES
+        ('legacy','phase','off',now()),('legacy','cycle','cycle',now())`);
+    await pool.query(`INSERT INTO phase_identity SELECT machine,kind,start_time,name,$1
+        FROM segments WHERE machine='legacy' AND kind='phase'`, [id]);
+    const migration = new URL('../../../../db/migrations/V0026__segment_uuid.sql', import.meta.url);
+    await pool.query(await readFile(migration, 'utf8'));
+    assert.equal((await pool.query("SELECT to_regclass('phase_identity') AS old")).rows[0].old, null);
+    const read = async machine => {
+        const result = await pool.query("SELECT segment_id FROM segments WHERE machine=$1 AND kind='phase'", [machine]);
+        return result.rows[0].segment_id;
+    };
+    assert.equal(await read(track), '398f28f6-7bd7-49fa-9ae3-17c39c484601');
+    assert.equal(await read('legacy'), id);
+    await pool.query("UPDATE segments SET start_time=start_time+interval '1s' WHERE machine='legacy'");
+    assert.equal(await read('legacy'), id);
+    await assert.rejects(pool.query("UPDATE segments SET segment_id=$1 WHERE kind='cycle'",[id]), { code:'23505' });
+    await pool.query("UPDATE segments SET name='on' WHERE machine='legacy'");
+    assert.notEqual(await read('legacy'), id);
 }
 
 describe('contiguous PostgreSQL phase storage', function () {
@@ -235,6 +259,7 @@ describe('contiguous PostgreSQL phase storage', function () {
     it('keeps the owner UUID through retag, split, replay and merge', async () => {
         const migration = new URL('../../../../db/migrations/V0025__phase_identity.sql', import.meta.url);
         await pool.query(await readFile(migration, 'utf8'));
+        await verifyMigration(pool);
         await exerciseIdentity(pool);
     });
 });

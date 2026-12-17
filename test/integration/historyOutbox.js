@@ -37,7 +37,8 @@ describe('historical replication outbox', function () {
             'V0015__segment_write_receipts.sql', 'E0001__edge_metrics.sql', 'E0006__historical_telemetry.sql',
             'E0009__history_continuation.sql', 'E0019__segment_write_fence.sql', 'E0021__history_replica_outbox.sql',
             'V0016__timeline_replica_positions.sql', 'V0019__timeline_replica_coverage.sql',
-            'E0023__timeline_replica_changes.sql', 'E0028__processor_output_generation.sql'
+            'E0023__timeline_replica_changes.sql', 'E0028__processor_output_generation.sql',
+            'V0024__segment_worker_projection.sql', 'V0025__phase_identity.sql', 'V0026__segment_uuid.sql'
         ]) {
             // eslint-disable-next-line no-await-in-loop
             await connectionPool.query(await readFile(new URL(`../../db/migrations/${file}`, import.meta.url), 'utf8'));
@@ -158,9 +159,14 @@ describe('historical replication outbox', function () {
         const change = JSON.parse(frame.content);
         assert.equal(change.epoch, 7);
         assert(change.timelineChange?.origin);
+        const identity = 'SELECT segment_id FROM segments WHERE machine=$1';
+        const owner = (await pool.query(identity, [machine])).rows[0].segment_id;
+        assert.ok(owner);
+        assert.equal(change.timelineChange.row.segment_id, owner);
         assert.deepEqual(change.phaseCoverage,[[start,end]]);
         const replica = segmentRecipient(dbUrl, replicaPool, { acceptReplicaSegments: true });
         assert.equal((await replica.dispatch.accept(decodeSegmentBody(change))).applied, true);
+        assert.equal((await replicaPool.query(identity, [machine])).rows[0].segment_id, owner);
         assert.deepEqual((await replicaPool.query(selectPhase, [machine])).rows, [expected]);
 
         await pool.query('UPDATE segments SET tags=$2 WHERE machine=$1', [machine, '["operator"]']);

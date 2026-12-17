@@ -36,6 +36,7 @@ export function decodeTimelineChange(body) {
     const {row} = change;
     if (body.type === 'segment-delete' ? row !== null :
         (!row || row.machine !== body.machine || row.kind !== change.kind || row.start_time !== change.startTime ||
+         (row.segment_id !== undefined && !uuid.test(row.segment_id)) ||
          typeof row.name !== 'string' || !Number.isFinite(Date.parse(row.end_time)) || !Number.isFinite(Date.parse(row.updated_at)))) {
         throw new TypeError('Invalid timeline change row');
     }
@@ -59,11 +60,15 @@ export function decodeTimelineChanges(body) {
 }
 
 const columns = 'machine,kind,name,start_time,end_time,duration,options,tags,properties,resolved,consumed,updated_at';
-const insertReplicaRow = `INSERT INTO segments(${columns}) SELECT ${columns} FROM jsonb_populate_record(NULL::segments,$1::jsonb)`;
+function insertReplicaRow(row) {
+    const fields = row.segment_id ? `${columns},segment_id` : columns;
+    return `INSERT INTO segments(${fields}) SELECT ${fields} FROM jsonb_populate_record(NULL::segments,$1::jsonb)`;
+}
 
 export async function upsertReplicaRow(client, row) {
-    await client.query(`${insertReplicaRow}
-        ON CONFLICT(machine,kind,start_time) DO UPDATE SET name=EXCLUDED.name,end_time=EXCLUDED.end_time,
+    await client.query(`${insertReplicaRow(row)}
+        ON CONFLICT(machine,kind,start_time) DO UPDATE SET
+        ${row.segment_id ? 'segment_id=EXCLUDED.segment_id,' : ''}name=EXCLUDED.name,end_time=EXCLUDED.end_time,
         duration=EXCLUDED.duration,options=EXCLUDED.options,tags=EXCLUDED.tags,properties=EXCLUDED.properties,
         resolved=EXCLUDED.resolved,consumed=EXCLUDED.consumed,updated_at=EXCLUDED.updated_at`,[JSON.stringify(row)]);
 }
@@ -96,7 +101,7 @@ async function writeExterior(client,machine,change,row) {
     const {start_time:startTime} = row;
     if (Date.parse(startTime) !== Date.parse(change.startTime) &&
         !await claimTimelineChange(client,machine,{...change,startTime})) { return false; }
-    const {rowCount} = await client.query(`${insertReplicaRow} ON CONFLICT(machine,kind,start_time) DO NOTHING`,[JSON.stringify(row)]);
+    const {rowCount} = await client.query(`${insertReplicaRow(row)} ON CONFLICT(machine,kind,start_time) DO NOTHING`,[JSON.stringify(row)]);
     return rowCount > 0;
 }
 
