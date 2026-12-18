@@ -64,7 +64,11 @@ function aliveTopic(topic) {
     return parts.join('/');
 }
 
-function emit(collector, topic, value, ts) {
+function emit(collector, topic, value, ts, log) {
+    if (!Number.isFinite(value)) {
+        log.warn(`Non-finite Modbus measurement on ${topic}: ${value} at ${ts}`);
+        return undefined;
+    }
     return collector.accept({
         payload: JSON.stringify({ ts, value }),
         topic
@@ -75,7 +79,7 @@ function marks(rows) {
     return [...new Set(rows.map((item) => { return aliveTopic(item.topic); }))];
 }
 
-export default function registerPublish(plans, origin, collector) {
+export default function registerPublish(plans, origin, collector, log = console) {
     if (!collector || typeof collector.accept !== 'function') {
         throw new Error('Collector must have an accept() method');
     }
@@ -95,9 +99,9 @@ export default function registerPublish(plans, origin, collector) {
             const ts = Date.now();
             return Promise.all([
                 ...rows.map((item) => {
-                    return emit(collector, item.topic, decodePoint(item.point, origin, registers), ts);
+                    return emit(collector, item.topic, decodePoint(item.point, origin, registers), ts, log);
                 }),
-                ...marks(rows).map((topic) => { return emit(collector, topic, 1, ts); })
+                ...marks(rows).map((topic) => { return emit(collector, topic, 1, ts, log); })
             ]);
         },
         /**
@@ -107,7 +111,7 @@ export default function registerPublish(plans, origin, collector) {
          */
         miss(row) {
             const ts = Number(row?.ts) || Date.now();
-            return Promise.all(marks(rows).map((topic) => { return emit(collector, topic, 0, ts); }));
+            return Promise.all(marks(rows).map((topic) => { return emit(collector, topic, 0, ts, log); }));
         }
     };
 }
