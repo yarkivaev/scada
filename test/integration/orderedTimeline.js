@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import amqp from 'amqplib';
+import Database from 'better-sqlite3';
+import { canonicalTimelineRead, confirmPrefix, orderedStream, orderedWrite, prepareChange, segmentReplica } from '../../src/application/segmentState/index.js';
+
+const targetId = 'machine/phase';
+const stream = `timeline-${randomUUID()}`;
+const trusted = new Map();
+function signer(role) {
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    trusted.set(role, { publicKey, targets: [targetId], role });
+    return { id: role, privateKey };
+}
+const migration = signer('migration');
+const controller = signer('controller');
+const worker = signer('worker');
+const validator = signer('validator');
+const operator = signer('operator');
+const reader = signer('reader');
+const owner = { worker: 'A', epoch: 1, lease: '111', revision: '1' };
+const next = { worker: 'B', epoch: 2, lease: '222', revision: '2' };
+const url = process.env.SEGMENT_STATE_TEST_AMQP_URL;
+const connections = [];
+const failures = [];
+let finished = false;
+
+async function start() {
+    const connection = await amqp.connect(url);
+    connections.push(connection);
+    const channel = await connection.createChannel();
+    await channel.assertQueue(stream, { durable: true, arguments: { 'x-queue-type': 'stream' } });
+    const replica = segmentReplica(new Database(':memory:'), stream);
+    const session = await orderedStream({ connection, stream, reader, trusted, replica,
+        changed() {}, failed(error) { if (!finished) { failures.push(error); } } });
+    return { replica, session };
+}
+async function exercise({ replica, session }) {
+    async function send(key, data, expected) {
+        const result = await session.submit(key, { ...data, targetId });
+        assert.equal(result.result, expected);
+    }
+    const id = randomUUID();
+    const imported = await prepareChange(replica, { targetId, commandId: 'boot', expectedRevision: 0,
+        segments: [{ importId: id, start: 1, end: null, state: 'off' }] }, 'migration');
+    await send(migration, { type: 'import', change: imported }, 'ACCEPTED');
+    await send(migration, { type: 'publish' }, 'PUBLISHED');
+    await send(controller, { type: 'grant', next: owner }, 'GRANTED');
+    const change = await prepareChange(replica, { targetId, commandId: 'step', expectedRevision: 1,
+        segments: [{ segmentId: id, expectedRevision: 1, start: 1, end: 20, state: 'off' },
+            { start: 20, end: null, state: 'on' }], checkpoint: { input: 42 } }, 'worker');
+    await send(worker, { type: 'propose', change, owner }, 'PENDING');
+    const stale = await confirmPrefix(replica.current(targetId), () => { return owner; });
+    await send(controller, { type: 'transfer', owner, next }, 'GRANTED');
+    await send(validator, stale, 'FENCED');
+    await send(worker, { type: 'propose', change, owner: next }, 'PENDING');
+    await send(validator, await confirmPrefix(replica.current(targetId), () => { return next; }), 'CONFIRMED');
+    const edit = { targetId, commandId: 'label', expectedRevision: 2,
+        markup: [{ segmentId: id, expectedSegmentRevision: 2, start: 1, end: 20, value: 'repair' }] };
+    const write = orderedWrite({ replica, session, signer: operator, role: 'operator' });
+    const receipt = await write(edit);
+    assert.deepEqual(await write(edit), receipt);
+    assert.equal(receipt.position, 3);
+    await send(controller, { type: 'revoke', owner: next }, 'REVOKED');
+    await send(worker, { type: 'propose', change, owner: next }, 'FENCED');
+    const rebuilt = await start();
+    await rebuilt.session.barrier(targetId);
+    const read = canonicalTimelineRead({ archive: rebuilt.replica, targetId });
+    const rows = await read.list({ from: 10, to: 30 });
+    assert.deepEqual(rows.map(row => { return row.name; }), ['off','on']);
+    assert.deepEqual(rows[0].tags, ['repair']);
+    assert.equal(rows[0].segmentId, id);
+    assert.equal(rebuilt.replica.current(targetId).owner, null);
+    assert.deepEqual(rebuilt.replica.readTarget(targetId).checkpoint, { input: 42 });
+    assert.deepEqual(rebuilt.replica.readReceipt(targetId,'step'), replica.readReceipt(targetId,'step'));
+    assert.deepEqual(failures, []);
+}
+try {
+    await exercise(await start());
+    process.stdout.write('Ordered journal transfer, revoke, checkpoint, markup and replay passed\n');
+} finally {
+    finished = true;
+    await Promise.all(connections.map(connection => { return connection.close(); }));
+}
