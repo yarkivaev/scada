@@ -45,6 +45,7 @@ export ETCD_TEST_URL
 wait_for curl -fsS --max-time 2 "$ETCD_TEST_URL/health"
 node test/integration/controlEtcd.js
 node test/integration/controlQuorum.js
+node test/integration/indexedTimeline.js
 
 PGUSER=scada_test
 PGPASSWORD=scada_test

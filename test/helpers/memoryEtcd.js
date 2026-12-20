@@ -15,9 +15,17 @@ export default function memoryEtcd() {
     let revision = 1;
     let lease = 0;
     let beforeCommit = null;
-    function range({ key }) {
+    function range({ key, range_end:end, limit }) {
+        const header = {revision:String(revision)};
+        if (end) {
+            const raw = value => { return Buffer.from(value,'base64'); };
+            const matches = [...rows.values()].filter(row => {
+                return raw(row.key).compare(raw(key))>=0 && raw(row.key).compare(raw(end))<0;
+            }).sort((a,b) => { return raw(a.key).compare(raw(b.key)); });
+            return {header,kvs:matches.slice(0,Number(limit)),more:matches.length>Number(limit)};
+        }
         const row = rows.get(key);
-        return { kvs: row ? [row] : [] };
+        return { header, kvs: row ? [row] : [] };
     }
     function revoke(id) {
         leases.delete(id);
