@@ -671,6 +671,8 @@ try {
     const annotationReceipt = await authority.commit(annotation, { writer, markup });
     const annotated = (await authority.readChange(phaseTarget, 2)).markup;
     assert.equal(annotated[0].annotationId, annotationReceipt.annotationIds[0]);
+    await store.release(markup);
+    markup = null;
     await send(channel, 'still-open', start + 2000, 43);
     await until(() => { return acknowledged(2); }, 'The first Supervisor did not ACK the open phase observations');
     await stopProcess(first, 'SIGKILL');
@@ -735,6 +737,9 @@ try {
     assert.equal((await authority.readTarget(phaseTarget)).revision, 4);
     assert.equal((await authority.readSegment(phaseTarget, segmentId)).start, start);
     assert.deepEqual((await authority.readReceipt(phaseTarget, annotation.commandId)).result, annotationReceipt);
+    // The following handoff cases have their own owners and may outlive this lease.
+    await store.release(writer);
+    writer = null;
     process.stdout.write('Pinned worker recovered an acknowledged phase and RabbitMQ backlog after a hard restart of the edge services\n');
     await stopProcess(restarted, 'SIGKILL');
     await until(async () => { return !(await workerOwner()); }, 'Prior worker lease did not expire', 225);
