@@ -35,3 +35,5 @@ export { default as segmentReplica } from '../../infrastructure/persistence/sqli
 export { prepareChange, preparedRequest } from './orderedAdmission.js';
 export { default as orderedStream, signedEntry, verifiedEntry } from '../../infrastructure/messaging/rabbitmq/orderedStream.js';
 export { default as orderedWrite } from './orderedWrite.js';
+export { default as orderedAssignments } from './orderedAssignments.js';
+export { default as orderedLeases } from '../../infrastructure/persistence/etcd/orderedLeases.js';

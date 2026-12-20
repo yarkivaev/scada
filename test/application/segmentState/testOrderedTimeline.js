@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { confirmPrefix, orderedTimeline, prepareChange } from '../../../src/application/segmentState/index.js';
+import { confirmPrefix, orderedAssignments, orderedTimeline, prepareChange } from '../../../src/application/segmentState/index.js';
 
 const targetId = 'oven/phase';
 const first = { worker: 'a', epoch: 1, lease: '11', revision: '1' };
@@ -78,5 +78,37 @@ describe('ordered timeline signatures', function(){
         assert.throws(()=>{verifiedEntry('v2',trusted,envelope);},{code:'UNTRUSTED_MESSAGE'});
         envelope.entry.next.epoch=42;
         assert.throws(()=>{verifiedEntry('v1',trusted,envelope);},{code:'UNTRUSTED_MESSAGE'});
+    });
+});
+
+
+describe('ordered control reconciliation', function(){
+    it('checks one frozen prefix for all targets and refuses incomplete reads',async()=>{
+        const sent=[];
+        const current={targetId,owner:first,epoch:1,pending:[{id:'a',offset:1,digest:'old'}],live:true};
+        const replica={current(){return current;}};
+        const session={submit(signer,message){sent.push([signer,message]);}};
+        let reads=0;
+        const leases=new Map([[targetId,first]]);
+        const loop=orderedAssignments({targets:[targetId],replica,session,controller:'control',validator:'verify',
+            lookup(ids){
+                reads+=1;
+                assert.deepEqual(ids,[targetId]);
+                current.pending.push({id:'b',offset:2,digest:'new'});
+                return leases;
+            }});
+        await loop.tick();
+        assert.equal(reads,1);
+        assert.equal(sent[0][0],'verify');
+        assert.equal(sent[0][1].entries.length,1);
+        leases.clear();
+        await assert.rejects(loop.tick(),/Incomplete/u);
+        assert.equal(sent.length,1);
+        leases.set(targetId,null);
+        await loop.tick();
+        assert.equal(sent[1][1].type,'revoke');
+        leases.set(targetId,next);
+        await loop.tick();
+        assert.deepEqual(sent[2][1].next,next);
     });
 });

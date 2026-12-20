@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import controlClient from '../../src/application/control/controlClient.js';
 import amqp from 'amqplib';
 import Database from 'better-sqlite3';
-import { canonicalTimelineRead, confirmPrefix, orderedStream, orderedWrite, prepareChange, segmentReplica } from '../../src/application/segmentState/index.js';
+import { canonicalTimelineRead, confirmPrefix, orderedLeases, orderedStream, orderedWrite, prepareChange, segmentReplica } from '../../src/application/segmentState/index.js';
 
 const targetId = 'machine/phase';
 const stream = `timeline-${randomUUID()}`;
@@ -76,6 +77,14 @@ async function exercise({ replica, session }) {
     assert.deepEqual(failures, []);
 }
 try {
+    const call = controlClient({ endpoints: [process.env.ETCD_TEST_URL] });
+    const { header } = await call('/v3/kv/range', { key: 'YQ==' });
+    const leases = orderedLeases({ call, clusterId: header.cluster_id, targets: [targetId], prefix: '/test/assignments' });
+    const claim = await leases.claim(targetId, 'a');
+    assert.deepEqual(await leases.renew(targetId, 'a'), claim);
+    await assert.rejects(leases.claim(targetId, 'b'), { code: 'STALE_OWNERSHIP' });
+    assert.equal((await leases.release(targetId, 'a')).released, true);
+    assert.equal((await leases.lookup([targetId])).get(targetId), null);
     await exercise(await start());
     process.stdout.write('Ordered journal transfer, revoke, checkpoint, markup and replay passed\n');
 } finally {
