@@ -29,6 +29,20 @@ function actions(kv, target) {
     return {
         current() { return get('meta', 'owner') ?? { epoch: 0, owner: null, pending: [], live: false }; },
         control(value) { put('meta', 'owner', value); },
+        restore(rows) {
+            for (const [kind, id, record] of rows) {
+                if (get(kind, id)) { throw new Error('Duplicate restore record'); }
+                put(kind, id, record);
+            }
+        },
+        complete(head) {
+            for (let i = 1; i <= head.revision; i += 1) {
+                const event = get('event', i);
+                if (!event || get('receipt', event.commandId)?.result?.position !== i) { return false; }
+            }
+            put('meta', 'head', { ...head, timeIndex: 1 });
+            return true;
+        },
         stage(offset, message) { put('pending', offset, message); },
         staged(offset) { return get('pending', offset); },
         finish({ offset, id }, result) {

@@ -37,3 +37,4 @@ export { default as orderedStream, signedEntry, verifiedEntry } from '../../infr
 export { default as orderedWrite } from './orderedWrite.js';
 export { default as orderedAssignments } from './orderedAssignments.js';
 export { default as orderedLeases } from '../../infrastructure/persistence/etcd/orderedLeases.js';
+export { restorePages } from './orderedRestore.js';

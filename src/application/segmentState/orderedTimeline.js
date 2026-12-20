@@ -1,9 +1,10 @@
+import { publish, restore } from './orderedRestore.js';
 import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
 import { commandError } from './segmentCommand.js';
 
 const roles = new Map(Object.entries({
     grant: 'controller', revoke: 'controller', transfer: 'controller', confirm: 'validator',
-    propose: 'worker', edit: 'operator', import: 'migration', publish: 'migration', barrier: 'reader'
+    propose: 'worker', edit: 'operator', import: 'migration', restore: 'migration', publish: 'migration', barrier: 'reader'
 }));
 
 function same(left, right) {
@@ -72,7 +73,7 @@ function stage(tx, current, owner, offset, message) {
 function proposal(tx, message, current, offset) {
     const { type, change, targetId, owner } = message;
     if (change.command.targetId !== targetId || !permitted(type, change.command)) { return 'FORBIDDEN'; }
-    if (type === 'import') { return current.live ? 'SEALED' : apply(tx, message); }
+    if (type === 'import') { return current.live || current.digest ? 'SEALED' : apply(tx, message); }
     if (!current.live) { return 'NOT_PUBLISHED'; }
     if (type === 'edit') { return apply(tx, message); }
     return stage(tx, current, owner, offset, message);
@@ -110,10 +111,8 @@ export default function orderedTimeline(tx, message, role, offset) {
     if (!roles.has(type) || roles.get(type) !== role) { return 'FORBIDDEN'; }
     const current = tx.current();
     switch (type) {
-        case 'publish':
-            if (current.live || !tx.revision(message.targetId)) { return 'INVALID_GENERATION'; }
-            tx.control({ ...current, live: true });
-            return 'PUBLISHED';
+        case 'restore': return restore(tx, message, current);
+        case 'publish': return publish(tx, message, current);
         case 'grant':
         case 'transfer':
         case 'revoke':

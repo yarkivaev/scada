@@ -3,7 +3,7 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import controlClient from '../../src/application/control/controlClient.js';
 import amqp from 'amqplib';
 import Database from 'better-sqlite3';
-import { canonicalTimelineRead, confirmPrefix, orderedLeases, orderedStream, orderedWrite, prepareChange, segmentReplica } from '../../src/application/segmentState/index.js';
+import { canonicalTimelineRead, confirmPrefix, orderedLeases, orderedStream, orderedWrite, prepareChange, restorePages, segmentReplica } from '../../src/application/segmentState/index.js';
 
 const targetId = 'machine/phase';
 const stream = `timeline-${randomUUID()}`;
@@ -26,16 +26,35 @@ const connections = [];
 const failures = [];
 let finished = false;
 
-async function start() {
+async function start(streamName = stream) {
     const connection = await amqp.connect(url);
     connections.push(connection);
     const channel = await connection.createChannel();
-    await channel.assertQueue(stream, { durable: true, arguments: { 'x-queue-type': 'stream' } });
-    const replica = segmentReplica(new Database(':memory:'), stream);
-    const session = await orderedStream({ connection, stream, reader, trusted, replica,
+    await channel.assertQueue(streamName, { durable: true, arguments: { 'x-queue-type': 'stream' } });
+    const replica = segmentReplica(new Database(':memory:'), streamName);
+    const session = await orderedStream({ connection, stream: streamName, reader, trusted, replica,
         changed() {}, failed(error) { if (!finished) { failures.push(error); } } });
     return { replica, session };
 }
+async function restore(replica) {
+    const records = [];
+    for (const position of [1, 2, 3]) {
+        const event = replica.readChange(targetId, position);
+        records.push(['event', position, event], ['receipt', event.commandId, replica.readReceipt(targetId, event.commandId)]);
+    }
+    const { segments, markup } = replica.timelineSnapshot(targetId, { from: 1, to: 40 });
+    for (const row of segments) { records.push(['segment', row.segmentId, row]); }
+    for (const mark of markup) { records.push(['annotation', mark.annotationId, mark]); }
+    const { pages, publish } = restorePages(targetId, records, replica.readTarget(targetId));
+    const copy = await start(`${stream}-restored`);
+    assert.equal((await copy.session.submit(worker, { ...pages[0], id: 'unauthorized' })).result, 'FORBIDDEN');
+    assert.equal((await copy.session.submit(migration, pages[0])).result, 'RESTORED');
+    assert.equal((await copy.session.submit(migration, { ...publish, digest: 'wrong' })).result, 'INVALID_SNAPSHOT');
+    assert.equal((await copy.session.submit(migration, publish)).result, 'PUBLISHED');
+    assert.deepEqual(copy.replica.readTarget(targetId), replica.readTarget(targetId));
+    assert.deepEqual(copy.replica.timelineSnapshot(targetId, { from: 1, to: 40 }), replica.timelineSnapshot(targetId, { from: 1, to: 40 }));
+}
+
 async function exercise({ replica, session }) {
     async function send(key, data, expected) {
         const result = await session.submit(key, { ...data, targetId });
@@ -74,6 +93,7 @@ async function exercise({ replica, session }) {
     assert.equal(rebuilt.replica.current(targetId).owner, null);
     assert.deepEqual(rebuilt.replica.readTarget(targetId).checkpoint, { input: 42 });
     assert.deepEqual(rebuilt.replica.readReceipt(targetId,'step'), replica.readReceipt(targetId,'step'));
+    await restore(rebuilt.replica);
     assert.deepEqual(failures, []);
 }
 try {
