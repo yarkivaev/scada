@@ -91,4 +91,35 @@ describe('timelineStream', function() {
         }
     });
 
+    it('uses only a position for canonical streams and signals lost quorum', async function() {
+        this.timeout(5000);
+        const machineId = 'oven';
+        const history = alerts(alert, acknowledgedAlert);
+        let close;
+        let available = false;
+        const timeline = {
+            canonical:{async position() {
+                if (!available) { throw new Error('quorum lost'); }
+                return 42;
+            }},
+            latest() { assert.fail('must not poll a full timeline'); },
+            stream() { return {cancel() {}}; }
+        };
+        const signals = [];
+        const item = machine(machineId,{sensors:{},alerts:history,timeline});
+        const area = shop('area',initialized({[machineId]:item},Object.values),history);
+        const api = plantApi('/api/v1',plantDomain(initialized({area},Object.values)),{});
+        await api.handle(
+            {method:'GET',url:'/api/v1/machines/oven/segments/stream',headers:{},on(_event,stop) { close=stop; }},
+            {writeHead() {},write(content) { signals.push(content); },end() {}}
+        );
+        try {
+            await new Promise(resolve => { setImmediate(resolve); });
+            assert.match(signals.join(''),/timeline_unavailable/u);
+            available = true;
+            await new Promise(resolve => { setTimeout(resolve,1150); });
+            assert.match(signals.join(''),/timeline_changed/u);
+            assert.match(signals.join(''),/42/u);
+        } finally { close(); }
+    });
 });

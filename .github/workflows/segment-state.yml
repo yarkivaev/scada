@@ -1,0 +1,41 @@
+name: Segment State deep tests
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'src/application/segmentState/**'
+      - 'src/infrastructure/persistence/etcd/**'
+      - 'test/application/segmentState/**'
+      - 'test/integration/indexedTimeline.js'
+      - 'scripts/test-deep-services.sh'
+      - '.github/workflows/segment-state.yml'
+permissions:
+  contents: read
+jobs:
+  deep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - run: npm ci
+      - uses: ./.github/actions/prepare-test-images
+        with:
+          images: >-
+            postgres:16-alpine rabbitmq:3.13-management rabbitmq:3.13-management-alpine
+            clickhouse/clickhouse-server:24 grafana/loki:2.9.0 eclipse-mosquitto:2
+      - run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          make test-deep

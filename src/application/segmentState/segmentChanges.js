@@ -11,6 +11,9 @@ function checkedVersion(previous, id, expected) {
 
 function applySegment(change, known, retired) {
     const { segmentId, expectedRevision, start, end, state, data, predecessorIds } = change;
+    if (change.importId && known.get(change.importId)) {
+        throw commandError('IDENTITY_IN_USE','An imported segment cannot replace a current or retired ID');
+    }
     const previous = known.get(segmentId);
     checkedVersion(previous, segmentId, expectedRevision);
     if (previous && state !== previous.state) {
@@ -26,7 +29,7 @@ function applySegment(change, known, retired) {
         throw commandError('INVALID_LINEAGE', 'A new segment can only derive from segments retired in this command');
     }
     return {
-        ...previous, segmentId: segmentId ?? randomUUID(), start, end, state,
+        ...previous, segmentId: segmentId ?? change.importId ?? randomUUID(), start, end, state,
         ...(data !== undefined && { data: point ? { ...previous?.data, ...data } : data }),
         revision: (previous?.revision ?? 0) + 1, predecessorIds: predecessorIds ?? previous?.predecessorIds ?? [], retired: false
     };

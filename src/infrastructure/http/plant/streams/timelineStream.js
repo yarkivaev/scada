@@ -61,14 +61,18 @@ function watchPhase(timeline, sse) {
     const state = { closed: false, version: undefined, timer: undefined };
     async function read() {
         try {
-            const rows = await timeline.latest(['phase']);
-            const version = JSON.stringify(rows[0] ?? null);
+            const indexed = typeof timeline.canonical?.position === 'function';
+            const version = indexed ? await timeline.canonical.position() :
+                JSON.stringify((await timeline.latest(['phase']))[0] ?? null);
             if (!state.closed && version !== state.version) {
                 state.version = version;
-                sse.emit('timeline_changed', {});
+                sse.emit('timeline_changed', indexed ? {position:version} : {});
             }
         } catch {
-            // A later read can detect a change after the database reconnects.
+            if (!state.closed && timeline.canonical?.position && state.version !== null) {
+                state.version = null;
+                sse.emit('timeline_unavailable', {});
+            }
         } finally {
             if (!state.closed) {
                 state.timer = setTimeout(read, 1000);

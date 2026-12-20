@@ -8,6 +8,7 @@ const timestamp = z.number().int();
 
 const segment = z.strictObject({
     segmentId: id.optional(),
+    importId: z.uuid().optional(),
     expectedRevision: version.optional(),
     start: timestamp,
     end: timestamp.nullable(),
@@ -60,7 +61,10 @@ export default function segmentCommand(value) {
     if (Buffer.byteLength(JSON.stringify(parsed)) > 128 * 1024 || segments.length + retired.length + annotations.length > 32) {
         throw commandError('COMMAND_CAPACITY', 'Segment state command exceeds its transaction budget');
     }
-    if (duplicate([...segments, ...retired].map(row => { return row.segmentId; }))
+    if (segments.some(row => { return row.importId && (row.segmentId || row.expectedRevision || row.predecessorIds); })) {
+        throw commandError('INVALID_IMPORT','Import can only create a new root');
+    }
+    if (duplicate([...segments, ...retired].map(row => { return row.segmentId ?? row.importId; }))
         || duplicate(annotations.map(row => { return row.annotationId; }))) {
         throw commandError('DUPLICATE_CHANGE', 'An entity can change at most once per command');
     }

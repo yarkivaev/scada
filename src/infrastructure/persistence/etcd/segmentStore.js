@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { markupFieldKey } from '../../../application/segmentState/segmentMarkupEdits.js';
 import { commandError } from '../../../application/segmentState/segmentCommand.js';
 import { jsonDigest } from '../../replication/canonicalJSON.js';
+import { checkIndex, indexWrites } from './segmentTimelineIndex.js';
+import segmentTimelineReader from './segmentTimelineReader.js';
 import segmentTargetSnapshot from './segmentTargetSnapshot.js';
 
 const emptyHead = Object.freeze({ revision: 0, checkpoint: null });
@@ -43,7 +45,7 @@ function markupField(root, { segmentId, field }) {
     return `${root}/markup-fields/${keyPart(segmentId)}/${keyPart(field)}`;
 }
 function referenced(command) {
-    return [...new Set([...command.segments, ...command.retire, ...command.markup].map(row => { return row.segmentId; }).filter(Boolean))];
+    return [...new Set([...command.segments, ...command.retire, ...command.markup].map(row => { return row.segmentId ?? row.importId; }).filter(Boolean))];
 }
 function rowsFromTxn(response, count) {
     if (response.succeeded !== true || response.responses?.length !== count) { throw new Error('Invalid etcd read transaction result'); }
@@ -159,7 +161,7 @@ async function refuse(call, root, markupKey, { command, tokens, view, receipt: s
     return result.succeeded === true;
 }
 
-export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15, commandArchive: archive } = {}) {
+export default function etcdSegmentStore(call, { prefix = '/scada/segment-state', ttl = 15, indexed = false, commandArchive: archive } = {}) {
     if (typeof prefix !== 'string' || !prefix.startsWith('/') || prefix.endsWith('/') || !Number.isSafeInteger(ttl) || ttl <= 0) {
         throw new TypeError('Invalid segment state store options');
     }
@@ -171,14 +173,17 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
     }
     async function commit({ command, tokens, view, head, event, markupFields, receipt: saved }) {
         const root = target(command.targetId);
+        checkIndex(view.head,indexed);
         const headKey = `${root}/head`;
         const receiptKey = receipt(root, command.commandId);
         const success = [
-            put(headKey, head), put(receiptKey, saved), put(journal(root, head.revision), event),
+            put(headKey, indexed ? {...head,timeIndex:1} : head), put(receiptKey, saved), put(journal(root, head.revision), event),
+            ...(indexed ? indexWrites(root,event,view) : []),
             ...event.segments.map(row => { return put(segment(root, row.segmentId), row); }),
             ...event.markup.map(row => { return put(annotation(root, row.annotationId), row); }),
             ...[...markupFields].map(([id, intervals]) => { return put(view.fieldKeys.get(id), intervals); })
         ];
+        if (success.length > 128) { throw commandError('COMMAND_CAPACITY','Indexed command exceeds the etcd transaction limit'); }
         const result = await call('/v3/kv/txn', { compare: decisionChecks(root, markupKey, command, tokens, view), success, failure: [] });
         return result.succeeded === true;
     }
@@ -189,6 +194,7 @@ export default function etcdSegmentStore(call, { prefix = '/scada/segment-state'
         renewMarkup(token) { return elect(call, markupKey, ttl, token); },
         release(token) { return call('/v3/lease/revoke', { ID: token.lease }); },
         async readTarget(id) { return await get(`${target(id)}/head`) ?? emptyHead; },
+        ...(indexed && { indexed:true, timelineSnapshot(id,selection) { return segmentTimelineReader(call,target(id),selection); } }),
         readSnapshot(id,{limit}) { return segmentTargetSnapshot(call,target(id),limit); },
         readSegment(id, key) { return get(segment(target(id), key)); },
         readChange(id, position) { return get(journal(target(id), position)); },

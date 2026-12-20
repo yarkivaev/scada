@@ -84,6 +84,10 @@ export default function segmentAuthority(store) {
         },
         async commit(value, tokens = {}) {
             const command = segmentCommand(value);
+            if (command.segments.some(row => { return row.importId; }) &&
+                (tokens.allowImport !== true || store.indexed !== true)) {
+                throw commandError('IMPORT_NOT_ALLOWED','An indexed import writer is required');
+            }
             if (command.markup.length && !tokens.markup) {
                 throw commandError('MARKUP_LEADER_REQUIRED', 'The edge markup leader must authorize this command');
             }
