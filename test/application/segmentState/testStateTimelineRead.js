@@ -89,3 +89,22 @@ describe('indexed timeline consistency', () => {
         assert.equal((await store.timelineSnapshot(targetId,{from:400,to:500})).segments.length,119);
     });
 });
+
+describe('indexed identity adoption', () => {
+    it('preserves imported identity on retries and prevents owner collisions or unprivileged adoption', async () => {
+        const {call} = memoryEtcd();
+        const store = etcdSegmentStore(call,{indexed:true});
+        const authority = segmentAuthority(store);
+        const writer = await store.claimTarget(targetId);
+        const importId = '7b93b160-4608-4a18-8088-2eaec26c968d';
+        const command = {targetId,commandId:'import',expectedRevision:0,segments:[{...phase(3,7),importId}]};
+        await assert.rejects(authority.commit(command,{writer}),{code:'IMPORT_NOT_ALLOWED'});
+        const tokens = {writer, allowImport:true};
+        const receipt = await authority.commit(command,tokens);
+        assert.deepEqual(receipt.segmentIds,[importId]);
+        assert.deepEqual(await authority.commit(command,tokens),receipt);
+        await assert.rejects(authority.commit({...command,commandId:'other',expectedRevision:1},tokens),
+            {code:'IDENTITY_IN_USE'});
+        assert.equal((await store.readTarget(targetId)).revision,1);
+    });
+});
