@@ -67,6 +67,7 @@ export SEGMENT_STATE_TEST_AMQP_URL
 wait_for node -e 'require("amqplib").connect(process.env.SEGMENT_STATE_TEST_AMQP_URL, { timeout: 1500 })
     .then(connection => connection.close()).catch(() => { process.exitCode = 1; })'
 wait_for docker exec --user rabbitmq "$rabbitmq_container" rabbitmq-diagnostics -q check_port_connectivity
+node test/integration/orderedTimeline.js
 SCADA_HISTORY_TEST_STOMP_PORT=$(docker port "$rabbitmq_container" 61613/tcp | cut -d: -f2)
 export SCADA_HISTORY_TEST_STOMP_PORT SCADA_HISTORY_TEST_STOMP_LOGIN SCADA_HISTORY_TEST_STOMP_PASSCODE
 wait_for node --input-type=module -e '

@@ -30,3 +30,11 @@ export { default as compactStreamSnapshotRoutes } from '../../infrastructure/htt
 export { default as rabbitStreamReplay } from '../../infrastructure/streams/rabbitStreamReplay.js';
 export { default as identifiedTimeline } from './identifiedTimeline.js';
 export { default as committedPhaseSink } from './committedPhaseSink.js';
+export { confirmPrefix, default as orderedTimeline } from './orderedTimeline.js';
+export { default as segmentReplica } from '../../infrastructure/persistence/sqlite/segmentReplica.js';
+export { prepareChange, preparedRequest } from './orderedAdmission.js';
+export { default as orderedStream, signedEntry, verifiedEntry } from '../../infrastructure/messaging/rabbitmq/orderedStream.js';
+export { default as orderedWrite } from './orderedWrite.js';
+export { default as orderedAssignments } from './orderedAssignments.js';
+export { default as orderedLeases } from '../../infrastructure/persistence/etcd/orderedLeases.js';
+export { restorePages } from './orderedRestore.js';
