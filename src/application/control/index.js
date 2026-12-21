@@ -9,3 +9,5 @@ export { default as createOnlyJSON } from './createOnlyJSON.js';
 export { default as jsonAssignments } from './jsonAssignments.js';
 export { default as assessQueueHealth } from './queueHealth.js';
 export { queueClient } from '../../infrastructure/management/queueTransport.js';
+export { default as serviceRegistry } from './serviceRegistry.js';
+export { default as serviceGateway } from './serviceGateway.js';

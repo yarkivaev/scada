@@ -12,6 +12,7 @@ test-fast:
 		test/infrastructure/http/plant/streams/test_timelineStream.js \
 		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/application/control/testQueueMonitor.js \
+		test/application/control/testServices.js \
 		test/application/control/testScheduler.js \
 		test/application/control/testSchedulerCoverage.js \
 		test/application/runtime/testModbusDelivery.js \
