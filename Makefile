@@ -4,6 +4,9 @@
 test-fast:
 	npm run lint
 	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
+		test/domain/timeline/test_taggedCycleWindows.js \
+		test/infrastructure/persistence/clickhouse/test_metricsQuery.js \
+		test/infrastructure/persistence/clickhouse/test_gapMetricsQuery.js \
 		'test/application/segmentState/test*.js' \
 		'test/application/streamProcessing/test*.js' \
 		test/infrastructure/http/plant/streams/test_timelineStream.js \
