@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import metricsQuery from '../../../../src/infrastructure/persistence/clickhouse/metricsQuery.js';
 import { chartMetricsRange, holdsMetricsRange } from '../../../../src/infrastructure/persistence/clickhouse/metricsRelation.js';
 
+const nativeTables = [{ name: 'metrics_points_v4' }, { name: 'metrics_state_v4' }];
+
 describe('Native chart legacy compatibility', function() {
     it('never executes an installed old canonical view before checking v4 compatibility', async function() {
         const calls=[];
@@ -26,15 +28,15 @@ describe('Native chart legacy compatibility', function() {
         const calls=[];
         const client={async query({query}) {
             calls.push(query);
-            if(query.includes('metrics_points_v4')) {throw Object.assign(new Error('Unknown table metrics_points_v4'),{code:60});}
+            if (!query.includes('system.tables')) { assert.doesNotMatch(query, /metrics_points_v4/u); }
             return {async json(){return [];}};
         }};
         await metricsQuery(client,`SELECT coverage_first_ms,coverage_last_ms,max_gap_ms,native,count() FROM ${chartMetricsRange('{since:Int64}','{until:Int64}')} GROUP BY coverage_first_ms,coverage_last_ms,max_gap_ms,native`,{since:0,until:1000});
-        assert.equal(calls.length,3);
-        assert.match(calls[2],/toUnixTimestamp64Milli\(ts\) AS coverage_first_ms/u);
-        assert.match(calls[2],/count\(\)/u);
-        assert.doesNotMatch(calls[2],/metrics_points_v4/u);
-        assert.match(calls[1],/system.tables/u);
+        assert.equal(calls.length,2);
+        assert.match(calls[1],/toUnixTimestamp64Milli\(ts\) AS coverage_first_ms/u);
+        assert.match(calls[1],/count\(\)/u);
+        assert.doesNotMatch(calls[1],/metrics_points_v4/u);
+        assert.match(calls[0],/system.tables/u);
     });
 });
 
@@ -42,7 +44,9 @@ describe('Native chart legacy compatibility', function() {
 describe('Certified holds density threshold', function() {
     it('guards only certified or logically thinned islands rather than every raw pair', async function() {
         let sql='';
-        const client={async query({query}) {sql ||= query;return {async json(){return [];}};}};
+        const client={async query({query}) {
+            if (query.includes('system.tables')) { return {async json(){return nativeTables;}}; }
+            sql ||= query;return {async json(){return [];}};}};
         await metricsQuery(client,`SELECT * FROM ${holdsMetricsRange('0','1000','{gap:UInt64}')}`,{topic:'a',gap:100});
         assert.match(sql,/valid_certificate OR \(compactable AND island_n>2\)/u);
     });
@@ -63,6 +67,7 @@ describe('Certified holds density threshold', function() {
     it('bounds the unavailable-density check by the requested gap', async function() {
         const calls=[];
         const client={async query({query}) {
+            if (query.includes('system.tables')) { return {async json(){return nativeTables;}}; }
             calls.push(query);
             return {async json(){return [];}};
         }};

@@ -1,14 +1,17 @@
 import timelineSegment from './timelineSegment.js';
 
 /**
- * Parses tag names from timeline segment tags JSON string.
+ * Parses tag names from legacy and canonical timeline segments.
  *
- * @param {string|undefined} raw - tags JSON string from persistence
+ * @param {string|string[]|undefined} raw - persisted tags
  * @returns {Array<string>} tag names
  */
 function parseTags(raw) {
     if (!raw) {
         return [];
+    }
+    if (Array.isArray(raw)) {
+        return raw.slice();
     }
     if (typeof raw !== 'string') {
         throw new Error('segment tags must be a JSON string from timeline');
@@ -23,7 +26,7 @@ function parseTags(raw) {
 /**
  * Immutable tagged timeline segment with anchor tag checks.
  *
- * @param {object} row - segment with ISO timestamps and tags JSON string
+ * @param {object} row - segment with ISO timestamps and tags
  * @returns {object} tagged segment with segment, tags, has
  *
  * @example
