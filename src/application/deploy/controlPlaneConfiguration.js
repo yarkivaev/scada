@@ -21,7 +21,22 @@ function modes(config) {
     config.receiverMigrationsMode = migrationMode(config.receiverMigrationsMode);
 }
 
+function memberBudget({ voter, etcd }) {
+    if (etcd === undefined) { return; }
+    if (!voter || !etcd || typeof etcd !== 'object' || Array.isArray(etcd)) {
+        throw new TypeError('Invalid etcd voter settings');
+    }
+    deploymentResources(etcd.resources);
+    for (const [key, value] of Object.entries(etcd)) {
+        if (key !== 'resources' && (!['goMemoryLimitMiB', 'goMaxProcs', 'snapshotCount'].includes(key)
+            || !Number.isSafeInteger(value) || value < 1 || value > 2147483647)) {
+            throw new TypeError('Invalid etcd runtime setting');
+        }
+    }
+}
+
 function resolveNode(node, servers, policy, port) {
+    memberBudget(node);
     const api = servers.find(({ id }) => { return id === node.id; })?.api ?? [];
     const addressApi = api.find(({ id }) => { return id === policy.addressApi; });
     const address = addressApi ? new URL(addressApi.url).hostname : node.address;

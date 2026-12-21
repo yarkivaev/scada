@@ -43,3 +43,11 @@ selectors used to adopt existing workloads.
 | `scada.workloads.telemetry` | ClickHouse, telemetry ingester, and schema Job |
 
 The SCADA application chart in `charts/scada` can be rendered directly.
+
+### Per-voter resources
+
+A control node may declare an optional `etcd` map. The deployment plan selects its
+`resources` in place of the shared member budget only for that voter. The chart
+reads positive integer `goMemoryLimitMiB`, `goMaxProcs` and `snapshotCount` fields
+from `member.etcd`. Omitted settings add no environment variable or argument.
+Use a Go memory target below the container limit to leave space for mapped files.
