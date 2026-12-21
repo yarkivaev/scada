@@ -7,7 +7,7 @@ const id = z.string().min(1).max(240);
 const offset = z.string().refine(value => {
     try { parseStreamOffset(value); return true; } catch { return false; }
 });
-const source = z.strictObject({
+export const recoverySource = z.strictObject({
     sourceId: id, incarnation: id, replayOffset: offset, nextOffset: offset, lastAppliedEventId: id.optional(),
     replayEventId: id.optional()
 }).refine(row => {
@@ -32,13 +32,13 @@ const rollback = z.strictObject({
     observedThrough: z.number().int(),
     sources: z.array(legacySource).min(1).max(16)
 });
-const recovery = z.strictObject({
+export const recovery = z.strictObject({
     kind: z.literal(kind),
     generation: z.number().int().positive(),
     rulesVersion: id,
     warmupStart: z.number().int(),
     watermark: z.number().int(),
-    sources: z.array(source).min(1).max(16),
+    sources: z.array(recoverySource).min(1).max(16),
     seed: seed.optional(),
     rollback: rollback.optional()
 });
