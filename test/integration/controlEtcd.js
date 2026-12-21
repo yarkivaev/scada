@@ -33,6 +33,15 @@ assert.deepEqual(await directory.snapshot(), [entry]);
 await directory.revoke(current);
 assert.deepEqual(await directory.snapshot(), []);
 
+const additional = { ...entry, service: 'summary' };
+const group = await directory.registerBatch([entry, additional]);
+assert.deepEqual(await directory.snapshot(), [entry, additional]);
+const replacement = await directory.registerBatch([additional]);
+await directory.revoke(group);
+assert.deepEqual(await directory.snapshot(), [additional]);
+await directory.revoke(replacement);
+assert.deepEqual(await directory.snapshot(), []);
+
 await import('./controlEtcdAuth.js');
 
 const { default: queueControlContainer } = await import('./queueControlContainer.js');

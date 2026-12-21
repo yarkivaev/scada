@@ -39,12 +39,27 @@ export default function serviceRegistry(call, prefix = '/scada/services') {
     const root = prefix.replace(/\/$/u, '');
     if (!root.startsWith('/') || !root.slice(1).split('/').every(validId)) { throw new TypeError('Invalid registry prefix'); }
     function key({ service, node }) { return encode(`${root}/${service}/${node}`); }
+    async function grant() { return lease((await call('/v3/lease/grant', { TTL: '15' })).ID); }
+    function put(entry, token) { return { key: key(entry), value: encode(JSON.stringify(entry)), lease: token }; }
     return {
+        // A single node publishes its healthy endpoints together. Omitted keys
+        // expire on their old lease and an old revoke cannot delete replacements.
+        async registerBatch(records) {
+            if (!Array.isArray(records) || !records.length || records.length > 128) { throw new TypeError('Invalid batch size'); }
+            const entries = Array.from(records, serviceRecord);
+            if (entries.some(entry => { return entry.node !== entries[0].node; }) || new Set(entries.map(key)).size !== entries.length) {
+                throw new TypeError('Expected unique services on one node');
+            }
+            const token = await grant();
+            const success = entries.map(entry => { return { request_put: put(entry, token) }; });
+            const result = await call('/v3/kv/txn', { success });
+            if (result.succeeded !== true) { throw new Error('Service registration failed'); }
+            return token;
+        },
         async register(record) {
             const entry = serviceRecord(record);
-            const grant = await call('/v3/lease/grant', { TTL: '15' });
-            const token = lease(grant.ID);
-            await call('/v3/kv/put', { key: key(entry), value: encode(JSON.stringify(entry)), lease: token });
+            const token = await grant();
+            await call('/v3/kv/put', put(entry, token));
             return token;
         },
         revoke(token) { return call('/v3/lease/revoke', { ID: lease(token) }); },
