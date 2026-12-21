@@ -82,3 +82,31 @@ These guarantees apply to individual paths. They do not establish a fixed failov
 - [Deploy named processes and broker bindings](../deploy.md)
 - [Controller settings and clock requirements](../collect/edge-controller.md#read-evidence-and-clocks)
 - [Troubleshooting and checks](../operations/troubleshooting.md)
+
+### Service registration and HTTP routing
+
+Use `serviceRegistry(controlClient(options), prefix)` from
+`@yarkivaev/scada/control` with a dedicated prefix (default
+`/scada/services`) outside the assignment tree. From a fixed schedule,
+register each healthy service on its node with
+`await registry.register({service, node, url, metadata})`. Each registration
+replaces one key on a new 15-second lease. Revoke the last returned lease
+on graceful shutdown. Use HTTP(S) origins without credentials, paths or
+queries and optional string metadata up to 1 KiB for deployment identity.
+Never include request state, credentials or delivery counters.
+
+Poll `await registry.snapshot()` separately from requests. Discovery rejects
+truncated snapshots above 1,024 entries. The application must match origins
+and service identities against trusted configuration before probing or
+routing, enforce snapshot freshness, and call `gateway.replace(healthy)`.
+Supply `serviceGateway({node, ca, timeoutMs, cooldownMs})` with an optional
+TLS trust bundle, upstream header deadline (default 3 s) and failed-route
+cooldown (default 5 s). Polls preserve cooldown for unchanged endpoints.
+
+After authenticating and authorizing a route, call
+`await gateway.forward(service, req, res, path)`. The default path includes
+the original query. Only GET and HEAD may retry before response headers,
+starting locally when available. An interrupted stream closes downstream.
+The client must reconnect. The gateway forwards selected representation
+headers and Last-Event-ID. Configure additional trusted lowercase names
+via `requestHeaders` and `responseHeaders` only where necessary.
