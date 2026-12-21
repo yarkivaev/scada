@@ -1,3 +1,4 @@
+import { approvedRemap, prepareRemap } from './streamRemap.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { jsonDigest } from '../../infrastructure/replication/canonicalJSON.js';
@@ -32,8 +33,7 @@ async function outcome({ replica, session, targetId, id, initial, deadline }) {
 export default function orderedWrite({ replica, session, role, signer, timeout = 10000 }) {
     const type = new Map([['operator', 'edit'], ['migration', 'import'], ['worker', 'propose']]).get(role);
     if (!type) { throw new Error('Invalid writer role'); }
-    return async function write(value, { request, owner } = {}) {
-        const command = segmentCommand(value);
+    async function submit(command, { request, owner }, original) {
         const { targetId, commandId } = command;
         if (request && (request.targetId !== targetId || request.commandId !== commandId)) {
             throw commandError('INVALID_REQUEST', 'Request scope mismatch');
@@ -41,10 +41,22 @@ export default function orderedWrite({ replica, session, role, signer, timeout =
         await session.barrier(targetId);
         const previous = replay(replica, command, request);
         if (previous) { return previous; }
-        const change = await prepareChange(replica, command, role);
+        const change = original ? prepareRemap(replica, command, original) : await prepareChange(replica, command, role);
         const id = randomUUID();
         const { result } = await session.submit(signer, { type, targetId, id, change, request, owner });
         await outcome({ replica, session, targetId, id, initial: result, deadline: Date.now() + timeout });
         return replay(replica, command, request);
-    };
+    }
+
+    async function write(value, { request, owner } = {}) {
+        return await submit(segmentCommand(value), { request, owner });
+    }
+    if (role === 'worker') {
+        write.remapStreams = async (certificate, { owner, approvedDigest }) => {
+            const fence = structuredClone(owner);
+            const { command, previous } = approvedRemap(certificate, fence, approvedDigest);
+            return await submit(command, { owner: fence }, previous);
+        };
+    }
+    return write;
 }
