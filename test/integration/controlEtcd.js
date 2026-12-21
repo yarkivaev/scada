@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { controlClient, controlStore, createOnlyJSON, reconcile } from '../../src/application/control/index.js';
+import { controlClient, controlStore, createOnlyJSON, reconcile, serviceRegistry } from '../../src/application/control/index.js';
 const call = controlClient({ endpoints: [process.env.ETCD_TEST_URL ?? 'http://127.0.0.1:32379'] });
 const prefix = `/integration/${Date.now()}`;
 const first = controlStore(call, prefix);
@@ -23,6 +23,15 @@ assert.deepEqual(await registry.reserve('sample', record), { won: true, record }
 assert.deepEqual(await registry.reserve('sample', { owner: 'fixture-east' }), { won: false, record });
 assert.deepEqual(await registry.list(), [{ id: 'sample', record }]);
 process.stdout.write('etcd create-only JSON reservation preserves the winning value\n');
+
+const directory = serviceRegistry(call, `${prefix}-services`);
+const entry = { service: 'reports', node: 'north', url: 'http://north:9000', metadata: { version: '1' } };
+const older = await directory.register(entry);
+const current = await directory.register(entry);
+await directory.revoke(older);
+assert.deepEqual(await directory.snapshot(), [entry]);
+await directory.revoke(current);
+assert.deepEqual(await directory.snapshot(), []);
 
 await import('./controlEtcdAuth.js');
 
