@@ -28,6 +28,22 @@ describe('ClickHouse additive schema read compatibility', function() {
         assert.deepEqual(await metricsQuery(client, `SELECT * FROM ${source} WHERE ts > fromUnixTimestamp64Milli({since:Int64})`,
             { since: 0, until: 1000 }), [{ value: 7 }]);
     });
+    it('invalidates a cached native schema on table removal and refuses an old schema', async function() {
+        let replaced = false;
+        const client = { async query({ query }) {
+            if (query.includes('system.tables')) {
+                return rows(replaced ? [{name: 'metrics_points_v3'}] : nativeTables);
+            }
+            if (replaced) {
+                throw Object.assign(new Error('Unknown table metrics_points_v4'), {code:60});
+            }
+            return rows([{value:2}]);
+        } };
+        const sql = `SELECT * FROM ${metricsRelation}`;
+        assert.deepEqual(await metricsQuery(client,sql,{}),[{value:2}]);
+        replaced = true;
+        await assert.rejects(metricsQuery(client,sql,{}), /explicit v4 migration/u);
+    });
     it('refuses partial native or previous canonical schema', async function() {
         await Promise.all(['metrics_points_v4', 'metrics_points_v3'].map(async name => {
             const client = { async query({ query }) {

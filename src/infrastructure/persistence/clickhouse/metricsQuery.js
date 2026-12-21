@@ -44,6 +44,11 @@ function legacySql(sql) {
 
 const confirmedNative = new WeakSet();
 
+function missingNative(error) {
+    return String(error.code) === '60'
+        && ['metrics_points_v4', 'metrics_state_v4'].some(name => { return String(error.message).includes(name); });
+}
+
 async function legacyOnly(client) {
     if (confirmedNative.has(client)) { return false; }
     const tables = await query(client, "SELECT name FROM system.tables WHERE database='scada' AND name IN ('metrics_points_v4','metrics_state_v4','metrics_points_v3','metrics_state_v3','metrics_rejected_v3','metrics_canonical','metrics_compact_v2')", {});
@@ -63,8 +68,17 @@ export default async function metricsQuery(client, sql, params) {
     const expanded = sql.replace(/\bscada\.metrics_raw_read\b/giu,rawMetricsRelation)
         .replace(/\bscada\.metrics_read\b/giu,metricsRelation);
     const legacy = legacySql(expanded);
-    if (legacy !== densityChecks(expanded).cleaned && await legacyOnly(client)) {
+    const hasNativeRelation = legacy !== densityChecks(expanded).cleaned;
+    if (hasNativeRelation && await legacyOnly(client)) {
         return query(client, legacy, params);
     }
-    return query(client, await density(client, expanded, params), params);
+    try {
+        return await query(client, await density(client, expanded, params), params);
+    } catch (error) {
+        if (!hasNativeRelation || !missingNative(error)) { throw error; }
+        // A migration can replace the schema while a connection is still alive.
+        confirmedNative.delete(client);
+        if (await legacyOnly(client)) { return query(client, legacy, params); }
+        throw error;
+    }
 }
