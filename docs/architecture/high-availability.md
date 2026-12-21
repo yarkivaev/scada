@@ -110,3 +110,28 @@ starting locally when available. An interrupted stream closes downstream.
 The client must reconnect. The gateway forwards selected representation
 headers and Last-Event-ID. Configure additional trusted lowercase names
 via `requestHeaders` and `responseHeaders` only where necessary.
+
+### Replacing input journals
+
+For a planned replacement of a classifier's physical journals, stop the
+original writer, fence the old assignment, and verify the retained records
+independently. The verifier must compare ordered identifiers and content
+including replay and terminal anchors. It must also account for any suffix
+beyond the saved checkpoint before switching live publishers.
+
+The worker form of `orderedWrite` exposes
+`write.remapStreams(certificate, {owner, approvedDigest})`. Bind the
+authenticated assignment's epoch, targetId, revision, exact original
+checkpoint and a sources array into the certificate. For every source
+supply previous and candidate recovery rows plus count and digest of the
+verified overlap. A fully consumed source still needs its terminal event.
+Only a zero position may have no records. Offsets may be sparse.
+
+An independent approver must pin `streamRemapDigest(certificate)` after
+checking this evidence. Do not accept the approval digest from the same
+request as an untrusted certificate. Core validates the envelope and
+anchors. It does not read the journals or verify intermediate records.
+Only the approved physical mapping and the generation change (plus one).
+The original rules, seed, watermark, source IDs and open phase survive.
+The signed proposal goes through normal ownership and prefix confirmation.
+Resolve ambiguous results with the same certificate and receipt.
