@@ -16,6 +16,7 @@ function chartValues(config, server, servers, policy, ports) {
     const brokerEndpoints = Object.fromEntries(config.nodes.map(({ id, brokerEndpoint }) => { return [id, brokerEndpoint]; }));
     return {
         ...config,
+        memberResources: server.etcd?.resources ?? config.memberResources,
         historyBindings: ports.historyBindings(server.id),
         historyAmqpKey: controlSecretKey('AMQP_URL', server.id),
         historyMaintenance: config.historyEnabled !== false && ports.historyMaintenance(server.id),

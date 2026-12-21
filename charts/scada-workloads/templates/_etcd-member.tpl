@@ -1,4 +1,5 @@
 {{- define "scada.workloads.etcdMember" -}}
+{{- $tuning := .values.member.etcd | default dict -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -62,6 +63,18 @@ spec:
             - --peer-trusted-ca-file=/tls/ca.crt
             - --peer-cert-file=/tls/tls.crt
             - --peer-key-file=/tls/tls.key
+            {{- with $tuning.snapshotCount }}
+            - --snapshot-count={{ int . }}
+            {{- end }}
+          {{- if or $tuning.goMemoryLimitMiB $tuning.goMaxProcs }}
+          env:
+            {{- with $tuning.goMemoryLimitMiB }}
+            - {name: GOMEMLIMIT, value: {{ printf "%dMiB" (int .) | quote }}}
+            {{- end }}
+            {{- with $tuning.goMaxProcs }}
+            - {name: GOMAXPROCS, value: {{ int . | quote }}}
+            {{- end }}
+          {{- end }}
           ports:
             - {name: client, containerPort: 2379}
             - {name: peer, containerPort: 2380}
