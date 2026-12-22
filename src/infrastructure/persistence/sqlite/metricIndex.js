@@ -43,8 +43,11 @@ function initialize(db, source, policy) {
         CREATE TABLE IF NOT EXISTS metric_batches (
         id TEXT UNIQUE,first INTEGER PRIMARY KEY,last INTEGER UNIQUE,digest TEXT,body BLOB);`);
     db.prepare('INSERT OR IGNORE INTO metric_head VALUES (1,?,?,NULL,NULL)').run(source, policy);
-    const row = db.prepare('SELECT * FROM metric_head').get();
-    if (row.source !== source || row.policy !== policy) { throw new Error('Different metric index generation'); }
+}
+
+function verifyGeneration(db, source, policy) {
+    const row = db.prepare('SELECT * FROM metric_head WHERE id=1').get();
+    if (!row || row.source !== source || row.policy !== policy) { throw new Error('Different metric index generation'); }
 }
 
 function readBatch(row) {
@@ -122,8 +125,12 @@ function priorPoint(db, topic, time) {
 // Encoded input remains available for exact replay independently of the query policy.
 export default function metricIndex(db, { sourceId, incarnation, policy, owns }) {
     if (!['first', 'max'].includes(policy) || typeof owns !== 'function') { throw new Error('Missing metric scope'); }
-    initialize(db, JSON.stringify([sourceId, incarnation]), policy);
+    const source = JSON.stringify([sourceId, incarnation]);
+    if (!db.readonly) { initialize(db, source, policy); }
+    verifyGeneration(db, source, policy);
     function cursor() { return db.prepare('SELECT position FROM metric_head').get().position; }
+    const query = { cursor, before: priorPoint.bind(null, db), range: range.bind(null, db) };
+    if (db.readonly) { return query; }
     const apply = db.transaction(batch => {
         const receipt = telemetryReceipt(batch);
         if (batch.sourceId !== sourceId || batch.incarnation !== incarnation ||
@@ -135,5 +142,5 @@ export default function metricIndex(db, { sourceId, incarnation, policy, owns })
         persist(db, batch, receipt, policy);
         return receipt;
     });
-    return { apply: apply.immediate, cursor, ...delivery(db), before: priorPoint.bind(null, db), range: range.bind(null, db) };
+    return { ...query, apply: apply.immediate, ...delivery(db) };
 }
