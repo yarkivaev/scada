@@ -3,7 +3,7 @@ import operationJson from '../json/operationJson.js';
 import timelineOperator from '../timelineOperator.js';
 import operationWrites from './operationWrites.js';
 import httpOperations from '../../../messaging/ownership/httpOperations.js';
-import { jsonResponse, route, sendRouteError } from '@yarkivaev/simple-server';
+import { errorResponse, jsonResponse, route, sendRouteError } from '@yarkivaev/simple-server';
 
 import { operationRange } from './machineOperationList.js';
 
@@ -72,15 +72,23 @@ export default function operationRoute(basePath, plant, operatorOptions, decisio
                 jsonResponse({ items: [] }).send(res);
                 return;
             }
+            let port;
             try {
-                const port = edgePort(owners, params.machineId);
+                port = edgePort(owners, params.machineId);
                 const listed = port
                     ? await port.list(query)
                     : await listLocal(plant, params.machineId, query);
                 const items = Array.isArray(listed && listed.items) ? listed.items : [];
                 jsonResponse({ items }).send(res);
             } catch (err) {
-                sendRouteError(res, err);
+                // The upstream message may contain response bodies or request parameters.
+                if (port && err?.routeStatus === 503 && err.routeCode === 'SERVICE_UNAVAILABLE') {
+                    errorResponse(err.routeCode, 'Operation owner unavailable', 503).send(res);
+                } else if (port && err?.routeStatus === 502 && err.routeCode === 'BAD_GATEWAY') {
+                    errorResponse(err.routeCode, 'Operation owner request failed', 502).send(res);
+                } else {
+                    sendRouteError(res, err);
+                }
             }
         }),
         route('POST', `${basePath}/machines/:machineId/operations`, async (req, res, params) => {

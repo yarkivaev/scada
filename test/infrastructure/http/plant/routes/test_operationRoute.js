@@ -766,6 +766,47 @@ describe('operationRoute', function() {
         );
     });
 
+    it('keeps local storage errors on the normal error path', async function() {
+        const machineId = 'press9';
+        const { plant: p } = buildPlant(stateDataFake({}), machineId);
+        p.operations.listForMachine = async () => {
+            throw Object.assign(new Error('local read failed'), { routeStatus: 502, routeCode: 'BAD_GATEWAY' });
+        };
+        const res = mockRes();
+        await apiFor(p).handle(mockReq('', { method: 'GET', url: `/api/v1/machines/${machineId}/operations` }), res);
+        assert.strictEqual(res.statusCode, 500);
+        assert.strictEqual(JSON.parse(res.body).error.code, 'INTERNAL_ERROR');
+    });
+
+    for (const [status, code] of [[503, 'SERVICE_UNAVAILABLE'], [502, 'BAD_GATEWAY']]) {
+        it(`returns ${status} for an owner read failure without exposing the upstream error or reading locally`, async function() {
+            const machineId = 'press7';
+            const { plant: p } = buildPlant(stateDataFake({}), machineId);
+            let reads = 0;
+            p.operations.listForMachine = async () => {
+                reads += 1;
+                return [];
+            };
+            const owner = {
+                kind: 'edge',
+                baseUrl: 'http://edge.test/api/v1',
+                async fetch() {
+                    if (status === 503) { throw new Error('private upstream detail'); }
+                    return new Response('private upstream detail', { status: 500 });
+                }
+            };
+            const api = plantApi('/api/v1', p, {
+                owners: { resolve() { return owner; } },
+                clock: virtualClock(() => { return new Date(); })
+            });
+            const res = mockRes();
+            await api.handle(mockReq('', { method: 'GET', url: `/api/v1/machines/${machineId}/operations` }), res);
+            const result = JSON.parse(res.body);
+            assert.deepStrictEqual([res.statusCode, result.error?.code, reads], [status, code, 0]);
+            assert.ok(!res.body.includes('private upstream detail'));
+        });
+    }
+
     it('proxies GET operations to owning edge', async function() {
         const machineId = `m${Math.floor(Math.random() * 9000 + 1000)}`;
         const key = `bath:${machineId}:ξ-${Math.floor(Math.random() * 90 + 10)}`;
