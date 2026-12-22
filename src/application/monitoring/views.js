@@ -1,3 +1,4 @@
+import { matrix } from './matrix.js';
 import { transportPanels } from './transport.js';
 import { select, signals } from './queries.js';
 
@@ -90,8 +91,13 @@ function resources(profile, data) {
 export function dashboards(profile) {
     const data = signals(profile);
     const names = { overview: 'Обзор', paths: 'Машины и терминалы', resources: 'Ресурсы и резерв' };
+    const home = dashboard(profile, names, 'overview', overview(profile, data));
+    if (profile.stages.length) {
+        for (const item of home.panels.slice(4)) { item.gridPos.y += 9; }
+        home.panels.splice(4, 0, matrix(profile, 10));
+    }
     return [
-        dashboard(profile, names, 'overview', overview(profile, data)),
+        home,
         dashboard(profile, names, 'paths', paths(profile, data)),
         dashboard(profile, names, 'resources', resources(profile, data))
     ];

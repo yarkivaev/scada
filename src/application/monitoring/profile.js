@@ -1,3 +1,4 @@
+import { inventory } from './stages.js';
 import { dashboards } from './views.js';
 import { rules } from './rules.js';
 
@@ -28,6 +29,7 @@ export function monitoring(input) {
         throw new TypeError('Expected a local Grafana path');
     }
     const profile = {
+        stages: inventory(input.stages ?? []),
         basePath, site: identifier(input.site ?? input.id),
         routes: roster(input.routes ?? []), domains: roster(input.domains ?? []),
         edgeIds: roster(input.edgeIds ?? input.nodes),
@@ -39,6 +41,9 @@ export function monitoring(input) {
     };
     if (!profile.nodes.length || profile.id.length > 20) {
         throw new RangeError('Expected nodes and a short installation identifier');
+    }
+    if (profile.stages.some(entry => { return !profile.machines.includes(entry.machine); })) {
+        throw new Error('Missing stage machine in inventory');
     }
     return { dashboards: dashboards(profile), rules: rules(profile) };
 }

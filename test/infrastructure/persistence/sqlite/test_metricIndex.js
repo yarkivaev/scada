@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import metricIndex from '../../../../src/infrastructure/persistence/sqlite/metricIndex.js';
@@ -37,6 +40,25 @@ describe('Atomic metric index', () => {
         assert.equal(reopened.cursor(), 7);
         assert.deepEqual([...reopened.readRange(0, 7)], [first, second]);
         assert.throws(() => { Array.from(reopened.readRange(1, 7)); }, /boundary/u);
+    });
+    it('queries a sealed generation without schema writes or delivery rights', async () => {
+        index.apply(first);
+        const dir = mkdtempSync(join(tmpdir(), 'sealed-'));
+        try {
+            const path = join(dir, 'sealed.db');
+            await db.backup(path);
+            const file = new Database(path, { readonly: true, fileMustExist: true });
+            try {
+                const archive = metricIndex(file, options);
+                assert.deepEqual(Object.keys(archive).sort(), ['before', 'cursor', 'range']);
+                assert.equal(archive.cursor(), 0);
+                assert.equal(archive.before('in', Infinity).valueBits, first.records[0].valueBits);
+                assert.equal([...archive.range('in', 0, 1700000000000012)].length, 1);
+                for (const override of [{ sourceId: 'other' }, { incarnation: 'b' }, { policy: 'max' }]) {
+                    assert.throws(() => { metricIndex(file, { ...options, ...override }); }, /generation/u);
+                }
+            } finally { file.close(); }
+        } finally { rmSync(dir, { recursive: true }); }
     });
     it('rolls back blocks when the receipt fails', () => {
         db.exec("CREATE TRIGGER fail BEFORE INSERT ON metric_batches BEGIN SELECT RAISE(ABORT, 'fixture'); END");

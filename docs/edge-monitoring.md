@@ -19,3 +19,23 @@ The rules object is a Prometheus rule file. Keep it out of active rule directori
 The control collector accepts a read-only request function for the maintenance status and metrics endpoints, a per-cluster Map for successful timestamps, and a Raft lag limit. Keep maintenance credentials outside the collector. The observed healthy count is not proof of successful writes.
 
 Opt into domains only when journal targets have been commissioned. Select routes and site for assigned replication paths only. An idle transport need not have a receipt. Missing series are unknown. The pending packet size in JSON is not a storage estimate. A queue may contain retained history. Never compare offsets across generations. The disk estimate assumes a 10% reserve and a positive net consumption over the last hour. Validate the recovery horizon in seconds for each installation.
+
+## Functional observations
+
+Set COLLECTOR_MONITORING=true only for collectors whose health listener is restricted to trusted scrapers. GET /metrics returns the task read and delivery timestamps already present in the collector runtime and aggregate spool gauges. The endpoint does not refresh the timestamps. Read and lastAccept currently share one source event. Neither proves a remote write. Do not expose the existing health listener outside the monitoring boundary.
+
+Use the same stage inventory for rules and for the application. Pass stages into monitoring together with the machines list. A sample is a full snapshot, including an observedMs from the actual observation and successMs from the last verified outcome. Do not use the HTTP request time as the observation.
+
+```js
+import { stageObservations } from '@yarkivaev/scada/monitoring';
+const stages = [
+    { machine: 'press', stage: 'read', budgetSeconds: 30 },
+    { machine: 'press', stage: 'input', mode: 'pending', budgetSeconds: 15 }
+];
+const samples = stageObservations(stages);
+samples.observe('press', 'read', { observedMs: 4000, successMs: 3000 });
+samples.observe('press', 'input', { observedMs: 4000, pending: 1, oldestMs: 1500 });
+const prometheusText = samples.render();
+```
+
+Use periodic mode only for an expected recurring success. For input, pending counts operations without a verified outcome. Zero pending needs explicit evidence. Retain integrity faults at the source until reconciled. An empty registry or missing age is not a successful operation. Scope each series to one active producer per stage. Keep standby and replay observations separate.

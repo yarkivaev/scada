@@ -1,3 +1,4 @@
+import { stageRules } from './stageRules.js';
 import { transport } from './transport.js';
 import { missing, signals } from './queries.js';
 
@@ -57,7 +58,7 @@ function routes(profile) {
 
 export function rules(profile) {
     const data = signals(profile);
-    const checks = [...equipment(profile, data), ...control(profile, data), ...terminals(profile, data), ...routes(profile)];
+    const checks = [...equipment(profile, data), ...control(profile, data), ...terminals(profile, data), ...routes(profile), ...stageRules(profile)];
     return { groups: [{ name: `edge-${profile.id}`, interval: '15s', rules: checks.map(check => {
         return { ...check, labels: { ...check.labels, installation: profile.id, delivery: 'shadow' } };
     }) }] };
