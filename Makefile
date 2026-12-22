@@ -5,6 +5,7 @@ test-fast:
 	npm run lint
 	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
 		test/domain/timeline/test_taggedCycleWindows.js \
+		test/infrastructure/persistence/sqlite/test_metricBlock.js \
 		test/infrastructure/persistence/clickhouse/test_metricsQuery.js \
 		test/infrastructure/persistence/clickhouse/test_gapMetricsQuery.js \
 		'test/application/segmentState/test*.js' \
@@ -37,7 +38,7 @@ test-fast:
 		test/infrastructure/streams/test_amqpSink.js \
 		test/infrastructure/streams/testBrokerDeadlines.js \
 		test/infrastructure/deploy/test_segmentPublish.js \
-		test/infrastructure/sync/test_operationAmqp.js \
+		test/infrastructure/sync/test_operationAmqp.js test/infrastructure/sync/test_telemetryBatch.js \
 		test/infrastructure/sync/test_operationPacket.js test/infrastructure/sync/test_operationTransaction.js \
 		test/infrastructure/streams/test_amqpSource.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'

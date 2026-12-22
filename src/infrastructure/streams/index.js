@@ -23,3 +23,6 @@ export { jsonDigest } from '../replication/canonicalJSON.js';
 export { operationPacket, operationReceipt, relayOperation, operationAcceptance } from '../sync/operationPacket.js';
 export { pgOperationAcceptance, operationJournalDDL } from '../persistence/pg/operationAcceptance.js';
 export { default as rabbitStreamReplay } from './rabbitStreamReplay.js';
+export { telemetryBatch, telemetryReceipt } from '../sync/telemetryBatch.js';
+export { default as metricIndex } from '../persistence/sqlite/metricIndex.js';
+export { default as metricSeries } from '../persistence/sqlite/metricSeries.js';
