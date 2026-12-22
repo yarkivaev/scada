@@ -1,3 +1,4 @@
+import { collectorMetrics } from '../monitoring/collector.js';
 import { createServer } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 
@@ -12,8 +13,19 @@ function hanging(tasks, now, staleMs) {
         return task.state === 'running' && task.adapter === 'modbus' && now - accepted(task, now) > staleMs;
     });
 }
+function expose(runtime, result) {
+    let text;
+    try { text = collectorMetrics(runtime.status()); }
+    catch { result.writeHead(503).end(); return; }
+    result.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
+    result.end(text);
+}
 function response(runtime, histogram, request, result, options) {
     const { handle, now, staleMs } = options;
+    if (options.metrics && request.url === '/metrics' && request.method === 'GET') {
+        expose(runtime, result);
+        return;
+    }
     if (handle?.(request, result)) { return; }
     if (!['/live', '/ready', '/status'].includes(request.url)) { result.writeHead(404).end(); return; }
     const state = runtime.status();
@@ -26,11 +38,11 @@ function response(runtime, histogram, request, result, options) {
     result.end(JSON.stringify(body));
 }
 /** Read-only health surface. A blocked event loop cannot answer an external probe. */
-export default async function runtimeHealth(runtime, { port, host = '127.0.0.1', handle = null, now = Date.now, staleMs = 30000 }) {
+export default async function runtimeHealth(runtime, { port, host = '127.0.0.1', handle = null, metrics = false, now = Date.now, staleMs = 30000 }) {
     if (!Number.isInteger(port) || port < 0 || port > 65535) { throw new TypeError('Invalid health port'); }
     if (!Number.isSafeInteger(staleMs) || staleMs < 1) { throw new TypeError('Invalid live stale timeout'); }
     const histogram = monitorEventLoopDelay({ resolution: 20 });
-    const server = createServer((request, result) => { response(runtime, histogram, request, result, { handle, now, staleMs }); });
+    const server = createServer((request, result) => { response(runtime, histogram, request, result, { handle, now, staleMs, metrics }); });
     server.requestTimeout = 2000;
     server.headersTimeout = 2000;
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });

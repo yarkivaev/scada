@@ -106,6 +106,7 @@ export default async function runCollector({ registry, env = process.env, argv =
         if (env.COLLECTOR_HEALTH_PORT) {
             Object.assign(state, { health: runtimeHealth(healthView(runtime, state, owned.deliveryQueue), {
                 port: Number(env.COLLECTOR_HEALTH_PORT), host,
+                metrics: env.COLLECTOR_MONITORING === 'true',
                 handle: env.STATE_HTTP_TOKEN ? spoolSurface(owned.deliveryQueue, env.STATE_HTTP_TOKEN, services.spoolMachine) : null,
                 staleMs: Number(env.COLLECTOR_LIVE_STALE_MS ?? 30000) }) });
             await state.health;
