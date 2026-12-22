@@ -56,9 +56,24 @@ function routes(profile) {
     ];
 }
 
+function journalChecks(profile) {
+    return profile.journalInstances.flatMap(instance => {
+        return profile.domains.map(domain => {
+            const selector = `{domain="${domain}",instance="${instance}"}`;
+            const ready = `scada_edge_journal_ready${selector}`;
+            const age = `time() - scada_edge_journal_observation_timestamp_seconds${selector}`;
+            const fresh = `(${ready} == 1) and (${age} >= 0) and (${age} <= ${profile.freshness})`;
+            const check = notice('EdgeJournalObservationMissing', `absent(${fresh})`, '30s',
+                `${instance} · ${domain} · Нет свежего снимка журнала. Проверьте доступ и контрольную точку.`);
+            check.labels.object = `${instance}/${domain}`;
+            return check;
+        });
+    });
+}
+
 export function rules(profile) {
     const data = signals(profile);
-    const checks = [...equipment(profile, data), ...control(profile, data), ...terminals(profile, data), ...routes(profile), ...stageRules(profile)];
+    const checks = [...equipment(profile, data), ...control(profile, data), ...terminals(profile, data), ...routes(profile), ...stageRules(profile), ...journalChecks(profile)];
     return { groups: [{ name: `edge-${profile.id}`, interval: '15s', rules: checks.map(check => {
         return { ...check, labels: { ...check.labels, installation: profile.id, delivery: 'shadow' } };
     }) }] };

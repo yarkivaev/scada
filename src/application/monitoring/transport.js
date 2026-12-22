@@ -5,9 +5,10 @@ export function transport(profile) {
         return select(`scada_replication_${metric}`, 'route', profile.routes)
             .replace('}', `,site="${profile.site}"}`);
     }
+    const instances = profile.journalInstances.length ? profile.journalInstances : profile.nodes;
     function journal(metric) {
         return select(`scada_edge_journal_${metric}`, 'domain', profile.domains)
-            .replace('}', `,instance=~"${profile.nodes.map(name => { return name.replaceAll('.', '[.]'); }).join('|')}"}`);
+            .replace('}', `,instance=~"${instances.map(name => { return name.replaceAll('.', '[.]'); }).join('|')}"}`);
     }
     const active = `(${replication('assigned')} == 1)`;
     const observed = `(time() - ${replication('observed_timestamp_seconds')} <= ${profile.freshness})`;
@@ -27,7 +28,12 @@ export function transportPanels(profile) {
             ['Доступно сверх резерва', replication('buffer_available_bytes'), 'bytes', label, true]);
     }
     if (profile.domains.length) {
-        panels.push(['Журнал · ожидает выгрузки', journal('pending'), 'short', copy, true],
+        panels.push(['Журнал · доступность снимка', journal('ready'), 'short', copy, true],
+            ['Возраст последнего успешного снимка', `time() - ${journal('observation_timestamp_seconds')}`, 's', copy, true],
+            ['Ошибки чтения контрольной точки за 5 минут', `increase(${journal('errors_total')}[5m])`, 'short', copy, true],
+            ['Номер локальной выгрузки', journal('revision'), 'short', copy, true],
+            ['Подтверждённая выгрузка', journal('confirmed_revision'), 'short', copy, true],
+            ['Журнал · ожидает выгрузки', journal('pending'), 'short', copy, true],
             ['Позиция потока · по репликам', journal('stream_offset'), 'short', copy, true]);
     }
     return panels;

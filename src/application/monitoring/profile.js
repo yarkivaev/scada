@@ -29,6 +29,7 @@ export function monitoring(input) {
         throw new TypeError('Expected a local Grafana path');
     }
     const profile = {
+        journalInstances: roster(input.journalInstances ?? []),
         stages: inventory(input.stages ?? []),
         basePath, site: identifier(input.site ?? input.id),
         routes: roster(input.routes ?? []), domains: roster(input.domains ?? []),
@@ -44,6 +45,9 @@ export function monitoring(input) {
     }
     if (profile.stages.some(entry => { return !profile.machines.includes(entry.machine); })) {
         throw new Error('Missing stage machine in inventory');
+    }
+    if (profile.journalInstances.some(id => { return !profile.nodes.includes(id); })) {
+        throw new Error('Unknown journal instance');
     }
     return { dashboards: dashboards(profile), rules: rules(profile) };
 }
