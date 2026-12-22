@@ -52,3 +52,9 @@ Only listed voters count, once each. Loss of observation can prevent quorum conf
 writes work. Disk checks cover the root mount only. A terminal requires a stale application report
 and full loss from both named observers. Missing observers require independent monitoring.
 Inspect the profile's shadow rules for missing series. Last state retention cannot detect loss of Grafana.
+
+The file templates use the Grafana root label map to preserve the object identity through provisioning.
+Enable journal freshness checks only by listing both `journalInstances` and `domains`.
+Each listed instance must report each named domain. A failed checkpoint read, missing series, future
+timestamp or expired snapshot results in a shadow warning. Keep an intentionally closed export out
+of the receipt checks. A journal revision can be a local export counter, not a document version.

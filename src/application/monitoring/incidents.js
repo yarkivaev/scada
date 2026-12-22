@@ -60,7 +60,7 @@ export function grafanaIncidents(profile, { observers, live = false, origin = ''
     const { id, datasource, basePath = '' } = profile;
     const url = `${origin}${basePath}/d/${id}-overview`;
     const rules = criteria(profile, observers).map(([incident, title, key, wait, keepFiringFor, expr, text]) => {
-        const object = key === 'control' ? 'control' : `{{ $labels.${key} }}`;
+        const object = key === 'control' ? 'control' : `{{ .Labels.${key} }}`;
         return {
             uid: `${id}-p1-${incident}`, title, condition: 'C', noDataState: 'KeepLast', execErrState: 'KeepLast',
             for: wait, keepFiringFor, isPaused: live !== true, data: queries(datasource, expr),
