@@ -43,25 +43,46 @@ describe('Loki bounded reads', function () {
             assert.deepEqual([...new Set(starts)], ['100000000']);
         } finally { await server.stop(); await source.stop(); }
     });
-    it('queries behind ingestion visibility so an initially invisible log is not skipped', async function () {
+    async function visibilityFixture(ticks) {
         const received = [];
-        const timestamp = Date.now() + 30;
-        const visibleAt = timestamp + 80;
+        const windows = [];
+        const timestamp = 1030000000n;
+        let now = 1000;
+        const visibleAt = 1110;
         const server = await serverFor((request, response) => {
             const params = new URL(request.url, 'http://localhost').searchParams;
-            const start = Number(params.get('start')) / 1000000;
-            const end = Number(params.get('end')) / 1000000;
-            const visible = Date.now() >= visibleAt && timestamp >= start && timestamp <= end;
+            const start = BigInt(params.get('start'));
+            const end = BigInt(params.get('end'));
+            const visible = now >= visibleAt;
+            windows.push({ start, end, visible });
+            now = ticks[windows.length - 1] ?? now;
+            // Loki includes the lower bound and excludes the upper bound.
+            const rows = visible && timestamp >= start && timestamp < end ? [[String(timestamp), 'late visibility']] : [];
             response.end(JSON.stringify({ status: 'success', data: { resultType: 'streams',
-                result: visible ? [{ values: [[String(timestamp * 1000000), 'late visibility']] }] : [] } }));
+                result: rows.length ? [{ values: rows }] : [] } }));
         });
         const source = lokiSource(server.url, '{}', 0.02, { accept(record) { received.push(record); } },
-            { millis() { return Date.now(); } }, { queryLagMs: 100 });
+            { millis() { return now; } }, { queryLagMs: 100 });
         try {
             await source.start();
-            await new Promise((resolve) => { setTimeout(resolve, 350); });
-            assert.equal(received.length, 1);
-        } finally { await server.stop(); await source.stop(); }
+            // The serial poller starts the next query only after accepting the previous response.
+            await until(() => { return windows.length >= ticks.length + 1; });
+            return { received, windows, timestamp };
+        } finally { await source.stop(); await server.stop(); }
+    }
+
+    it('queries behind ingestion visibility so an initially invisible log is not skipped', async function () {
+        const {received, windows, timestamp} = await visibilityFixture([1080, 1100, 1140, 1160]);
+        assert.equal(windows[0].visible, false);
+        assert(windows.some(({start, end, visible}) => { return visible && start < timestamp && timestamp < end; }));
+        assert.deepEqual(received, [{ ts: 1030, line: 'late visibility' }]);
+    });
+
+    it('accepts a log on a shared window boundary exactly once', async function () {
+        const {received, windows, timestamp} = await visibilityFixture([1130, 1150, 1170, 1190]);
+        assert(windows.some(({end}) => { return end === timestamp; }));
+        assert(windows.some(({start}) => { return start === timestamp; }));
+        assert.deepEqual(received, [{ ts: 1030, line: 'late visibility' }]);
     });
     it('rejects oversized response bodies before delivery', async function () {
         const accepted = [];

@@ -1,4 +1,10 @@
 node_modules/
 coverage/
+__pycache__/
 
 .github/workflows/.claude/
+
+# Scala Supervisor build outputs
+stream-processing/**/target/
+stream-processing/dependencies/
+stream-processing/.stream-worker.*

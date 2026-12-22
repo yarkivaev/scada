@@ -1,5 +1,5 @@
 import assert from 'assert';
-import segmentCodec from '../../../../src/infrastructure/ingest/codecs/segmentCodec.js';
+import segmentCodec, { decodeSegment } from '../../../../src/infrastructure/ingest/codecs/segmentCodec.js';
 import { segmentDispatch } from '../../../../src/infrastructure/ingest/pipelines/segmentPipeline.js';
 
 function fakeCloser() {
@@ -7,6 +7,65 @@ function fakeCloser() {
 }
 
 describe('segmentCodec', function() {
+    it('keeps a processor receipt distinct from an HTTP write fence and a replica receipt', function() {
+        const processorOutput = {outputId:'phase-17',generation:3};
+        const body = {type:'segment',machine:'line-1',name:'on',start:1000,end:2000,duration:1};
+        const decode = (value) => { return decodeSegment({payload:JSON.stringify(value)}); };
+        const result = decode({...body,processorOutput});
+        assert.deepEqual(result.processorOutput,processorOutput);
+        assert.deepEqual(result.body,body);
+        assert.throws(() => { return decode({...body,processorOutput,committedOutputId:'replica'}); }, /processor output/u);
+        assert.throws(() => { return decode({...body,processorOutput:{...processorOutput,generation:0}}); }, /valid generation/u);
+    });
+
+    it('admits bounded contiguous replay batches and rejects a gap inside a batch', function() {
+        const first = 1700000000000;
+        const pieces = Array.from({ length: 65 }, (_piece, index) => {
+            const start = first + index * 1000;
+            const duration = index < 64 ? 1 : 0;
+            return { name: index % 2 === 0 ? 'on' : 'off', start, end: start + duration * 1000, duration };
+        });
+        const payload = { type: 'phase-transition', machine: 'line-1', pieces };
+        assert.strictEqual(decodeSegment({ payload: JSON.stringify(payload) }).pieces.length, 65);
+        pieces[16].end -= 1;
+        assert.throws(() => { return decodeSegment({ payload: JSON.stringify(payload) }); }, /close adjacent phases/u);
+    });
+
+    it('accepts a bounded correction from the processor and rejects overlapping or unfenced changes', function() {
+        const head = { name:'active', start:1000, end:2000, duration:1 };
+        const tail = { name:'idle', start:2000, end:2000, duration:0 };
+        const body = { type:'phase-correction', machine:'line-1', expected:[tail], pieces:[head,tail] };
+        const decode = value => { return decodeSegment({payload:JSON.stringify(value)}); };
+        const processorOutput = {outputId:'correction-18'};
+        assert.deepEqual(decode({...body,processorOutput}).expected.map(row => { return row.name; }), ['idle']);
+        assert.throws(() => { return decode(body); }, /processor output/u);
+        assert.throws(() => { return decode({...body,pieces:[{...head,end:3000,duration:2},tail],processorOutput}); }, /overlap/u);
+    });
+
+    it('admits closed phase coverage in a replica delivery and keeps legacy deliveries readable', function() {
+        const machine = 'line-1';
+        const startTime = new Date(2000).toISOString();
+        const row = {machine,kind:'phase',name:'running',start_time:startTime,
+            end_time:new Date(5000).toISOString(),duration:3,updated_at:startTime};
+        const change = {origin:'01234567-89ab-cdef-0123-456789abcdef',position:'23',kind:'phase',startTime,row};
+        const receipt = {machine,committedOutputId:'closed-23'};
+        const decode = body => { return decodeSegment({payload:JSON.stringify({...receipt,...body})}); };
+        const segment = {type:'segment',timelineChange:change};
+        const correction = {type:'timeline-correction',timelineChanges:[change]};
+        assert.equal(decode(segment).phaseCoverage,undefined);
+        assert.deepEqual(decode({...segment,phaseCoverage:[[2000,5000]]}).phaseCoverage,[[2000,5000]]);
+        assert.deepEqual(decode({...correction,phaseCoverage:[[1000,5000],[6000,7000]]}).phaseCoverage,[[1000,5000],[6000,7000]]);
+        assert.throws(() => { return decode({...segment,phaseCoverage:[[1000,5000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({...correction,phaseCoverage:[[1000,3000],[3000,6000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({...correction,phaseCoverage:[[1000,3000]]}); }, /coverage/u);
+        const open = {...change,row:{...row,duration:0}};
+        assert.throws(() => { return decode({...segment,timelineChange:open,phaseCoverage:[[2000,5000]]}); }, /coverage/u);
+        const deleted = {...change,row:null};
+        assert.throws(() => { return decode({...correction,timelineChanges:[deleted],phaseCoverage:[[2001,5000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({...segment,type:'segment-delete',timelineChange:deleted,phaseCoverage:[[2000,5000]]}); }, /coverage/u);
+        assert.throws(() => { return decode({type:'segment',name:'running',start:2000,end:5000,duration:3,phaseCoverage:[[2000,5000]]}); }, /coverage/u);
+    });
+
     it('transforms valid segment payload to record', async function() {
         const received = [];
         const collector = { accept: (record) => { return received.push(record); } };
@@ -45,7 +104,7 @@ describe('segmentCodec', function() {
                 start: '2026-09-30T13:29:00.000Z',
                 end: '2026-09-30T13:35:00.000Z',
                 duration: 360,
-                tags: ['lining_inspection']
+                tags: ['maintenance_check']
             })
         });
         assert.strictEqual(written[0] && written[0].type, 'segment', 'typeless segment body was not stored');
@@ -147,7 +206,7 @@ describe('segmentCodec', function() {
             start: 1700000000000,
             end: 1700003600000,
             duration: 3600,
-            tags: ['charge_loading'],
+            tags: ['needs_review'],
             properties
         });
         await codec.accept({ destination: '/exchange/scada.segments', payload });
@@ -164,7 +223,7 @@ describe('segmentCodec', function() {
             start: 1700000000000,
             end: 1700003600000,
             duration: 3600,
-            options: ['charge_loading', 'lining_inspection']
+            options: ['needs_review', 'maintenance_check']
         });
         await codec.accept({ destination: '/exchange/scada.segments', payload });
         assert.strictEqual(received[0].resolved, false, 'should set resolved to false when options present');
@@ -236,7 +295,7 @@ describe('segmentCodec', function() {
         const received = [];
         const collector = { accept: (record) => { return received.push(record); } };
         const codec = segmentCodec(collector);
-        const kind = `ladle_${Math.random().toString(36).slice(2, 8)}`;
+        const kind = `axis_${Math.random().toString(36).slice(2, 8)}`;
         const payload = JSON.stringify({
             machine: `m${Math.floor(Math.random() * 9000 + 1000)}`,
             name: '1',

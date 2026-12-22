@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Install a SHA-256-pinned application archive in an init container."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+STATE_DIR = ".scada-install"
+
+
+class BundleRedirect(HTTPRedirectHandler):
+    def __init__(self, token_header):
+        self.token_header = token_header
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(request, fp, code, msg, headers, newurl)
+        source = urlsplit(request.full_url)
+        target = urlsplit(newurl)
+        validate_url(target, require_tls=source.scheme == "https")
+        if redirected and (target.scheme, target.netloc) != (source.scheme, source.netloc):
+            redirected.remove_header(self.token_header.capitalize())
+        return redirected
+
+
+def validate_url(url, require_tls):
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+        raise ValueError("bundle URL must be HTTP(S) without embedded credentials")
+    if require_tls and url.scheme != "https":
+        raise ValueError("bundle credentials and HTTPS redirects require HTTPS")
+
+
+def download(url, digest, archive):
+    token = os.environ.get("SCADA_APP_BUNDLE_TOKEN")
+    header = os.environ.get("SCADA_APP_BUNDLE_TOKEN_HEADER", "Authorization")
+    validate_url(urlsplit(url), require_tls=bool(token))
+    if not re.fullmatch(r"[A-Za-z0-9-]+", header):
+        raise ValueError("invalid bundle token header name")
+    headers = {}
+    if token:
+        headers[header] = f"Bearer {token}" if header.lower() == "authorization" else token
+    opener = build_opener(BundleRedirect(header))
+    with opener.open(Request(url, headers=headers), timeout=60) as source:
+        with archive.open("wb") as target:
+            shutil.copyfileobj(source, target)
+    with archive.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+            raise ValueError("application bundle SHA-256 digest mismatch")
+
+
+def unpack(archive, destination):
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle:
+            relative = PurePosixPath(member.name)
+            if relative == PurePosixPath(".") and member.isdir():
+                continue
+            if (relative.is_absolute() or ".." in relative.parts or not relative.parts
+                    or relative.parts[0] == STATE_DIR):
+                raise ValueError(f"unsafe path in application bundle: {member.name!r}")
+            target = destination / relative
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.extractfile(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                target.chmod(0o755 if member.mode & 0o111 else 0o644)
+            else:
+                raise ValueError(f"unsupported archive member: {member.name!r}")
+
+
+def install(url, digest, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    state = destination / STATE_DIR
+    state.mkdir(exist_ok=True)
+    with (state / "lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        installed = state / "installed"
+        if installed.exists():
+            if installed.read_text() != digest:
+                raise ValueError("destination already contains a different application bundle")
+            return
+
+        pending = state / "pending"
+        existing = {child.name for child in destination.iterdir()} - {STATE_DIR}
+        if pending.exists() and pending.read_text() != digest:
+            raise ValueError("destination has an interrupted install for a different digest")
+        if existing and not pending.exists():
+            raise ValueError("application bundle destination must be empty")
+        for abandoned in state.glob("stage-*"):
+            shutil.rmtree(abandoned)
+
+        with tempfile.TemporaryDirectory(prefix="stage-", dir=state) as directory:
+            work = Path(directory)
+            archive = work / "bundle.tar.gz"
+            staged = work / "payload"
+            staged.mkdir()
+            download(url, digest, archive)
+            unpack(archive, staged)
+            children = list(staged.iterdir())
+            if not children or existing - {child.name for child in children}:
+                raise ValueError("application bundle cannot populate the destination")
+            if not pending.exists():
+                receipt = work / "receipt"
+                receipt.write_text(digest)
+                receipt.replace(pending)
+
+            # The application starts after this init container completes. If the
+            # process exits halfway through, the same digest can replace its files.
+            for source in children:
+                target = destination / source.name
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                source.replace(target)
+            pending.replace(installed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url")
+    parser.add_argument("sha256")
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", args.sha256):
+        parser.error("sha256 must be a 64-digit hexadecimal digest")
+    try:
+        install(args.url, args.sha256.lower(), args.destination)
+    except HTTPError as error:
+        sys.exit(f"scada-install-app: bundle download returned HTTP {error.code}")
+    except (OSError, URLError, ValueError, EOFError, tarfile.TarError) as error:
+        sys.exit(f"scada-install-app: {error}")
+
+
+if __name__ == "__main__":
+    main()

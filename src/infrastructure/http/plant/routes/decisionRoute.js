@@ -26,9 +26,24 @@ function edgePort(owners, machineId) {
  * @example
  *   decisionRoute('/api/v1', userDecisionsFromPg(pool), owners);
  */
+async function byId(catalog, owners, machine, id) {
+    const owner = owners?.resolve(machine);
+    if (owner?.kind !== 'edge') { return (await catalog.listByIdentity(machine, id)).map(decisionJson); }
+    const url = `${owner.baseUrl.replace(/\/$/u, '')}/machines/${encodeURIComponent(machine)}/segments/${id}/decisions`;
+    const response = await (owner.fetch ?? fetch)(url, { signal: AbortSignal.timeout(5000),
+        headers: owner.token ? { Authorization: `Bearer ${owner.token}` } : {} });
+    if (!response.ok) { throw new Error('Decision history unavailable'); }
+    return (await response.json()).items;
+}
+
 export default function decisionRoute(basePath, catalog, owners) {
     return [
         route('GET', `${basePath}/machines/:machineId/segments/:start/decisions`, async (req, res, params) => {
+            if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(params.start) && catalog.listByIdentity) {
+                const items = await byId(catalog, owners, decodeURIComponent(params.machineId), params.start);
+                jsonResponse({items}).send(res);
+                return;
+            }
             const start = new Date(decodeURIComponent(params.start));
             if (Number.isNaN(start.getTime())) {
                 errorResponse('BAD_REQUEST', `Invalid segment start '${params.start}'`, 400).send(res);

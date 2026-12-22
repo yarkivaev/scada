@@ -57,7 +57,7 @@ function placed(order, first, second) {
  * @param {number} second - second register in the window
  * @returns {number} decoded float
  */
-function floatOf(order, first, second) {
+export function modbusFloat(order, first, second) {
     const pair = placed(order, first, second);
     const buffer = new ArrayBuffer(4);
     const view = new DataView(buffer);
@@ -86,5 +86,5 @@ export function decodePoint(point, origin, registers) {
     if (parsed.order === orders.uint16) {
         return registers[index];
     }
-    return floatOf(parsed.order, registers[index], registers[index + 1]);
+    return modbusFloat(parsed.order, registers[index], registers[index + 1]);
 }

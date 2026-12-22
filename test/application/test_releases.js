@@ -1,5 +1,6 @@
 import assert from 'node:assert';
 import releases from '../../src/application/deploy/releases.js';
+import { deploymentContext } from '../../src/application/deploy/deploymentPlan.js';
 
 function token() {
     return `t${Math.random().toString(36).slice(2, 7)}\u00e9`;
@@ -10,6 +11,54 @@ function image() {
 }
 
 describe('releases', function() {
+    it('applies profile overrides to only the declaring server', function() {
+        const document = {
+            profiles: {
+                base: {
+                    command: ['original'],
+                    env: [{ name: 'MODE', value: 'base' }],
+                    apps: {
+                        scada: { image: 'example.invalid/site:1', secret: 'site-db' },
+                        panel: { image: 'example.invalid/panel:1' }
+                    },
+                    modules: { state_store: { enabled: true } }
+                },
+                archive: { extends: 'base' }
+            },
+            servers: [
+                { id: 'other', profile: { id: 'archive', variables: { cluster: 'other' } } },
+                {
+                    id: 'cell',
+                    modules: { state_store: { chart: { storage: '5Gi' } } },
+                    profile: {
+                        id: 'archive',
+                        variables: { cluster: 'selected' },
+                        command: ['custom'],
+                        env: [{ name: 'LOCAL', value: 'yes' }],
+                        apps: { scada: { image: 'example.invalid/site:2' }, panel: null },
+                        modules: { state_store: { chart: { storageClass: 'fast' } } },
+                        target: { namespace: 'archive-node' }
+                    }
+                }
+            ]
+        };
+        const context = deploymentContext(document, 'selected');
+        assert.strictEqual(context.server.id, 'cell');
+        assert.deepStrictEqual(context.profile.apps, { scada: { image: 'example.invalid/site:2', secret: 'site-db' } });
+        assert.deepStrictEqual(context.target, { namespace: 'archive-node' });
+        const cut = releases(document, 'selected');
+        assert.deepStrictEqual(cut.apps, []);
+        assert.strictEqual(cut.scada.image, 'example.invalid/site:2');
+        assert.deepStrictEqual(cut.scada.command, ['custom']);
+        assert.deepStrictEqual(cut.scada.env, [{ name: 'LOCAL', value: 'yes' }]);
+        assert.strictEqual(cut.scada.postgres.secret, 'site-db');
+        assert.strictEqual(cut.scada.postgres.storageClass, 'fast');
+        assert.strictEqual(cut.scada.postgres.storage, '5Gi');
+        const other = releases(document, 'other');
+        assert.strictEqual(other.scada.image, 'example.invalid/site:1');
+        assert.strictEqual(other.apps[0].name, 'panel');
+    });
+
     it('projects a collector-only profile and its broker settings', function() {
         const target = { namespace: 'meters', prefix: 'cell' };
         const service = { type: 'NodePort' };

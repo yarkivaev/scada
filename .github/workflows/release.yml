@@ -3,12 +3,227 @@ name: Release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
-  release:
-    uses: yarkivaev/npm-workflows/.github/workflows/release.yml@main
-    permissions:
-      contents: write
-      id-token: write
+  check-version:
+    if: github.ref == 'refs/heads/main'
+    uses: yarkivaev/npm-workflows/.github/workflows/check-version.yml@main
+
+  lint:
+    if: github.ref == 'refs/heads/main'
+    uses: yarkivaev/npm-workflows/.github/workflows/lint.yml@main
     with:
       node-version: '22'
+
+  test:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/node-tests.yml
+
+  control:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/control.yml
+
+  kiosk-assets:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s test/kiosk -p 'test_*.py'
+      - run: |
+          for file in src/infrastructure/management/kiosk/*.sh; do bash -n "$file"; done
+          node --input-type=module --check < src/infrastructure/management/kiosk/listen.mjs.txt
+
+  runtime-bundle:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s scripts -p 'test_scada_install_app.py'
+      - run: python3 -m unittest discover -s test/infrastructure/deploy/ci -p 'test_*.py'
+        env:
+          PYTHONPATH: src/infrastructure/deploy/ci
+
+  history-retention:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - uses: ./.github/actions/prepare-test-images
+        with:
+          images: postgres:16-alpine clickhouse/clickhouse-server:24
+      - run: npx mocha --exit test/integration/mixedHistoryRetentionContainer.js
+
+  stream-processing:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    services:
+      rabbitmq:
+        image: mirror.gcr.io/library/rabbitmq:3.13-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: history_test
+          RABBITMQ_DEFAULT_PASS: history_test
+        ports:
+          - 61613/tcp
+          - 15672/tcp
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: scada_test
+          POSTGRES_PASSWORD: scada_test
+          POSTGRES_DB: scada_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U scada_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: stream-processing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Prepare stream processing database
+        run: |
+          for migration in V0001__baseline V0013__contiguous_phase_inbox V0015__segment_write_receipts E0018__stream_worker_checkpoint E0019__segment_write_fence E0029__classifier_late_input E0031__classifier_observation_journal; do
+            docker exec -i "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U scada_test < "../db/migrations/$migration.sql"
+          done
+      - run: docker exec "${{ job.services.rabbitmq.id }}" rabbitmq-plugins enable rabbitmq_stomp
+      - run: ./resolve-dependencies.sh
+      - run: sbt test assembly
+        env:
+          PGUSER: scada_test
+          PGPASSWORD: scada_test
+          SCADA_HISTORY_TEST_STOMP_PORT: ${{ job.services.rabbitmq.ports['61613'] }}
+          SCADA_HISTORY_TEST_STOMP_LOGIN: history_test
+          SCADA_HISTORY_TEST_STOMP_PASSCODE: history_test
+          SCADA_STREAM_WORKER_TEST_JDBC: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/scada_test
+      - name: Cache the JRE used by saturation_test.py
+        run: |
+          if docker pull mirror.gcr.io/library/eclipse-temurin:21-jre; then
+            docker tag mirror.gcr.io/library/eclipse-temurin:21-jre eclipse-temurin:21-jre
+          else
+            docker pull eclipse-temurin:21-jre
+          fi
+      - name: Run constrained stream processing backlog test
+        timeout-minutes: 9
+        run: |
+          python3 saturation_test.py --jar target/scala-3.5.2/scada-stream-processing.jar \
+            --stomp-port "${{ job.services.rabbitmq.ports['61613'] }}" \
+            --management-port "${{ job.services.rabbitmq.ports['15672'] }}"
+        env:
+          SCADA_HISTORY_TEST_STOMP_LOGIN: history_test
+          SCADA_HISTORY_TEST_STOMP_PASSCODE: history_test
+          SCADA_SATURATION_LEASE_URL: postgresql://scada_test:scada_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/scada_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-stream-processing-assembly
+          path: stream-processing/target/scala-3.5.2/scada-stream-processing.jar
+          if-no-files-found: error
+
+  tag:
+    needs: [check-version, lint, test, control, kiosk-assets, runtime-bundle, history-retention, stream-processing]
+    if: needs.check-version.outputs.should_release == 'true'
+    uses: yarkivaev/npm-workflows/.github/workflows/tag.yml@main
+    with:
+      version: ${{ needs.check-version.outputs.version }}
+    permissions:
+      contents: write
+
+  publish:
+    needs: [tag]
+    uses: yarkivaev/npm-workflows/.github/workflows/publish.yml@main
+    with:
+      node-version: '22'
+    permissions:
+      contents: read
+      id-token: write
+
+  publish-runtime-images:
+    needs: [check-version, stream-processing, tag, publish]
+    if: github.ref == 'refs/heads/main' && needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.check-version.outputs.version }}
+      NODE_IMAGE: ghcr.io/${{ github.repository }}-node
+      JVM_IMAGE: ghcr.io/${{ github.repository }}-jvm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify release revision
+        run: |
+          git fetch --no-tags origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$GITHUB_SHA"
+          test "$(node -p "require('./package.json').version")" = "$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: checked-stream-processing-assembly
+          path: stream-processing/target/scala-3.5.2/
+      - name: Build and check runtime images
+        run: |
+          labels=(
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+            --label "org.opencontainers.image.version=$VERSION"
+          )
+          docker build "${labels[@]}" --build-arg NODE_BUILD_IMAGE=mirror.gcr.io/library/node:22-bookworm --build-arg NODE_RUNTIME_IMAGE=mirror.gcr.io/library/node:22-bookworm-slim -t "$NODE_IMAGE:$VERSION" .
+          docker build "${labels[@]}" --build-arg TEMURIN_JRE_IMAGE=mirror.gcr.io/library/eclipse-temurin:21-jre-alpine -t "$JVM_IMAGE:$VERSION" -f stream-processing/Dockerfile stream-processing
+          docker run --rm "$NODE_IMAGE:$VERSION" --help
+          docker run --rm --entrypoint kubectl "$NODE_IMAGE:$VERSION" version --client
+          docker run --rm --entrypoint scada-install-app "$NODE_IMAGE:$VERSION" --help
+          docker run --rm --entrypoint node "$NODE_IMAGE:$VERSION" --input-type=module -e \
+            "import Database from 'better-sqlite3'; new Database(':memory:').close()"
+          docker run --rm "$JVM_IMAGE:$VERSION" --capabilities
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish image digests
+        run: |
+          push_ref() {
+            local image=$1 output digest
+            output=$(docker push "$image:$VERSION") || return 1
+            printf '%s\n' "$output" >&2
+            digest=$(awk '$2 == "digest:" { print $3 }' <<< "$output")
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              printf 'Expected a registry digest for %s\n' "$image" >&2
+              return 1
+            fi
+            printf '%s@%s\n' "$image" "$digest"
+          }
+          node_ref=$(push_ref "$NODE_IMAGE")
+          jvm_ref=$(push_ref "$JVM_IMAGE")
+          NODE_REF="$node_ref" JVM_REF="$jvm_ref" jq -n \
+            '{version: env.VERSION, revision: env.GITHUB_SHA, node: env.NODE_REF, jvm: env.JVM_REF}' \
+            > scada-runtime-images.json
+          {
+            printf '### SCADA runtime images %s\n\n' "$VERSION"
+            printf -- '- Node image %s\n- JVM image %s\n' "$node_ref" "$jvm_ref"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scada-runtime-images
+          path: scada-runtime-images.json
+          if-no-files-found: error

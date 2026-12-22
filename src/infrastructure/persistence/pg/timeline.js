@@ -1,3 +1,4 @@
+import { phaseAtRange } from './phaseTarget.js';
 import segmentStatePg from './segments.js';
 
 function mapRow(item) {
@@ -33,8 +34,8 @@ export default function pgTimeline(pool, machineId) {
             const rows = await segments.listForMachine(machineId, range || {});
             return rows.map(mapRow);
         },
-        async rowAt(start) {
-            const row = await segments.rowAt(machineId, start);
+        async rowAt(start, reference) {
+            const row = reference ? await phaseAtRange(pool,machineId,reference) : await segments.rowAt(machineId,start);
             return row ? mapRow(row) : null;
         },
         async latest(kinds) {

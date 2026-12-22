@@ -9,6 +9,8 @@ import userDecisions from '../infrastructure/messaging/stomp/userDecisions.js';
 import segmentRetags from '../infrastructure/messaging/stomp/segmentRetags.js';
 import { parseRequestTimeoutMs, virtualClock } from '@yarkivaev/simple-server';
 import inspectUpgrade from '../infrastructure/http/plant/inspect/inspectUpgrade.js';
+import gateTimelineBuses from './gateTimelineBuses.js';
+import { watchPhaseChanges } from '../infrastructure/persistence/pg/phaseChanges.js';
 
 function stompCollectorFactory(stompUrl, destination, credentials) {
     return (collector) => {
@@ -30,19 +32,55 @@ function timelineBusesInPlant(p) {
     return buses;
 }
 
+/**
+ * STOMP destination for live HMI timeline segments.
+ *
+ * @example
+ *   stompSource(url, timelineSegmentDestination, collector, credentials);
+ */
+export const timelineSegmentDestination = '/exchange/scada.segments/#';
+
+function stompQueueName(destination) {
+    const queue = /^(?:(?:\/amq)?\/queue\/)?(?<name>[^/]+)$/u.exec(destination);
+    const replyQueue = /^\/reply-queue\/(?<name>.+)$/u.exec(destination);
+    return (queue ?? replyQueue)?.groups.name.replaceAll('%2F', '/');
+}
+
+export function siteSubscriptionDestinations(stomp) {
+    const namedQueue = /^\/amq\/queue\/[^\s/]+$/u;
+    const timelineDestination = stomp.timelineDestination || timelineSegmentDestination;
+    if (stomp.predeclared && !namedQueue.test(timelineDestination)) {
+        throw new Error('Site STOMP subscriptions require a predeclared /amq/queue/ destination');
+    }
+    if (stomp.alertDestination && (!namedQueue.test(stomp.alertDestination)
+        || stompQueueName(stomp.alertDestination) === stompQueueName(timelineDestination))) {
+        throw new Error('Site STOMP alerts require a separate predeclared /amq/queue/ destination');
+    }
+    const alertDestination = stomp.alertDestination || (stomp.predeclared ? null : '/exchange/scada.alerts');
+    return { timelineDestination, alertDestination };
+}
+
 function wireTimelineSegments(stomp, plant) {
-    if (!stomp || !stomp.url) {
-        return undefined;
-    }
     const buses = timelineBusesInPlant(plant);
-    if (Object.keys(buses).length === 0) {
-        return undefined;
-    }
-    const credentials = { login: stomp.login, passcode: stomp.passcode, host: stomp.host };
-    return stompTimelineSegments(
-        stompCollectorFactory(stomp.url, '/exchange/scada.segments', credentials),
-        buses
+    if (Object.keys(buses).length === 0) { return undefined; }
+    const pool = postgresPool({});
+    const changes = pool && watchPhaseChanges(pool,buses);
+    const broker = stomp?.url && stompTimelineSegments(
+        stompCollectorFactory(stomp.url,stomp.timelineDestination,{login:stomp.login,passcode:stomp.passcode,host:stomp.host}),
+        gateTimelineBuses(buses,pool)
     );
+    if (!changes && !broker) { return undefined; }
+    let closing;
+    return {
+        stop() {
+            closing ??= Promise.resolve().then(async () => {
+                broker?.stop();
+                changes?.stop();
+                await pool?.end();
+            });
+            return closing;
+        }
+    };
 }
 
 async function initStomp(stomp, translations, requirePool) {
@@ -50,13 +88,14 @@ async function initStomp(stomp, translations, requirePool) {
         return {};
     }
     const pool = postgresPool({});
-    if (requirePool && !pool) {
+    if ((requirePool || stomp.predeclared) && !pool) {
         throw new Error('SUPERVISOR_STATE_PG_URL is required for plant server alerts');
     }
     const credentials = { login: stomp.login, passcode: stomp.passcode, host: stomp.host };
     let alerts;
     if (pool) {
-        alerts = stompAlerts(pgAlerts(pool), stompCollectorFactory(stomp.url, '/exchange/scada.alerts', credentials), translations || {});
+        const source = stomp.alertDestination ? stompCollectorFactory(stomp.url, stomp.alertDestination, credentials) : null;
+        alerts = stompAlerts(pgAlerts(pool), source, translations || {}, source ? 0 : 1000);
         await alerts.init();
     }
     const decisions = userDecisions({
@@ -71,7 +110,10 @@ async function initStomp(stomp, translations, requirePool) {
         passcode: stomp.passcode,
         host: stomp.host
     });
-    return { alerts, userDecisions: decisions, segments };
+    return { alerts, userDecisions: decisions, segments, closeAlerts: async () => {
+        alerts?.stop();
+        await pool?.end();
+    } };
 }
 
 /**
@@ -87,9 +129,10 @@ async function initStomp(stomp, translations, requirePool) {
  *   await plantServer({ port: 3000, basePath: '/api/v1', plantFactory, extraRoutes });
  */
 export default async function plantServer(config) {
-    const { alerts, userDecisions: decisions, segments: retags } = await initStomp(config.stomp, config.translations, config.requirePool);
+    const stomp = config.stomp && { ...config.stomp, ...siteSubscriptionDestinations(config.stomp) };
+    const { alerts, userDecisions: decisions, segments: retags, closeAlerts } = await initStomp(stomp, config.translations, config.requirePool);
     const p = await config.plantFactory({ alerts, userDecisions: decisions, segments: retags });
-    const segments = wireTimelineSegments(config.stomp, p);
+    const segments = wireTimelineSegments(stomp, p);
     const clock = virtualClock(() => {
         return new Date();
     });
@@ -101,6 +144,7 @@ export default async function plantServer(config) {
         heartbeat: config.heartbeat || 1000,
         requestTimeoutMs,
         extraRoutes: extra,
+        tagCatalog: config.tagCatalog,
         timelineOperator: config.timelineOperator,
         operationDecisions: config.operationDecisions,
         owners: config.owners,
@@ -108,6 +152,10 @@ export default async function plantServer(config) {
     });
     const server = http.createServer((req, res) => {
         return api.handle(req, res);
+    });
+    server.once('close', () => {
+        void closeAlerts?.().catch(error => { process.stderr.write(`[scada] alert shutdown failed: ${error.message}\n`); });
+        void segments?.stop().catch(error => { process.stderr.write(`[scada] timeline shutdown failed: ${error.message}\n`); });
     });
     server.on('upgrade', (req, socket, head) => {
         inspectUpgrade(p, req, socket, head);

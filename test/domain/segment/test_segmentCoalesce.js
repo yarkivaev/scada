@@ -35,11 +35,24 @@ function heartbeat(machine, start, end) {
         start,
         end,
         duration: 0,
-        tags: ['to_ladle']
+        tags: ['inspection']
     });
 }
 
 describe('segmentCoalesce', function() {
+    it('delivers ordered revisions to the sink even when a stale update arrives last', async function() {
+        const revisions = [];
+        const coalesce = segmentCoalesce({
+            async accept(raw) { revisions.push(JSON.parse(raw.payload).properties.phase_revision); }
+        }, { size: 2, interval: 60 });
+        for (const revision of ['12', '11']) {
+            const payload = JSON.parse(heartbeat('line-8', 10, 10));
+            payload.properties = { phase_revision: revision };
+            // eslint-disable-next-line no-await-in-loop
+            await coalesce.accept({ destination: '/queue/scada.segments.ingest', payload: JSON.stringify(payload), settle: settle() });
+        }
+        assert.deepStrictEqual(revisions, ['12', '11']);
+    });
     it('writes only the latest heartbeat for one open segment key', async function() {
         const accepted = [];
         const codec = {
@@ -49,7 +62,7 @@ describe('segmentCoalesce', function() {
             }
         };
         const coalesce = segmentCoalesce(codec, { size: 2, interval: 60 });
-        const machine = `ičt-${Math.random().toString(16).slice(2)}`;
+        const machine = `mást-${Math.random().toString(16).slice(2)}`;
         const start = 1700000000000 + Math.floor(Math.random() * 1000);
         await coalesce.accept({
             destination: '/queue/scada.segments.ingest',
@@ -68,7 +81,7 @@ describe('segmentCoalesce', function() {
     it('acks every coalesced heartbeat after one successful write', async function() {
         const codec = { accept() { return Promise.resolve(); } };
         const coalesce = segmentCoalesce(codec, { size: 3, interval: 60 });
-        const machine = `ičt-${Math.random().toString(16).slice(2)}`;
+        const machine = `mást-${Math.random().toString(16).slice(2)}`;
         const start = 1700001000000;
         const settles = [settle(), settle(), settle()];
         await settles.reduce((chain, item, index) => {
@@ -93,7 +106,7 @@ describe('segmentCoalesce', function() {
             }
         };
         const coalesce = segmentCoalesce(codec, { size: 50, interval: 60 });
-        const machine = `ičt-${Math.random().toString(16).slice(2)}`;
+        const machine = `mást-${Math.random().toString(16).slice(2)}`;
         const start = 1700002000000;
         await coalesce.accept({
             destination: '/q',

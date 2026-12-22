@@ -112,3 +112,42 @@ describe('runtime admission races', () => {
         assert.equal(starts, 0);
     });
 });
+
+it('makes an explicitly fatal asynchronous transport event sticky until executor replacement', async () => {
+    let report;
+    const registry = new Map([['test', { validate() {}, resources() { return []; }, create(_spec, ctx) {
+        report = ctx.report;return { start() {}, stop() {} };
+    } }]]);
+    const runtime = createRuntime({ registry });
+    await runtime.apply({ taskId: 'one', specVersion: 1, generation: 1, spec: { adapter: 'test' } });
+    report({ state: 'failed', fatal: true, reason: 'uncertain STOMP write' });
+    assert.equal(runtime.status().fatal, true);
+    report({ state: 'running' });
+    assert.equal(runtime.status().fatal, true);
+    await assert.rejects(runtime.apply({ taskId: 'two', specVersion: 1, generation: 1, spec: { adapter: 'test' } }), /fatal/u);
+    await runtime.stop();
+});
+
+it('records lastAccept when an assigned modbus reports a read', async () => {
+    const registry = new Map([['modbus', { validate() {}, resources() { return []; }, create(_spec, ctx) {
+        return { start() { ctx.report({ state: 'running', read: 1 }); }, stop() {} };
+    } }]]);
+    const runtime = createRuntime({ registry });
+    await runtime.apply({ taskId: `drive-${Math.floor(Math.random() * 1e6)}`, specVersion: 1, generation: 1, spec: { adapter: 'modbus' } });
+    const [task] = runtime.status().tasks;
+    await runtime.stop();
+    assert.equal(typeof task.lastAccept, 'number', 'assigned modbus did not record lastAccept');
+});
+
+it('gives adapters the control cursor from runtime options', async () => {
+    let seen;
+    const cursor = { load() { return { id: 91 }; }, save() { return undefined; } };
+    const registry = new Map([['test', { validate() {}, resources() { return []; }, create(_spec, ctx) {
+        seen = ctx.cursor;
+        return { start() {}, stop() {} };
+    } }]]);
+    const runtime = createRuntime({ registry, cursor });
+    await runtime.apply({ taskId: 'custom-reader:line-1', specVersion: 1, generation: 1, spec: { adapter: 'test' } });
+    assert.equal(seen, cursor, 'adapter did not receive the control cursor');
+    await runtime.stop();
+});

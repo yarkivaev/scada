@@ -95,6 +95,22 @@ describe('migratePrivileged', function() {
         assert.ok(grant, 'privileged migrate must execute E0004 delete grant');
     });
 
+    it('adds processor output generation after the privileged fence table is created', async function() {
+        const sink = fakePool();
+        const admin = fakePool();
+        const migrations = path.resolve('db/migrations');
+
+        await migrate(sink, migrations, 'edge');
+        await migratePrivileged(admin, migrations, 'edge');
+
+        const createFence = 'CREATE TABLE IF NOT EXISTS classifier_generation';
+        const addGeneration = 'ALTER TABLE classifier_generation ADD COLUMN IF NOT EXISTS applied_generation';
+        assert.ok(sink.calls.every(({ sql }) => { return !sql.includes(addGeneration); }));
+        const createIndex = admin.calls.findIndex(({ sql }) => { return sql.includes(createFence); });
+        const alterIndex = admin.calls.findIndex(({ sql }) => { return sql.includes(addGeneration); });
+        assert.ok(createIndex >= 0 && alterIndex > createIndex);
+    });
+
     it('does not apply C0005 during supervisor_sink migrate', async function() {
         const pool = fakePool();
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sink-mig-'));
@@ -108,5 +124,20 @@ describe('migratePrivileged', function() {
             return item.sql.includes('GRANT SELECT ON operators');
         });
         assert.strictEqual(grant, undefined, 'sink migrate must skip C0005');
+    });
+});
+
+
+describe('runtime-state migration opt-in', function () {
+    it('skips collector state for ordinary business migrations', async function () {
+        const pool = fakePool();
+        await migrate(pool, path.resolve('db/migrations'), 'edge');
+        assert.equal(pool.calls.some(({ sql }) => { return sql.includes('collector_task_state'); }), false);
+    });
+    it('explicitly adds collector state without destructive rollback', async function () {
+        const pool = fakePool();
+        await migrate(pool, path.resolve('db/migrations'), 'edge', { runtimeState: true });
+        assert.ok(pool.calls.some(({ sql }) => { return sql.includes('CREATE TABLE IF NOT EXISTS collector_task_state'); }));
+        assert.equal(pool.calls.some(({ sql }) => { return /DROP.*collector_task_state/iu.test(sql); }), false);
     });
 });

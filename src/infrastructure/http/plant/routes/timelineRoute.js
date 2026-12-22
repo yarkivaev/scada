@@ -1,8 +1,26 @@
+import { readPhaseReference } from '../../../../domain/segment/phaseReference.js';
 import machineInPlant from '../../../../application/machineInPlant.js';
 import allowedSegmentTags from '../allowedSegmentTags.js';
-import segmentJson from '../json/segmentJson.js';
+import { segmentItems } from '../json/segmentJson.js';
 import timelineOperator from '../timelineOperator.js';
+import sendCanonical, { sendCanonicalError } from './canonicalTimelineUpdate.js';
 import { errorResponse, jsonResponse, readBody, route, sendRouteError } from '@yarkivaev/simple-server';
+
+function listOptions(query) {
+    const options = {};
+    if (query.from) {
+        options.from = query.from;
+    }
+    if (query.to) {
+        options.to = query.to;
+    }
+    if (query.kinds) {
+        options.kinds = query.kinds.split(',').filter((kind) => {
+            return kind.length > 0;
+        });
+    }
+    return options;
+}
 
 async function handleOperatorWrite(gate, parsed, write) {
     const audit = await gate.resolve(parsed);
@@ -33,20 +51,45 @@ function blockedTag(standing, painted, parsed) {
     });
 }
 
-async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
-    if (typeof timeline.rowAt !== 'function') {
-        return false;
-    }
-    const row = await timeline.rowAt(new Date(parsed.start));
-    if (!row) {
-        return false;
-    }
+async function rejectTagsForRow(row, parsed, machineId, res, decorate) {
     const painted = await decorate(machineId, proposedRows(row, parsed));
     if (!blockedTag(row.tags, painted, parsed)) {
         return false;
     }
     errorResponse('BAD_REQUEST', `Tag is not in segment options for ${machineId}`, 400).send(res);
     return true;
+}
+
+async function rejectUnknownTags(timeline, parsed, machineId, res, decorate) {
+    if (typeof timeline.rowAt !== 'function') {
+        return false;
+    }
+    const row = await timeline.rowAt(new Date(parsed.start),parsed.reference);
+    if (!row) {
+        return false;
+    }
+    return rejectTagsForRow(row, parsed, machineId, res, decorate);
+}
+
+async function handleSegmentWrite(timeline, parsed, context) {
+    if (timeline.canonical || timeline.requireIdentity || Object.hasOwn(parsed, 'segmentId')) {
+        const { gate, res, machineId, decorate } = context;
+        await sendCanonical(timeline.canonical ?? timeline.identified, parsed, { gate, res, rejectTags(row) {
+            return rejectTagsForRow(row, parsed, machineId, res, decorate);
+        } });
+        return;
+    }
+    const { machineId, gate, res, decorate } = context;
+    const reference = readPhaseReference(parsed.phase);
+    if (await rejectUnknownTags(timeline, {...parsed,reference}, machineId, res, decorate)) { return; }
+    await handleOperatorWrite(gate, parsed, async (audit) => {
+        if (Array.isArray(parsed.splits)) {
+            await timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
+            return;
+        }
+        await timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit, reference);
+    });
+    jsonResponse({ status: 'updated' }).send(res);
 }
 
 async function respondToRequest(gate, timeline, requestId, req, res) {
@@ -73,9 +116,9 @@ async function respondToRequest(gate, timeline, requestId, req, res) {
  * @returns {array} route objects
  *
  * @example
- *   timelineRoute('/api/v1', plant, { provider, requireOperator: true, defaultUser: 'hmi-kiosk' });
+ *   timelineRoute('/api/v1', plant, { provider, requireOperator: true, defaultUser: 'example-workstation' });
  */
-export default function timelineRoute(basePath, plant, operatorOptions, decorate) {
+export default function timelineRoute(basePath, plant, operatorOptions, decorate, currentPhase) {
     const gate = timelineOperator(operatorOptions);
     return [
         route('GET', `${basePath}/machines/:machineId/segments`, async (req, res, params, query) => {
@@ -84,20 +127,14 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 jsonResponse({ items: [] }).send(res);
                 return;
             }
-            const options = {};
-            if (query.from) {
-                options.from = query.from;
+            const options = listOptions(query);
+            if (query.phaseIndex && result.machine.timeline.phaseIndex) {
+                const identities = await result.machine.timeline.phaseIndex(options, query.phaseIndex === 'pending');
+                jsonResponse({ identities }).send(res);
+                return;
             }
-            if (query.to) {
-                options.to = query.to;
-            }
-            if (query.kinds) {
-                options.kinds = query.kinds.split(',').filter((kind) => {
-                    return kind.length > 0;
-                });
-            }
-            const rows = await decorate(params.machineId, await result.machine.timeline.list(options));
-            jsonResponse({ items: rows.map(segmentJson) }).send(res);
+            const rows = await decorate(params.machineId, await result.machine.timeline.list(options), options);
+            jsonResponse({ items: segmentItems(currentPhase ? currentPhase(params.machineId, rows) : rows) }).send(res);
         }),
         route('PATCH', `${basePath}/machines/:machineId/segments`, async (req, res, params) => {
             const result = machineInPlant(plant, params.machineId);
@@ -108,19 +145,9 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
             try {
                 const raw = await readBody(req);
                 const parsed = JSON.parse(raw);
-                if (await rejectUnknownTags(result.machine.timeline, parsed, params.machineId, res, decorate)) {
-                    return;
-                }
-                await handleOperatorWrite(gate, parsed, async (audit) => {
-                    if (Array.isArray(parsed.splits)) {
-                        await result.machine.timeline.respond(new Date(parsed.start).toISOString(), parsed, audit);
-                        return;
-                    }
-                    await result.machine.timeline.retag(new Date(parsed.start), parsed.tags, parsed.properties, audit);
-                });
-                jsonResponse({ status: 'updated' }).send(res);
+                await handleSegmentWrite(result.machine.timeline, parsed, { machineId: params.machineId, gate, res, decorate });
             } catch (err) {
-                if (gate.sendError(res, err)) {
+                if (gate.sendError(res, err) || sendCanonicalError(res, err)) {
                     return;
                 }
                 sendRouteError(res, err);
@@ -133,10 +160,11 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 return;
             }
             const rows = await decorate(params.machineId, await result.machine.timeline.pending());
-            const items = rows.map(({ id, name, start_time: startTime, end_time: endTime, duration, options }) => {
+            const items = rows.map(({ id, name, start_time: startTime, end_time: endTime, duration, options, segmentId, revision, targetRevision }) => {
                 return {
                     id,
                     segment: {
+                        ...(segmentId && { segmentId, revision, targetRevision }),
                         name,
                         start: startTime.toISOString(),
                         end: endTime.toISOString(),
@@ -154,6 +182,10 @@ export default function timelineRoute(basePath, plant, operatorOptions, decorate
                 return;
             }
             try {
+                if (result.machine.timeline.canonical || result.machine.timeline.requireIdentity) {
+                    errorResponse('BAD_REQUEST', 'Use the segment ID to update a canonical segment', 400).send(res);
+                    return;
+                }
                 await respondToRequest(gate, result.machine.timeline, params.requestId, req, res);
             } catch (err) {
                 if (gate.sendError(res, err)) {

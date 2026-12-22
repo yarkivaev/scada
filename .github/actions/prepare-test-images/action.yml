@@ -1,0 +1,25 @@
+name: Prepare test images
+description: Cache the public images used by Testcontainers on hosted runners
+inputs:
+  images:
+    required: true
+    description: Space-separated Docker Hub repositories and tags
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGES: ${{ inputs.images }}
+      run: |
+        set -euo pipefail
+        for image in testcontainers/ryuk:0.11.0 $IMAGES; do
+          case "$image" in
+            */*) source="mirror.gcr.io/$image" ;;
+            *) source="mirror.gcr.io/library/$image" ;;
+          esac
+          if docker pull "$source"; then
+            docker tag "$source" "$image"
+          else
+            docker pull "$image"
+          fi
+        done

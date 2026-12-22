@@ -1,6 +1,6 @@
 /* eslint-disable no-await-in-loop -- These integration fixtures poll sequentially for external readiness. */
 import assert from 'node:assert';
-import { after, before, describe, it } from 'mocha';
+import { after, afterEach, before, describe, it } from 'mocha';
 import { GenericContainer } from 'testcontainers';
 import lokiSource from '../../../src/infrastructure/streams/lokiSource.js';
 import { clock } from '@yarkivaev/source-to-sink';
@@ -30,6 +30,13 @@ async function pushToLoki(url, labels, line) {
 describe('lokiSource integration', function() {
   let container;
   let url;
+  let source;
+
+  function stopSource() {
+    const running = source;
+    source = undefined;
+    return running?.stop();
+  }
 
   before(async function() {
     this.timeout(120000);
@@ -55,6 +62,11 @@ describe('lokiSource integration', function() {
     }
   });
 
+  afterEach(async function() {
+    this.timeout(10000);
+    await stopSource();
+  });
+
   after(async function() {
     this.timeout(30000);
     if (container) {
@@ -68,12 +80,11 @@ describe('lokiSource integration', function() {
     const app = `app${Math.random().toString(36).slice(2)}`;
     const collector = { accept: (entry) => {return received.push(entry)} };
     const clk = clock();
-    const source = lokiSource(url, `{app="${app}"}`, 0.5, collector, clk);
-    source.start();
+    source = lokiSource(url, `{app="${app}"}`, 0.5, collector, clk);
+    await source.start();
     await new Promise((resolve) => { setTimeout(resolve, 500); });
     await pushToLoki(url, { app }, `test entry ${Math.random()}`);
     await new Promise((resolve) => { setTimeout(resolve, 3000); });
-    source.stop();
     assert.strictEqual(received.length >= 1, true, 'Should receive entries from Loki');
   });
 
@@ -83,12 +94,11 @@ describe('lokiSource integration', function() {
     const app = `app${Math.random().toString(36).slice(2)}`;
     const collector = { accept: (entry) => {return received.push(entry)} };
     const clk = clock();
-    const source = lokiSource(url, `{app="${app}"}`, 0.5, collector, clk);
-    source.start();
+    source = lokiSource(url, `{app="${app}"}`, 0.5, collector, clk);
+    await source.start();
     await new Promise((resolve) => { setTimeout(resolve, 500); });
     await pushToLoki(url, { app }, `тест запись ${Math.random()}`);
     await new Promise((resolve) => { setTimeout(resolve, 3000); });
-    source.stop();
     assert.strictEqual(received.length >= 1, true, 'Should receive entries with unicode');
   });
 
@@ -98,10 +108,10 @@ describe('lokiSource integration', function() {
     const app = `app${Math.random().toString(36).slice(2)}`;
     const collector = { accept: (entry) => {return received.push(entry)} };
     const clk = clock();
-    const source = lokiSource(url, `{app="${app}"}`, 0.5, collector, clk);
-    source.start();
+    source = lokiSource(url, `{app="${app}"}`, 0.5, collector, clk);
+    await source.start();
     await new Promise((resolve) => { setTimeout(resolve, 1000); });
-    source.stop();
+    await stopSource();
     const snapshot = received.length;
     await pushToLoki(url, { app }, `after stop ${Math.random()}`);
     await new Promise((resolve) => { setTimeout(resolve, 2000); });

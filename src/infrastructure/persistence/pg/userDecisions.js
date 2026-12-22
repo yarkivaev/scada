@@ -27,6 +27,17 @@ function mapRow(row) {
     return item;
 }
 
+async function historyByIdentity(pool, machine, id) {
+    const result = await pool.query(`SELECT d.username,d.operator_id,d.decided_at,d.payload
+        FROM user_decisions d JOIN segments i ON i.machine=d.machine
+        WHERE i.kind='phase' AND i.machine=$1 AND i.segment_id=$2::text::uuid AND
+            (d.payload::jsonb->>'segmentId'=$2::text OR
+            (d.payload::jsonb->>'segmentId' IS NULL AND d.start_time=i.start_time
+             AND (d.payload::jsonb->>'kind') IS DISTINCT FROM 'operation_op'))
+        ORDER BY d.decided_at ASC NULLS LAST`, [machine, id]);
+    return result.rows.map(mapRow);
+}
+
 export default function userDecisionsFromPg(pool) {
     return {
         async list(machine, start) {
@@ -39,6 +50,7 @@ export default function userDecisionsFromPg(pool) {
             );
             return result.rows.map(mapRow);
         },
+        listByIdentity(machine, id) { return historyByIdentity(pool, machine, id); },
         async listByKey(machine, key) {
             const result = await pool.query(
                 `SELECT username, operator_id, decided_at, payload

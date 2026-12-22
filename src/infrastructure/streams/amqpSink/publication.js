@@ -17,30 +17,39 @@ export default function publication(live, record, timeoutMs, signal) {
     return new Promise((resolve, reject) => {
         const body = Buffer.isBuffer(record.body) ? record.body : Buffer.from(record.body);
         let settled = false;
-        function abort() { live.fail(signal.reason || new Error('AMQP publish aborted')); }
+        const cancellation = { listener: null };
         const timer = { handle: null };
         function settle(error) {
             if (!settled) {
                 settled = true;
                 clearTimeout(timer.handle);
-                signal?.removeEventListener('abort', abort);
+                signal?.removeEventListener('abort', cancellation.listener);
                 live.pending.delete(settle);
                 if (options.mandatory) { live.returns.delete(options.headers['x-source-to-sink-publish-id']); }
                 if (error) { reject(error); } else { resolve(); }
             }
         }
+        cancellation.listener = () => {
+            const error = signal.reason || new Error('AMQP publish aborted');
+            settle(error);
+            live.fail(error);
+        };
         timer.handle = setTimeout(() => {
-            const error = new Error('AMQP publish confirmation timed out');
+            const error = Object.assign(new Error('AMQP publish confirmation timed out'), { code: 'AMQP_CONFIRM_TIMEOUT' });
             settle(error);
             live.fail(error);
         }, timeoutMs);
         live.pending.add(settle);
         if (options.mandatory) { live.returns.set(options.headers['x-source-to-sink-publish-id'], settle); }
-        signal?.addEventListener('abort', abort, { once: true });
+        signal?.addEventListener('abort', cancellation.listener, { once: true });
         try {
-            if (!live.channel.publish(record.exchange, record.routingKey, body, options, settle)) {
+            if (!live.channel.publish(record.exchange, record.routingKey, body, options, (error) => {
+                settle(error && Object.assign(new Error(error.message, { cause: error }), { code: 'AMQP_CONFIRM_FAILED' }));
+            })) {
                 live.blocked = true;
             }
-        } catch (error) { settle(error); }
+        } catch (error) {
+            settle(Object.assign(new Error(error.message, { cause: error }), { code: 'AMQP_CONFIRM_FAILED' }));
+        }
     });
 }

@@ -1,4 +1,5 @@
 import { alertIngestAction } from '../../../domain/alerting/ingest.js';
+import applyBrokerEvent from './brokerEventReceipt.js';
 import processingErrorLog from '../processingErrorLog.js';
 
 /**
@@ -14,27 +15,29 @@ import processingErrorLog from '../processingErrorLog.js';
 export default function alertSink(pool) {
     return {
         async accept(record) {
-            try {
-                const action = alertIngestAction(record);
-                if (action === 'insert') {
-                    await pool.query(
-                        'INSERT INTO alerts (name, message, machine, severity, timestamp) VALUES ($1, $2, $3, $4, $5)',
-                        [record.name, record.message, record.machine, record.severity, record.timestamp]
-                    );
-                } else if (action === 'acknowledge') {
-                    await pool.query(
-                        'UPDATE alerts SET acknowledged = TRUE WHERE name = $1 AND machine = $2 AND acknowledged = FALSE',
-                        [record.name, record.machine]
-                    );
+            await applyBrokerEvent(pool, { stream: 'alerts', machine: record.machine, event: record.event }, async (runner) => {
+                try {
+                    const action = alertIngestAction(record);
+                    if (action === 'insert') {
+                        await runner.query(
+                            'INSERT INTO alerts (name, message, machine, severity, timestamp) VALUES ($1, $2, $3, $4, $5)',
+                            [record.name, record.message, record.machine, record.severity, record.timestamp]
+                        );
+                    } else if (action === 'acknowledge') {
+                        await runner.query(
+                            'UPDATE alerts SET acknowledged = TRUE WHERE name = $1 AND machine = $2 AND acknowledged = FALSE',
+                            [record.name, record.machine]
+                        );
+                    }
+                } catch (error) {
+                    processingErrorLog('alert_sink_write', error, {
+                        name: record.name,
+                        machine: record.machine,
+                        status: record.status
+                    });
+                    throw error;
                 }
-            } catch (error) {
-                processingErrorLog('alert_sink_write', error, {
-                    name: record.name,
-                    machine: record.machine,
-                    status: record.status
-                });
-                throw error;
-            }
+            });
         },
         async stop() {
             await pool.end();

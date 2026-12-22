@@ -16,6 +16,6 @@
  */
 import stompAlertsCollection from './stompAlertsCollection.js';
 
-export default function stompAlerts(hydrate, source, translations) {
-    return stompAlertsCollection(hydrate, source, translations);
+export default function stompAlerts(hydrate, source, translations, refreshMs) {
+    return stompAlertsCollection(hydrate, source, translations, refreshMs);
 }

@@ -1,6 +1,8 @@
 import { expandTree, treePaths } from './expandNamespace.js';
 import { expandProfiles } from './expandProfiles.js';
 import { expandServers } from './expandFlows.js';
+import resolveDeploymentRouting from './deploymentRouting.js';
+import projectCollectionRoutes from './projectCollectionRoutes.js';
 import frozen from './frozen.js';
 
 /**
@@ -35,13 +37,16 @@ export default function expand(document) {
     if (!document || typeof document !== 'object' || Array.isArray(document)) {
         throw new Error('system document is empty');
     }
-    const namespace = expandTree(document.namespace, document.templates || {});
+    const input = projectCollectionRoutes(resolveDeploymentRouting(document));
+    const namespace = expandTree(input.namespace, input.templates || {});
     const paths = treePaths(namespace);
-    const profiles = expandProfiles(document.profiles || {});
-    assertProfiles(document.servers || [], profiles);
-    const servers = expandServers(document.servers || [], paths, document.mappings || {});
+    const profiles = expandProfiles(input.profiles || {});
+    assertProfiles(input.servers || [], profiles);
+    const servers = expandServers(input.servers || [], paths, input.mappings || {});
     return frozen({
-        mappings: document.mappings || {},
+        ...(input.hmi !== undefined && { hmi: input.hmi }),
+        ...(input.eventDelivery !== undefined && { eventDelivery: input.eventDelivery }),
+        mappings: input.mappings || {},
         namespace,
         profiles,
         servers

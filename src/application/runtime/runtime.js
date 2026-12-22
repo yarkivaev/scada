@@ -35,7 +35,7 @@ function duplicate(slot, request) {
     }
     if (request.generation !== slot.generation) { return false; }
     if (slot.specHash !== request.specHash) { throw new Error('assignment conflict'); }
-    return true;
+    return slot.state !== 'failed';
 }
 async function apply(ctx, input, slot) {
     if (ctx.fatal || ctx.stopping) { throw new Error('Runtime stopping or fatal'); }
@@ -55,6 +55,7 @@ async function remove(ctx, input, slot) {
     slot.generation = input.generation;
     slot.removed = true;
     await halt(slot, ctx);
+    await ctx.services.stateStore?.forget?.(slot.taskId);
     Object.assign(slot, { state: 'stopped' });
     return view(slot);
 }
@@ -75,7 +76,7 @@ export default function createRuntime(options) {
         maxTasks: positive(options.maxTasks ?? 1000), maxPending: positive(options.maxPending ?? 100),
         stopTimeoutMs: positive(options.stopTimeoutMs ?? 10000), startTimeoutMs: positive(options.startTimeoutMs ?? 10000),
         budget: taskBudget(options.budgets ?? { maxBytes: 16777216, maxRecords: 16384 }),
-        services: { stateStore: options.stateStore, secrets: options.secrets, report: options.report } };
+        services: { stateStore: options.stateStore, secrets: options.secrets, report: options.report, deliveryQueue: options.deliveryQueue, cursor: options.cursor } };
     if (!(ctx.registry instanceof Map)) { throw new TypeError('registry must be a Map'); }
     return {
         apply(input) { return enqueue(ctx, input, (slot) => { return apply(ctx, input, slot); }); },

@@ -1,5 +1,6 @@
 import assert from 'assert';
 import stompAlerts from '../../../../../src/infrastructure/messaging/stomp/alerts/stompAlerts.js';
+import stompAlertsCollection from '../../../../../src/infrastructure/messaging/stomp/alerts/stompAlertsCollection.js';
 
 function fakeHydrate(initial) {
     const rows = initial ? [...initial] : [];
@@ -27,6 +28,23 @@ function fakeStomp() {
 }
 
 describe('stompAlerts', function() {
+    it('projects committed alerts without emitting a second creation after hydration', async function() {
+        const row = { id: 17, name: 'fixture', machine: 'm1', message: 'msg', timestamp: new Date(), acknowledged: false };
+        let rows = [row];
+        const history = stompAlertsCollection({ listUnacknowledged: async () => {return rows} }, null, {});
+        await history.init();
+        const events = [];
+        history.stream((event) => { events.push(event); });
+        await history.refresh();
+        assert.deepEqual(history.all().map(({ id }) => {return id}), ['17']);
+        assert.deepEqual(events, []);
+        rows = [{ ...row, id: 18 }];
+        await history.refresh();
+        assert.deepEqual(events.map(({ type, alert }) => {return [type, alert.id]}), [['created', '18'], ['acknowledged', '17']]);
+        await history.refresh();
+        assert.equal(events.length, 2);
+    });
+
     it('returns empty array when no alerts exist', async function() {
         const hydrate = fakeHydrate([]);
         const stomp = fakeStomp();

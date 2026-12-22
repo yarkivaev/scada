@@ -1,3 +1,4 @@
+/* eslint-disable no-await-in-loop */
 import amqpSession from './amqpSource/session.js';
 import budgetAccept from './budgetAccept.js';
 
@@ -7,6 +8,10 @@ function capacity(options) {
     ['prefetch', 'maxMessageBytes', 'maxPendingBytes'].forEach((name) => {
         if (!Number.isSafeInteger(settings[name]) || settings[name] < 1) { throw new TypeError(`${name} must be a positive safe integer`); }
     });
+    const { consumerTag } = settings;
+    if (consumerTag !== undefined && (typeof consumerTag !== 'string' || !consumerTag.trim() || Buffer.byteLength(consumerTag) > 255)) {
+        throw new TypeError('AMQP consumer tag must be a nonempty short string');
+    }
     return settings;
 }
 
@@ -14,6 +19,7 @@ function deliveryFor(channel, message, options) {
     let settled = false;
     return {
         content: message.content, fields: message.fields, properties: message.properties,
+        active() {return !settled && options.active();},
         ack() {
             if (!settled && options.active()) { channel.ack(message); settled = true; }
         },
@@ -48,6 +54,16 @@ function consume(channel, collector, options) {
         }
     };
 }
+async function rejectCapacity(channel,message,options) {
+    reportFailure(options,new Error(options.preserveOnCapacity ? 'AMQP payload capacity exceeded; retained for retry' : 'AMQP payload capacity exceeded; rejected without requeue'));
+    if (options.preserveOnCapacity) {
+        // Never NACK a canonical head into the ready queue behind later data.
+        while(options.active()) {await new Promise((resolve) => {setTimeout(resolve,250);});}
+        return;
+    }
+    try {channel.nack(message,false,false);}
+    catch(error) {reportFailure(options,error);}
+}
 function trackedConsume(channel, collector, options, pending) {
     const accept = consume(channel, collector, options);
     const state = { bytes: 0 };
@@ -55,9 +71,7 @@ function trackedConsume(channel, collector, options, pending) {
         if (!options.active()) { return Promise.resolve(); }
         const bytes = message?.content?.length ?? 0;
         if (bytes > options.maxMessageBytes || state.bytes + bytes > options.maxPendingBytes) {
-            try { channel.nack(message, false, false); } catch (error) { reportFailure(options, error); }
-            reportFailure(options, new Error('AMQP payload capacity exceeded; rejected without requeue'));
-            return Promise.resolve();
+            return rejectCapacity(channel,message,options);
         }
         state.bytes += bytes;
         const delivery = accept(message);
@@ -66,6 +80,10 @@ function trackedConsume(channel, collector, options, pending) {
     };
 }
 async function topology(channel, queue, options) {
+    if (options.predeclared) {
+        await channel.prefetch(options.prefetch);
+        return queue;
+    }
     await Promise.all((options.exchanges || []).map((exchange) => {
         return channel.assertExchange(exchange.name, exchange.type, exchange.options);
     }));
@@ -81,15 +99,26 @@ async function topology(channel, queue, options) {
 export default function amqpSource(url, queue, collector, options = {}) {
     if (!collector || typeof collector.accept !== 'function') { throw new Error('Collector must have an accept() method'); }
     const settings = capacity(options);
+    if (settings.predeclared && (!queue || settings.exchanges?.length || settings.bindings?.length || settings.queueOptions)) {
+        throw new TypeError('A predeclared AMQP source requires a queue name and forbids topology declarations');
+    }
+    if (![undefined, true, false].includes(settings.exclusive)) { throw new TypeError('AMQP exclusive must be boolean'); }
+    if (![undefined, true, false].includes(settings.requeueOnStop)) { throw new TypeError('AMQP requeueOnStop must be boolean'); }
     const pending = new Set();
     const state = {};
     const session = amqpSession(url, async (channel) => {
         const generation = state.session.generation();
+        const live = {closed:false};
+        channel.on('close',() => {live.closed=true;});
+        channel.on('error',() => {live.closed=true;});
         const config = { ...settings, active() {
-            return state.session.active() && state.session.generation() === generation;
+            return !live.closed && state.session.active() && state.session.generation() === generation;
         } };
         const name = await topology(channel, queue, settings);
-        const result = await channel.consume(name, trackedConsume(channel, collector, config, pending), { noAck: false });
+        const result = await channel.consume(name, trackedConsume(channel, collector, config, pending), {
+            noAck: false, ...(settings.exclusive ? { exclusive: true } : {}),
+            ...(settings.consumerTag && { consumerTag: settings.consumerTag })
+        });
         return result.consumerTag;
     }, { ...settings, drain() { return Promise.all([...pending]); } });
     state.session = session;

@@ -1,5 +1,6 @@
 import assert from 'assert';
-import {
+import { readFileSync } from 'node:fs';
+import segmentPipeline, {
     segmentConflict,
     segmentUpdateColumns,
     segmentUpdateWhere,
@@ -36,19 +37,19 @@ function upsertStore(conflict, update) {
 }
 
 describe('segmentPipeline regular segment upsert', function() {
-    it('keeps operator tags when a regular segment message replays the same row', async function() {
-        const machine = `ičt-${Math.random()}`;
+    it('keeps operator tags when a later segment message carries an empty tag list', async function() {
+        const machine = `mást-${Math.random()}`;
         const start = new Date(Math.floor(Math.random() * 1e12)).toISOString();
         const operatorTags = JSON.stringify([`heating_${Math.random()}`]);
         const store = upsertStore(segmentConflict, segmentUpdateColumns);
         await store.write([{ machine, kind: 'phase', name: 'on', start_time: start, end_time: start,
             duration: 60, options: null, tags: operatorTags, properties: '{}', resolved: true }]);
         await store.write([{ machine, kind: 'phase', name: 'on', start_time: start, end_time: start,
-            duration: 65, options: null, tags: null, properties: null, resolved: true }]);
+            duration: 65, options: null, tags: '[]', properties: null, resolved: true }]);
         assert.strictEqual(
             store.rows.get(`${machine}\u0000phase\u0000${start}`).tags,
             operatorTags,
-            'regular segment upsert must not clobber operator-applied tags'
+            'segment replay cleared an operator tag'
         );
     });
 });
@@ -57,7 +58,7 @@ describe('segmentPipeline upsert configuration', function() {
     it('does not list tags column in regular segment upsert update set', function() {
         assert.ok(
             !segmentUpdateColumns.includes('tags'),
-            'regular segment UPSERT must not overwrite operator tags'
+            'regular segment replay would overwrite operator tags'
         );
     });
 
@@ -99,10 +100,18 @@ describe('segmentPipeline upsert configuration', function() {
     });
 
     it('guards conflict update so a stale pending cannot reopen a completed span', function() {
-        assert.strictEqual(
+        assert.match(
             segmentUpdateWhere,
-            '(segments.duration = 0 OR EXCLUDED.duration > 0 OR EXCLUDED.end_time > segments.end_time) AND NOT (segments.duration > 0 AND EXCLUDED.duration = 0 AND COALESCE(segments.properties, \'\') LIKE \'%"split_of"%\')',
+            /segments\.duration = 0 OR EXCLUDED\.duration > 0 OR EXCLUDED\.end_time > segments\.end_time/u,
             'segment upsert must keep a completed span against a pending heartbeat that is not later'
+        );
+    });
+
+    it('does not stretch a start once a later start exists', function() {
+        assert.match(
+            segmentUpdateWhere,
+            /later\.start_time > segments\.start_time/u,
+            'upsert still stretched an ancient covering off after a later on landed'
         );
     });
 
@@ -116,7 +125,7 @@ describe('segmentPipeline upsert configuration', function() {
 
 describe('segmentPipeline monotonic upsert', function() {
     it('does not let a late pending reopen a completed segment', async function() {
-        const machine = `ičt-${Math.random()}`;
+        const machine = `mást-${Math.random()}`;
         const start = new Date(Math.floor(Math.random() * 1e12)).toISOString();
         const store = upsertStore(segmentConflict, segmentUpdateColumns);
         const span = 3000 + Math.floor(Math.random() * 800);
@@ -138,7 +147,7 @@ describe('segmentPipeline monotonic upsert', function() {
     });
 
     it('reopens a closed segment when a later heartbeat continues it', async function() {
-        const machine = `ičt-${Math.random()}`;
+        const machine = `mást-${Math.random()}`;
         const start = new Date(1_700_000_000_000 + Math.floor(Math.random() * 1e8)).toISOString();
         const frozen = new Date(Date.parse(start) + 12_000).toISOString();
         const next = new Date(Date.parse(start) + 47_000).toISOString();
@@ -158,7 +167,7 @@ describe('segmentPipeline monotonic upsert', function() {
     });
 
     it('lets a late close replace an orphan one-second stub', async function() {
-        const machine = `ičt-${Math.random()}`;
+        const machine = `mást-${Math.random()}`;
         const start = new Date(Math.floor(Math.random() * 1e12)).toISOString();
         const store = upsertStore(segmentConflict, segmentUpdateColumns);
         const span = 2000 + Math.floor(Math.random() * 900);
@@ -179,4 +188,16 @@ describe('segmentPipeline monotonic upsert', function() {
             'completed close did not overwrite the orphan one-second stub'
         );
     });
+});
+
+it('folds overlapping phases before the postgres segment write', function() {
+    const body = readFileSync(new URL('../../../../src/infrastructure/ingest/pipelines/segmentPipeline.js', import.meta.url), 'utf8');
+    assert.match(body, /foldingSegments\(postgresSink/u,
+        'segment pipeline still wrote raw STOMP phases without folding');
+});
+
+it('rejects malformed startup history policy before connecting',()=>{
+    for(const repairHistoryOnStart of ['false',null,0]){
+        assert.throws(()=>{return segmentPipeline('stomp://fixture','postgres://fixture',{}, {repairHistoryOnStart})},/repairHistoryOnStart must be boolean/u);
+    }
 });

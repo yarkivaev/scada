@@ -4,6 +4,7 @@ import { GenericContainer, Wait } from 'testcontainers';
 import amqp from 'amqplib';
 import amqpSink from '../../../src/infrastructure/streams/amqpSink.js';
 import amqpSource from '../../../src/infrastructure/streams/amqpSource.js';
+import deliveryQueue from '../../../src/application/runtime/deliveryQueue.js';
 
 function pause(ms) {
     return new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -39,6 +40,7 @@ describe('AMQP source and sink integration', function() {
     it('awaits acceptance and restores exactly one consumer and confirmed publishing after broker restart', async function() {
         this.timeout(60000);
         const received = [];
+        const tags = [];
         let release;
         const gate = new Promise((resolve) => { release = resolve; });
         const exchange = 'streams.integration';
@@ -47,8 +49,9 @@ describe('AMQP source and sink integration', function() {
         source = amqpSource(url, queue, { async accept(delivery) {
             const body = delivery.content.toString();
             received.push(body);
+            tags.push(delivery.fields.consumerTag);
             if (body === 'first') { await gate; }
-        } }, { exchanges, bindings: [{ exchange, pattern: 'record' }], prefetch: 1, onError: () => {} });
+        } }, { exchanges, bindings: [{ exchange, pattern: 'record' }], prefetch: 1, consumerTag: 'fixture-telemetry', onError: () => {} });
         sink = amqpSink(url, { exchanges, retryMs: 100, onError: () => {} });
         await source.start();
         await sink.start();
@@ -74,6 +77,7 @@ describe('AMQP source and sink integration', function() {
             await until(() => { return received.length >= 3; });
             await pause(200);
             assert.deepEqual(received, ['first', 'second', 'recovered']);
+            assert.deepEqual(tags, Array(3).fill('fixture-telemetry'));
             assert.equal((await channel.checkQueue(queue)).consumerCount, 1);
         } finally { await probe.close(); }
     });
@@ -88,6 +92,96 @@ describe('AMQP source and sink integration', function() {
             }]), (error) => { return error.code === 'AMQP_UNROUTABLE'; });
             assert.equal(sender.active(), true, 'a deterministic return need not retire the connection');
         } finally { await sender.stop(); }
+    });
+
+    it('keeps one exclusive consumer and retries its head before later deliveries', async function() {
+        this.timeout(60000);
+        const queue=`exclusive.${Date.now()}`;
+        const exchange='exclusive.integration';
+        const exchanges=[{name:exchange,type:'direct',options:{durable:true}}];
+        const bindings=[{exchange,pattern:'record'}];
+        let release;
+        const gate=new Promise(resolve=>{release=resolve;});
+        const received=[];
+        let rejected=false;
+        let accepted=false;
+        const first=amqpSource(url,queue,{accept:async()=>{accepted=true;await gate;}},{exclusive:true,prefetch:1,exchanges,bindings,onError:()=>{}});
+        const second=amqpSource(url,queue,{accept:async delivery=>{
+            const body=delivery.content.toString();
+            received.push(body);
+            if(body==='first'&&!rejected){rejected=true;throw new Error('transient fixture failure');}
+        }},{exclusive:true,prefetch:1,exchanges,bindings,onError:()=>{}});
+        const publisher=amqpSink(url,{exchanges});
+        let result;
+        try {
+            await first.start();
+            await publisher.start();
+            await publisher.write(['first','second'].map(body=>{return {exchange,routingKey:'record',body,options:{persistent:true}}}));
+            await until(()=>{return accepted;});
+            await second.start();
+            await pause(100);
+            const premature=received.length;
+            const stopped=first.stop();
+            release();
+            await stopped;
+            await until(()=>{return received.length===3;});
+            result={premature,received};
+        } finally {
+            release();
+            await Promise.all([first.stop(),second.stop(),publisher.stop()]);
+        }
+        assert.deepEqual(result,{premature:0,received:['first','first','second']},'Consumers overlapped or redelivery was overtaken');
+    });
+
+    it('retries pending recipients in memory and retains mandatory returns until routing recovers', async function() {
+        this.timeout(30000);
+        const connection=await amqp.connect(url); const channel=await connection.createChannel();
+        const exchange='memory.spool'; const queue='memory.spool.queue';
+        const exchanges=[{name:exchange,type:'direct',options:{durable:true}}];
+        await channel.assertExchange(exchange,'direct',{durable:true}); await channel.assertQueue(queue,{durable:true});
+        await channel.bindQueue(queue,exchange,'record');
+        let online=false; let first;
+        const options={maxBytes:100000,writeTimeoutMs:2000,failureCooldownMs:0,factory(spec) {
+            if (spec.id==='late'&&!online) { throw new Error('recipient offline'); }
+            return amqpSink(url,{...spec.options,retryMs:100,onError() {}});
+        }};
+        try {
+            first=deliveryQueue(options); await first.open();
+            const event={eventId:'original',exchange,routingKey:'record',body:Buffer.from('frozen')};
+            const recipients=['good','late'].map(id=>{return {id,type:'amqp',url:{$secret:id},options:{exchanges}};});
+            await first.accept(event,recipients); assert.deepEqual(await first.drain(),{delivered:1,failed:1});
+            assert.equal(first.status().pending,1); online=true;
+            assert.deepEqual(await first.drain(),{delivered:1,failed:0}); assert.equal(first.status().pending,0);
+            const messages=[await channel.get(queue,{noAck:true}),await channel.get(queue,{noAck:true})];
+            assert.equal(await channel.get(queue,{noAck:true}),false);
+            assert.deepEqual(messages.map(item=>{return [item.content.toString(),item.properties.messageId];}),[['frozen','original'],['frozen','original']]);
+            await first.accept({...event,eventId:'unroutable',routingKey:'missing'},[recipients[0]]);
+            assert.deepEqual(await first.drain(),{delivered:0,failed:1}); assert.equal(first.status().pending,1);
+            await channel.bindQueue(queue,exchange,'missing');
+            assert.deepEqual(await first.drain(),{delivered:1,failed:0});
+            const recovered=await channel.get(queue,{noAck:true}); assert.equal(recovered.properties.messageId,'unroutable');
+            assert.equal(recovered.content.toString(),'frozen'); assert.equal(first.status().pending,0);
+        } finally {
+            await first?.close();
+            await connection.close();
+        }
+    });
+
+    it('groups real mandatory confirmations while retaining returned members and replaying exact bodies',async function(){
+        this.timeout(30000);
+        const connection=await amqp.connect(url);const channel=await connection.createChannel();
+        const exchange='grouped.spool';const queue='grouped.spool.queue';await channel.assertExchange(exchange,'direct',{durable:true});await channel.assertQueue(queue,{durable:true});await channel.bindQueue(queue,exchange,'good');
+        const destinations=[{id:'one',type:'amqp',url,options:{exchanges:[{name:exchange,type:'direct',options:{durable:true}}]}}];
+        const options={maxBytes:100000,failureCooldownMs:0,factory(spec){return amqpSink(spec.url,{...spec.options,onError(){}});}};let first;
+        try{
+            first=deliveryQueue(options);await first.open();
+            await Promise.all(['first','missing','last'].map(eventId=>{return first.accept({eventId,exchange,routingKey:eventId==='missing'?'missing':'good',body:Buffer.from(`frozen-${eventId}`)},destinations);}));
+            assert.deepEqual(await first.drain(),{delivered:2,failed:1});assert.equal(first.status().pending,1);
+            const successful=[await channel.get(queue,{noAck:true}),await channel.get(queue,{noAck:true})];
+            assert.deepEqual(successful.map(item=>{return item.properties.messageId;}),['first','last']);
+            await channel.bindQueue(queue,exchange,'missing');
+            assert.deepEqual(await first.drain(),{delivered:1,failed:0});const replay=await channel.get(queue,{noAck:true});assert.equal(replay.properties.messageId,'missing');assert.equal(replay.content.toString(),'frozen-missing');assert.equal(first.status().pending,0);
+        }finally{await first?.close();await connection.close();}
     });
 
 });

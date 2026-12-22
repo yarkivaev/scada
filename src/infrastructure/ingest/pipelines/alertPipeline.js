@@ -29,9 +29,10 @@ import alertSink from '../sinks/alertSink.js';
 export default function alertPipeline(stomp, pool, config) {
     const sink = alertSink(pool);
     const codec = alertCodec(sink, config.translations || {});
-    const source = stompSource(stomp, '/exchange/scada.alerts', codec,
+    const source = stompSource(stomp, config.alertsDestination || '/exchange/scada.alerts', codec,
         stompOptions(config));
     return {
+        health() { return source.health(); },
         /**
          * Starts the pipeline.
          */

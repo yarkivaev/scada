@@ -55,6 +55,7 @@ function buildScene(requireOperator, extras) {
     };
     const history = alerts(alert, acknowledgedAlert);
     const timeline = {
+        ...(extra.canonical && { canonical: extra.canonical }),
         list: async (options) => {
             captured.listed = options;
             return extra.listed || [];
@@ -65,13 +66,14 @@ function buildScene(requireOperator, extras) {
         stream: () => {
             return { cancel() {} };
         },
-        async rowAt(start) {
+        async rowAt(start, reference) {
+            captured.reference = reference;
             return captured.row
                 ? { ...captured.row, start_time: start }
                 : null;
         },
-        async retag(start, tags, properties, audit) {
-            captured.push({ start, tags, properties, audit });
+        async retag(start, tags, properties, audit, reference) {
+            captured.push({ start, tags, properties, audit, ...(reference ? {reference} : {}) });
         },
         async respond(requestId, body, audit) {
             captured.push({ requestId, body, audit });
@@ -88,7 +90,7 @@ function buildScene(requireOperator, extras) {
         timelineOperator: {
             provider,
             requireOperator,
-            defaultUser: 'hmi-kiosk'
+            defaultUser: 'example-workstation'
         },
         decorateTimeline: extra.decorate
     });
@@ -113,7 +115,81 @@ function paintEmergency(_id, rows) {
     });
 }
 
+describe('canonical timeline identity', function() {
+    it('publishes the catalog ID and revision rather than using the start as identity', async function() {
+        const fieldAnnotations = [{ annotationId: 'field-existing', revision: 2, field: 'note', start: 1000, end: 2000, value: 'inspection' }];
+        const row = { ...staleOff(), segmentId: 'catalog-id', revision: 3, targetRevision: 9, fieldAnnotations };
+        const scene = buildScene(false, { listed: [row] });
+        const res = mockRes();
+        await scene.api.handle(mockReq('', { method: 'GET', url: `/api/v1/machines/${scene.machineId}/segments` }), res);
+        const [item] = JSON.parse(res.body).items;
+        assert.equal(item.segmentId, 'catalog-id');
+        assert.equal(item.revision, 3);
+        assert.equal(item.targetRevision, 9);
+        assert.deepEqual(item.fieldAnnotations, fieldAnnotations);
+    });
+
+    it('sends a canonical edit only to the configured write port and rejects a timestamp-only edit', async function() {
+        const commands = [];
+        const canonical = {
+            async rowById(id) {
+                assert.equal(id, 'catalog-id');
+                return staleOff();
+            },
+            async update(payload, audit) { commands.push({ payload, audit }); return { status: 'updated' }; }
+        };
+        const scene = buildScene(false, { canonical });
+        const address = { method: 'PATCH', url: `/api/v1/machines/${scene.machineId}/segments` };
+        const payload = { segmentId: 'catalog-id', expectedRevision: 3, commandId: 'edit', tags: ['repair'] };
+        const res = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify(payload), address), res);
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(commands[0].payload, payload);
+        assert.equal(commands[0].audit.displayName, 'example-workstation');
+        const rejected = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify({ start: '2026-01-01T00:00:00.000Z', tags: ['repair'] }), address), rejected);
+        assert.equal(rejected.statusCode, 400);
+        assert.equal(commands.length, 1);
+        assert.equal(scene.captured.length, 0, 'legacy timeline was written');
+    });
+
+    it('admits an authenticated field edit and maps an overlapping stale edit to a conflict', async function() {
+        const canonical = {
+            async rowById() { return staleOff(); },
+            async update(payload, audit) {
+                assert.equal(payload.annotationEdits[0].field, 'note');
+                assert.equal(audit.displayName, 'example-workstation');
+                throw Object.assign(new Error('Overlap'), { code: 'MARKUP_CONFLICT' });
+            }
+        };
+        const scene = buildScene(false, { canonical });
+        const request = { segmentId: 'catalog-id', expectedRevision: 3, targetRevision: 9, commandId: 'field',
+            annotationEdits: [{ field: 'note', start: 1000, end: 2000, value: 'inspection' }] };
+        const res = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify(request), {
+            method: 'PATCH', url: `/api/v1/machines/${scene.machineId}/segments`
+        }), res);
+        assert.equal(res.statusCode, 409);
+        assert.equal(JSON.parse(res.body).error.code, 'MARKUP_CONFLICT');
+    });
+});
+
 describe('timelineRoute operator audit', function() {
+    it('passes the displayed phase interval through lookup and operator retag', async function() {
+        const scene = buildScene(false);
+        const start = '2026-08-01T10:00:00Z';
+        const end = '2026-08-01T10:20:00Z';
+        const payload = { start, phase:{start,end,name:'off'}, tags:['repair'] };
+        const res = mockRes();
+        await scene.api.handle(mockReq(JSON.stringify(payload),{
+            method:'PATCH',url:`/api/v1/machines/${scene.machineId}/segments`
+        }),res);
+        assert.equal(res.statusCode,200);
+        const wanted = {start_time:new Date(start),end_time:new Date(end),name:'off'};
+        assert.deepEqual(scene.captured.reference,wanted);
+        assert.deepEqual(scene.captured[0].reference,wanted);
+    });
+
     it('returns 403 when requireOperator is true and operatorId is missing on PATCH', async function() {
         const scene = buildScene(true);
         const res = mockRes();
@@ -216,7 +292,7 @@ describe('timelineRoute decorateTimeline', function() {
         const res = mockRes();
         const start = new Date().toISOString();
         await scene.api.handle(
-            mockReq(JSON.stringify({ start, tags: ['to_ladle'], properties: {}, operatorId: 3 }), {
+            mockReq(JSON.stringify({ start, tags: ['inspection'], properties: {}, operatorId: 3 }), {
                 method: 'PATCH',
                 url: `/api/v1/machines/${scene.machineId}/segments`
             }),
@@ -230,7 +306,7 @@ describe('timelineRoute kinds query', function() {
     it('forwards kinds to timeline list', async function() {
         const scene = buildScene(false, { listed: [] });
         const res = mockRes();
-        const kind = `ladle_${Math.random().toString(36).slice(2, 8)}`;
+        const kind = `axis_${Math.random().toString(36).slice(2, 8)}`;
         await scene.api.handle(
             mockReq('', {
                 method: 'GET',
@@ -259,5 +335,38 @@ describe('timelineRoute kinds query', function() {
             res
         );
         assert.strictEqual(JSON.parse(res.body).items[0].kind, kind, 'GET segments omitted kind');
+    });
+
+    it('does not paint a stale duration-zero end as now', async function() {
+        const origin = 1_701_700_000_000 + Math.floor(Math.random() * 1e8);
+        const staleStart = new Date(origin);
+        const staleEnd = new Date(origin + 1000);
+        const openStart = new Date(origin + 8_000);
+        const scene = buildScene(false, {
+            listed: [
+                {
+                    name: 'on',
+                    start_time: staleStart,
+                    end_time: staleEnd,
+                    duration: 0
+                },
+                {
+                    name: 'on',
+                    start_time: openStart,
+                    end_time: new Date(origin + 8_500),
+                    duration: 0
+                }
+            ]
+        });
+        const res = mockRes();
+        await scene.api.handle(
+            mockReq('', { method: 'GET', url: `/api/v1/machines/${scene.machineId}/segments` }),
+            res
+        );
+        assert.strictEqual(
+            JSON.parse(res.body).items[0].end,
+            staleEnd.toISOString(),
+            'GET painted a stale duration-zero heating as still running'
+        );
     });
 });

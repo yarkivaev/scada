@@ -1,6 +1,8 @@
 import { isAddress } from './expandPattern.js';
 import { clusterOf, objectPath, serverById, serviceOf } from './releaseNodes.js';
 
+const postgresDataDirectory = '/var/lib/postgresql/data/pgdata';
+
 /**
  * Maps one module name onto a chart product.
  *
@@ -13,7 +15,8 @@ import { clusterOf, objectPath, serverById, serviceOf } from './releaseNodes.js'
  */
 function bindOne(name, spec, secret) {
     if (name === 'state_store') {
-        return ['postgres', { enabled: spec.enabled !== false, secret: secret || 'scada-postgres' }];
+        return ['postgres', { data: postgresDataDirectory, ...spec.chart, ...(spec.pgdata !== undefined && { data: spec.pgdata }),
+            enabled: spec.enabled !== false, secret: secret || 'scada-postgres' }];
     }
     if (name === 'message_bus') {
         return ['rabbitmq', { ...spec.chart, enabled: spec.enabled !== false,
@@ -21,6 +24,10 @@ function bindOne(name, spec, secret) {
     }
     if (name === 'telemetry_store') {
         return ['clickhouse', { enabled: spec.enabled !== false }];
+    }
+    if (name === 'mdmesh') {
+        return ['mdmesh', { ...spec.chart, ...(spec.namespace !== undefined && { namespace: spec.namespace }),
+            enabled: spec.enabled !== false }];
     }
     throw new Error(`system document has no module ${name}`);
 }
@@ -30,14 +37,14 @@ function bindOne(name, spec, secret) {
  *
  * @param {object} profile - server profile
  * @param {string|undefined} secret - state-store Secret name
- * @returns {object} postgres, rabbitmq, and clickhouse fragments
+ * @returns {object} postgres, rabbitmq, clickhouse, and mdmesh fragments
  * @example
  *   bindModules({ modules: { telemetry_store: { enabled: true } } }, 'pg');
  */
 export function bindModules(profile, secret) {
     const values = {};
-    Object.keys(profile.modules || {}).forEach((name) => {
-        const [key, value] = bindOne(name, profile.modules[name], secret);
+    Object.entries(profile.modules ?? {}).forEach(([name, spec]) => {
+        const [key, value] = bindOne(name, spec, secret);
         values[key] = value;
     });
     return values;

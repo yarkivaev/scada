@@ -1,0 +1,13 @@
+**
+!package.json
+!package-lock.json
+!index.js
+!src/
+!src/**
+!db/
+!db/**
+!scripts/
+!scripts/scada-install-app
+
+!charts/
+!charts/**

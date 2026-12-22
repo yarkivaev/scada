@@ -241,7 +241,7 @@ describe('analyticsMcp', function() {
 
     it('returns persisted segments when the plant timeline is postgres', async function() {
         const start = new Date('2024-11-02T03:04:05.137Z');
-        const tag = `шлак-α-${Math.floor(Math.random() * 90)}`;
+        const tag = `этап_б-α-${Math.floor(Math.random() * 90)}`;
         const pool = {
             async query() {
                 return {
@@ -257,7 +257,7 @@ describe('analyticsMcp', function() {
                 };
             }
         };
-        const tl = shopWithTimeline(`ихт-${Math.floor(Math.random() * 9000 + 1000)}`, { pool });
+        const tl = shopWithTimeline(`линия-${Math.floor(Math.random() * 9000 + 1000)}`, { pool });
         const { address, mcp, token } = await started({
             ports: {
                 segments() {
@@ -306,11 +306,11 @@ describe('analyticsMcp', function() {
     });
 
     it('returns the supplied tag catalog from plant tags', async function() {
-        const tag = `шлак-α-${Math.floor(Math.random() * 90)}`;
+        const tag = `этап_б-α-${Math.floor(Math.random() * 90)}`;
         const { address, mcp, token } = await started({
             catalog: {
                 entries() {
-                    return [{ id: tag, label: 'Шлак', parent: 'off' }];
+                    return [{ id: tag, label: 'Этап Б', parent: 'off' }];
                 }
             }
         });
@@ -349,13 +349,13 @@ describe('analyticsMcp', function() {
         await mcp.close();
         const text = body.result.contents[0].text;
         assert.strictEqual(
-            text.includes('operator_brigades'),
+            text.includes('fixture_private_table'),
             false,
             'postgres schema listed a plant brigade table'
         );
     });
 
-    it('names topic as the only clickhouse series key', async function() {
+    it('advertises the canonical ClickHouse view with topic as the only series key', async function() {
         const { address, mcp, token } = await started();
         const { body } = await post(address.port, token, {
             id: 15,
@@ -374,17 +374,33 @@ describe('analyticsMcp', function() {
             { columns, name: table.name, notes: table.notes },
             {
                 columns: ['topic', 'ts', 'value'],
-                name: 'scada.metrics',
-                notes: ['topic is the only series key']
+                name: 'scada.metrics_read',
+                notes: ['topic is the only series key', 'Legacy history and canonical telemetry; one row per topic and timestamp']
             },
             'clickhouse schema invented sensor columns or another series key'
         );
     });
 
+    it('advertises full canonical timestamps for gap and count analytics', async function() {
+        const { address, mcp, token } = await started();
+        const { body } = await post(address.port, token, {
+            id: 16,
+            jsonrpc: '2.0',
+            method: 'resources/read',
+            params: { uri: 'plant://schema/clickhouse' }
+        });
+        await mcp.close();
+        const payload = JSON.parse(body.result.contents[0].text);
+        const raw = payload.tables.find((entry) => { return entry.name === 'scada.metrics_raw_read'; });
+        assert.ok(raw, 'MCP must expose full canonical timestamp density for analytics');
+        assert.deepStrictEqual(raw.columns.map((column) => { return column.name; }), ['topic', 'ts', 'value']);
+        assert.ok(raw.notes.some((note) => { return note.includes('count/gap'); }));
+    });
+
     it('puts the overlapping timeline name on a coverage span', async function() {
         const from = '2024-11-02T03:04:05.137Z';
         const to = '2024-11-02T03:04:45.137Z';
-        const phase = `шлак-α-${Math.floor(Math.random() * 90)}`;
+        const phase = `этап_б-α-${Math.floor(Math.random() * 90)}`;
         const { address, mcp, token } = await started({
             ports: {
                 cursor() {

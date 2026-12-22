@@ -10,3 +10,12 @@ export default function resolveSecrets(value, secrets) {
     }
     return Object.fromEntries(Object.entries(value).map(([key, item]) => { return [key, resolveSecrets(item, secrets)]; }));
 }
+
+/** Resolve source credentials at creation, leaving delivery references for the queue resolver. */
+export function withCollectorSecrets(adapter) {
+    return { ...adapter, create(spec, context) {
+        const { sinks, ...source } = spec;
+        return adapter.create({ ...resolveSecrets(source, context.secrets),
+            ...(sinks !== undefined && { sinks: structuredClone(sinks) }) }, context);
+    } };
+}

@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: icht2-supervisor-checkpoint
+  namespace: scada-icht2-rehearsal
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: icht2-supervisor-checkpoint
+  template:
+    metadata:
+      labels:
+        app: icht2-supervisor-checkpoint
+    spec:
+      containers:
+        - name: checkpoint
+          image: SET_EXACT_CANDIDATE_SOKOL_IMAGE_DIGEST
+          command: ["node", "bin/icht-supervisor-checkpoint.js"]
+          ports:
+            - name: http
+              containerPort: 3090
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          env:
+            - name: SCADA_ICHT2_REHEARSAL_SUPERVISOR_NODE
+              value: SET_REHEARSAL_CONTROL_NODE
+            - name: SCADA_ICHT2_REHEARSAL_SUPERVISOR_CHECKPOINT_HOST
+              value: "0.0.0.0"
+            - name: SCADA_ICHT2_REHEARSAL_SUPERVISOR_CHECKPOINT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: icht2-supervisor-checkpoint
+                  key: token
+            - name: SCADA_ICHT2_REHEARSAL_SUPERVISOR_CHECKPOINT_TARGET
+              value: icht2/rehearsal/checkpoint
+            - name: SCADA_ICHT2_REHEARSAL_SUPERVISOR_PRODUCER_TARGET
+              value: icht2/rehearsal/producer
+            - name: SCADA_ICHT2_REHEARSAL_PHASE_TARGET
+              value: icht2/rehearsal/phase
+          envFrom:
+            - secretRef:
+                name: icht2-supervisor-stores
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: icht2-supervisor-checkpoint
+  namespace: scada-icht2-rehearsal
+spec:
+  selector:
+    app: icht2-supervisor-checkpoint
+  ports:
+    - name: http
+      port: 3090
+      targetPort: http

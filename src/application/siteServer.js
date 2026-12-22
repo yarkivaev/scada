@@ -1,4 +1,6 @@
-import { clickhouseSink } from '../infrastructure/streams/index.js';
+import centralMetricsSink from '../infrastructure/ingest/telemetry/centralMetricsSink.js';
+import centralTelemetryPreflight from '../infrastructure/ingest/telemetry/centralTelemetryPreflight.js';
+import centralPolicy from '../infrastructure/ingest/telemetry/centralPolicy.js';
 import supervisorSink from './supervisorSink.js';
 import plantServer from './plantServer.js';
 import plantOperations from './plantOperations.js';
@@ -19,7 +21,10 @@ function stompFromEnv(env) {
         login: env.STOMP_LOGIN || 'guest',
         passcode: env.STOMP_PASSCODE || 'guest',
         host: env.STOMP_HOST || '/',
-        operatorUser: env.HMI_OPERATOR_USER || 'hmi-kiosk'
+        operatorUser: env.HMI_OPERATOR_USER,
+        predeclared: env.SITE_STOMP_PREDECLARED_TOPOLOGY === 'true',
+        timelineDestination: env.SITE_TIMELINE_STOMP_DESTINATION,
+        alertDestination: env.SITE_ALERTS_STOMP_DESTINATION
     };
 }
 
@@ -44,10 +49,11 @@ function mqttSinkForProfile(sink, env) {
     if (!url) {
         throw new Error('CLICKHOUSE_URL or CLICKHOUSE_HOST is required for central MQTT metrics');
     }
-    return clickhouseSink(url, 'scada.metrics');
+    return centralMetricsSink(env);
 }
 
 function startMqtt(sink, env) {
+    if (env.HISTORY_AMQP_ENABLED === 'true' && env.SINK_DB_PROFILE !== 'central') { return undefined; }
     if (!env.MQTT_URL || !env.MQTT_TOPICS) {
         return undefined;
     }
@@ -109,6 +115,18 @@ function siteExtraRoutes(catalog, extraRoutes, syncRoutes) {
     };
 }
 
+function startCentralArchive(env) {
+    if (env.SINK_DB_PROFILE !== 'central' || !centralPolicy(env.CENTRAL_TELEMETRY_POLICY ?? {}).enabled) { return undefined; }
+    const archive = centralMetricsSink(env);
+    void archive.start().catch(() => { return undefined; });
+    return archive;
+}
+async function runSiteSink(sink, http, env) {
+    await sink.run(http);
+    if (env.SINK_DB_PROFILE === 'central') { await centralTelemetryPreflight(env); }
+    return startCentralArchive(env);
+}
+
 /**
  * Unified site process: supervisor-sink HTTP, plant API, and optional MQTT ingest.
  *
@@ -120,7 +138,7 @@ function siteExtraRoutes(catalog, extraRoutes, syncRoutes) {
  */
 export default async function siteServer(config) {
     const env = collectionEnvironment(config);
-    const sink = supervisorSink(env);
+    const sink = supervisorSink(env, { ...config.sinkOptions, stateData: config.stateData });
     const ops = bindSiteOperations(sink, config.kindSources || config.operationSources);
     const http = edgeApi(sink.dataAccess, {
         port: sink.apiPort,
@@ -132,7 +150,7 @@ export default async function siteServer(config) {
         pool: sink.pool,
         runRetention
     });
-    await sink.run(http);
+    const centralTelemetry = await runSiteSink(sink, http, env);
     const mqtt = startCollection(config, () => { return startMqtt(sink, env); });
     const telemetry = startCollection(config, () => { return startTelemetryIngest(
         env,
@@ -152,6 +170,7 @@ export default async function siteServer(config) {
         port: config.port || parseInt(env.PORT || '3000', 10),
         basePath,
         translations: config.translations,
+        tagCatalog: config.tagCatalog,
         requirePool: config.requirePool,
         stomp: stompFromEnv(env),
         plantFactory: plantFactoryWithOperations(config.plantFactory, ops, sink),
@@ -161,5 +180,5 @@ export default async function siteServer(config) {
         owners: config.owners,
         decorateTimeline: config.decorateTimeline
     });
-    return { sink, plant, mqtt, telemetry, operationSync, operatorsSync: catalog.sync };
+    return { sink, sinkHttp:http, plant, mqtt, telemetry, centralTelemetry, operationSync, operatorsSync: catalog.sync };
 }

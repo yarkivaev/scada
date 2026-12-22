@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { deploymentKube } from './deploymentKube.js';
 
 /** Retire only explicit Deployments with a single exact app label selector. */
 function validateRetirements(plan) {
@@ -15,24 +16,30 @@ function validateRetirements(plan) {
     }
 }
 
-/** Validates the target before helm or kubectl can fall back to a default. */
-function validate(plan, action) {
+export function requireReleaseAction(action) {
     if (!['render', 'check', 'diff', 'apply', 'adopt', 'check-adoption'].includes(action)) {
         throw new Error('action must be render, check, diff or apply (adopt/check-adoption for migration)');
     }
+}
+
+/** Validates the target before helm or kubectl can fall back to a default. */
+function validate(plan, action) {
+    requireReleaseAction(action);
     const fields = action === 'render' ? ['chart', 'release', 'namespace'] : ['chart', 'release', 'namespace', 'context', 'fieldManager'];
     validateRetirements(plan);
+    if (plan.podsAbsentBeforeApply !== undefined && (!Array.isArray(plan.podsAbsentBeforeApply)
+        || plan.podsAbsentBeforeApply.some((selector) => {
+            return typeof selector !== 'string' || !/^[A-Za-z0-9_./-]+=[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_./-]+=[A-Za-z0-9_.-]+)*$/u.test(selector);
+        }))) { throw new Error('podsAbsentBeforeApply requires exact equality label selectors'); }
+    if (plan.transformManifests !== undefined && typeof plan.transformManifests !== 'function') {
+        throw new TypeError('transformManifests must be a function');
+    }
+    if (plan.beforeApply !== undefined && typeof plan.beforeApply !== 'function') {
+        throw new Error('beforeApply must be a function');
+    }
     fields.forEach((key) => {
         if (typeof plan[key] !== 'string' || !plan[key].trim()) { throw new Error(`release requires ${key}`); }
     });
-}
-
-/** Every Kubernetes command, including the post-rollout hook, shares this target. */
-function kubeAt(plan, execute) {
-    return (args, input, capture = false) => {
-        return execute('kubectl', ['--context', plan.context, '--namespace', plan.namespace, ...args],
-            { input, encoding: 'utf8', stdio: ['pipe', capture ? 'pipe' : 'inherit', 'inherit'] });
-    };
 }
 
 function applyWith(kube, manifests, flags, checkOnly) {
@@ -63,8 +70,21 @@ function preflightRetirements(plan, action, kube, manifests) {
     }
 }
 
+/** Live gates run only for mutating actions, after all staged dry-runs. */
+function gateApply(plan, action, kube) {
+    if (['apply', 'adopt'].includes(action)) {
+        for (const selector of plan.podsAbsentBeforeApply || []) {
+            if (kube(['get', 'pods', '-l', selector, '-o', 'name'], undefined, true).trim()) {
+                throw new Error(`pods remain for ${selector}`);
+            }
+        }
+        plan.beforeApply?.(plan, kube);
+    }
+}
+
 /** Adopt legacy fields, then enforce the complete manifest before waiting for rollouts. */
 function applyRelease(plan, action, kube, manifests) {
+    gateApply(plan, action, kube);
     preflightRetirements(plan, action, kube, manifests);
     if (['adopt', 'check-adoption'].includes(action)) {
         applyWith(kube, manifests, ['--field-manager=kubectl-client-side-apply'], action === 'check-adoption');
@@ -79,6 +99,12 @@ function applyRelease(plan, action, kube, manifests) {
     return '';
 }
 
+export function renderRelease(plan, execute = execFileSync) {
+    const manifests = execute('helm', ['template', plan.release, plan.chart, '--namespace', plan.namespace, '-f', '-'],
+        { input: JSON.stringify(plan.values), encoding: 'utf8' });
+    return plan.transformManifests ? plan.transformManifests(manifests) : manifests;
+}
+
 /**
  * Renders a Helm release and executes the selected kubectl action synchronously.
  * Supply chart, release, namespace and values. Cluster actions additionally require
@@ -86,14 +112,16 @@ function applyRelease(plan, action, kube, manifests) {
  * resource/name references. Optional retirements are { workload: "deployment/name",
  * selector: "app=label" }; callers bind these to the old declarative app. They are
  * removed after preflight and before any writes, with no selected pods remaining.
+ * podsAbsentBeforeApply equality selectors must have no pods before any mutation.
+ * transformManifests(manifests) projects the same Helm output for all actions.
+ * beforeApply(plan, kube) provides caller-owned live gates; throwing stops writes.
  * afterReady(plan, kube) runs after a successful apply.
  */
 export default function executeRelease(plan, action = 'render', execute = execFileSync) {
     validate(plan, action);
-    const manifests = execute('helm', ['template', plan.release, plan.chart, '--namespace', plan.namespace, '-f', '-'],
-        { input: JSON.stringify(plan.values), encoding: 'utf8' });
+    const manifests = renderRelease(plan, execute);
     if (action === 'render') { return manifests; }
-    const kube = kubeAt(plan, execute);
+    const kube = deploymentKube(plan, execute);
     for (const resource of plan.prerequisites || []) { kube(['get', resource, '-o', 'name']); }
     if (action === 'diff') {
         return kube(['diff', '--server-side', `--field-manager=${plan.fieldManager}`, '-f', '-'], manifests);

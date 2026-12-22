@@ -14,13 +14,17 @@ import streamNameFromTopic from './streamNameFromTopic.js';
  */
 export function acceptTelemetryDeliver(codec, fields, content, onSeen) {
     const record = deliverToMqttRecord(fields, content);
-    if (typeof onSeen === 'function') {
+    function seen() {
+        if (typeof onSeen !== 'function') { return; }
         const name = streamNameFromTopic(record.topic);
         if (name) {
             onSeen(name);
         }
     }
-    return codec.accept({ topic: record.topic, payload: record.payload.toString() });
+    const accepted = codec.accept({ topic: record.topic, payload: record.payload.toString() });
+    if (accepted?.then) { return accepted.then((value) => { seen(); return value; }); }
+    seen();
+    return accepted;
 }
 
 /**
@@ -56,11 +60,26 @@ export function telemetryConsumer(codec, channel, onSeen) {
  */
 export default function amqpMetricsIngest(amqpUrl, queue, sink, options = {}) {
     const prefetch = options.prefetch || 32;
-    const collector = ingestBatch(sink, options);
-    const codec = metricsCodec(collector);
+    // Unacknowledged deliveries occupy the broker window until the batch commits.
+    // A larger batch can never fill and would throttle ingestion to the flush timer.
+    const size = Math.min(options.size ?? 100, prefetch);
+    const collector = ingestBatch(sink, { ...options, size });
+    const codec = metricsCodec(collector, console, { requireTimestamp: sink.requireTimestamp === true });
+    let retirement;
     const session = amqpSource(amqpUrl, queue, {
-        accept(delivery) {
-            return acceptTelemetryDeliver(codec, delivery.fields, delivery.content, options.onSeen);
+        async accept(delivery) {
+            try {
+                return await acceptTelemetryDeliver(codec, delivery.fields, delivery.content, options.onSeen);
+            } catch (error) {
+                if (options.onFatal && !retirement && collector.status().failed) {
+                    // Closing the channel returns unconfirmed deliveries to the broker.
+                    // Do not await here: closing drains this delivery callback.
+                    retirement = session.stop();
+                    void retirement.catch(() => { return undefined; });
+                    options.onFatal(error);
+                }
+                throw error;
+            }
         }
     }, { ...options, prefetch });
     return {
@@ -68,7 +87,7 @@ export default function amqpMetricsIngest(amqpUrl, queue, sink, options = {}) {
             return session.start();
         },
         async stop() {
-            await session.stop();
+            await (retirement ?? session.stop());
             await collector.stop();
         }
     };

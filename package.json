@@ -1,6 +1,6 @@
 {
   "name": "@yarkivaev/scada",
-  "version": "2.4.0",
+  "version": "2.40.5",
   "description": "SCADA domain objects, state persistence, and plant monitoring",
   "repository": {
     "type": "git",
@@ -19,17 +19,29 @@
     "./opcua": "./src/infrastructure/opcua/index.js",
     "./opcua/config": "./src/infrastructure/opcua/config.js",
     "./runtime": "./src/application/runtime/index.js",
-    "./streams": "./src/infrastructure/streams/index.js"
+    "./testing/bounded-queue": "./src/testing/boundedQueue.js",
+    "./streams": "./src/infrastructure/streams/index.js",
+    "./control": "./src/application/control/index.js",
+    "./segment-state": "./src/application/segmentState/index.js",
+    "./stream-processing": "./src/application/streamProcessing/index.js",
+    "./mdmesh": "./src/infrastructure/mdmesh/index.js",
+    "./deployment": "./src/infrastructure/deploy/index.js",
+    "./deployment/high-availability": "./src/infrastructure/deploy/highAvailability/index.js",
+    "./site/runtime": "./src/application/siteRuntime/index.js",
+    "./http/site-access": "./src/infrastructure/http/edge/siteAccess.js"
   },
   "bin": {
     "modbus-to-mqtt": "./src/bin/modbus-to-mqtt.js",
     "supervisor-sink": "./src/bin/supervisor-sink.js",
-    "scada-collector": "./src/bin/collector.js"
+    "scada-collector": "./src/bin/collector.js",
+    "scada-controller": "./src/bin/controller.js",
+    "scada": "./src/bin/scada.js"
   },
   "scripts": {
     "test": "mocha --exit 'test/**/test*.js'",
     "test:deep": "mocha --exit 'test/domain/**/test*.js' 'test/infrastructure/ingest/**/test*.js'",
     "coverage": "c8 --all --src src npm test",
+    "prepack": "sh stream-processing/resolve-dependencies.sh",
     "lint": "eslint . && node scripts/check-eo-names.mjs",
     "lint:fix": "eslint . --fix",
     "lint:eo": "node scripts/check-eo-names.mjs"
@@ -38,9 +50,10 @@
     "@clickhouse/client": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.24.3",
     "@yarkivaev/simple-server": "1.0.2",
-    "@yarkivaev/source-to-sink": "2.0.0",
+    "@yarkivaev/source-to-sink": "^2.0.1",
     "amqplib": "^0.10.9",
     "better-sqlite3": "^11.0.0",
+    "js-yaml": "4.2.0",
     "modbus-serial": "^8.0.0",
     "mqtt": "^5.0.0",
     "node-opcua": "2.179.0",
@@ -62,6 +75,14 @@
     "index.js",
     "charts/",
     "db/",
+    "stream-processing/src/main/scala/",
+    "stream-processing/src/main/resources/",
+    "stream-processing/project/plugins.sbt",
+    "stream-processing/vendor/",
+    "stream-processing/dependencies/stream-worker.jar",
+    "stream-processing/stream-worker.lock",
+    "stream-processing/dependencies/timeline-segmentation.jar",
+    "stream-processing/timeline-segmentation.lock",
     "src/"
   ],
   "engines": {

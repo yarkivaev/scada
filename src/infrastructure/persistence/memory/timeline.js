@@ -1,3 +1,4 @@
+import { uniquePhase } from '../../../domain/segment/phaseReference.js';
 import timeline from '../../../domain/timeline/timeline.js';
 
 /**
@@ -34,7 +35,8 @@ export default function memoryTimelineStore() {
                     return true;
                 });
             },
-            rowAt(start) {
+            rowAt(start, reference) {
+                if (reference) { return uniquePhase(items,reference); }
                 return items.find((item) => {
                     return item.start_time.getTime() === start.getTime();
                 }) || null;
