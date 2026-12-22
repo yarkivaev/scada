@@ -54,16 +54,28 @@ async function consumeWindow(channel, { after, signal, apply }, stream, incarnat
     } finally { await messages.return(); }
 }
 
+function replayOptions(url, tls) {
+    if (tls === undefined) { return { timeout: 5000 }; }
+    const endpoint = new URL(url);
+    const { ca, cert, key } = tls ?? {};
+    if (endpoint.protocol !== 'amqps:' || !endpoint.hostname ||
+        ![ca, cert, key].every(value => { return Buffer.isBuffer(value) && value.length > 0; }) ||
+        Object.keys(tls).some(name => { return !['ca', 'cert', 'key'].includes(name); })) {
+        throw new TypeError('Invalid replay TLS credentials or endpoint');
+    }
+    return { timeout: 5000, ca, cert, key, servername: endpoint.hostname, rejectUnauthorized: true };
+}
+
 /**
  * Read a bounded window directly from a predeclared RabbitMQ Stream.
  * Resume from the last durable delivery and verify it before applying new data.
  * The callback finishes the window by returning true and must be durable before it resolves.
  */
-export default async function rabbitStreamReplay({ url, stream, incarnation }, options) {
+export default async function rabbitStreamReplay({ url, stream, incarnation, tls }, options) {
     if (options.after && options.after.incarnation !== incarnation) {
         throw Object.assign(new Error('The saved position belongs to a different stream incarnation'), { code: 'STREAM_IDENTITY_CHANGED' });
     }
-    const connection = await amqp.connect(url, { timeout: 5000 });
+    const connection = await amqp.connect(url, replayOptions(url, tls));
     connection.on('error', () => {
         // The channel close ends the replay window.
     });
