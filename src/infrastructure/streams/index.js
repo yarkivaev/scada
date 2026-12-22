@@ -19,3 +19,7 @@ export { default as boundedTextFrames } from './boundedTextFrames.js';
 export { default as windowPublication } from './windowPublication.js';
 export { default as watchCurrentReading } from './watchCurrentReading.js';
 export { default as pollSnapshot } from './pollSnapshot.js';
+export { jsonDigest } from '../replication/canonicalJSON.js';
+export { operationPacket, operationReceipt, relayOperation, operationAcceptance } from '../sync/operationPacket.js';
+export { pgOperationAcceptance, operationJournalDDL } from '../persistence/pg/operationAcceptance.js';
+export { default as rabbitStreamReplay } from './rabbitStreamReplay.js';
