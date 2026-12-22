@@ -3,7 +3,7 @@
 # Keep local checks independent of the container-backed persistence and broker fixtures.
 test-fast:
 	npm run lint
-	./node_modules/.bin/mocha --exit test/application/test_plantServerTimeline.js \
+	./node_modules/.bin/mocha --exit 'test/application/monitoring/test*.js' test/application/test_plantServerTimeline.js \
 		test/domain/timeline/test_taggedCycleWindows.js \
 		test/infrastructure/persistence/sqlite/test_metricBlock.js \
 		test/infrastructure/persistence/clickhouse/test_metricsQuery.js \
