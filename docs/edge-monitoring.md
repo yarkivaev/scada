@@ -39,3 +39,16 @@ const prometheusText = samples.render();
 ```
 
 Use periodic mode only for an expected recurring success. For input, pending counts operations without a verified outcome. Zero pending needs explicit evidence. Retain integrity faults at the source until reconciled. An empty registry or missing age is not a successful operation. Scope each series to one active producer per stage. Keep standby and replay observations separate.
+
+### Grafana incident rules
+
+Use `grafanaIncidents(profile, { observers: ['local', 'remote'], origin: 'https://metrics.example' })`
+for a Grafana file provisioning group. Render as YAML or JSON, escaping Grafana label templates
+if a second templating engine is involved. Default output is paused. Supply the boolean
+`live: true` only after validating the destination, inventory, existing silences and duplicate delivery.
+Keep a stable installation id. Group by installation and incident and continue to the operational receiver.
+
+Only listed voters count, once each. Loss of observation can prevent quorum confirmation even when
+writes work. Disk checks cover the root mount only. A terminal requires a stale application report
+and full loss from both named observers. Missing observers require independent monitoring.
+Inspect the profile's shadow rules for missing series. Last state retention cannot detect loss of Grafana.
