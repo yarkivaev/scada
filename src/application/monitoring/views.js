@@ -1,3 +1,4 @@
+import { centralPanels } from './central.js';
 import { matrix } from './matrix.js';
 import { transportPanels } from './transport.js';
 import { select, signals } from './queries.js';
@@ -84,6 +85,7 @@ function resources(profile, data) {
         ['RabbitMQ · без подтверждения потребителя', `topk(10, ${queue('rabbitmq_detailed_queue_messages_unacked')})`, 'short', '{{edge_id}} · {{queue}}', true],
         ['Чтение с диска', `rate(${data.node('node_disk_read_bytes_total')}[5m])`, 'Bps', '{{instance}} {{device}}', true],
         ['Запись на диск', `rate(${data.node('node_disk_written_bytes_total')}[5m])`, 'Bps', '{{instance}} {{device}}', true],
+        ...centralPanels(profile.central),
         ...transportPanels(profile)
     ];
 }

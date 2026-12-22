@@ -71,3 +71,13 @@ An optional `coverage` list adds a native Grafana alert list for the installatio
 ```
 
 Use overview, paths or resources. Keep labels specific to one expected target. Use at most 12 groups of 12 named items. Active signals must be binary (default metric up). Every returned sample must be fresh and equal to one. Missing, stale or future timestamps give unknown. A planned target stays disconnected until admitted in the profile and unexpected visibility is flagged. Sample freshness measures the age of the Prometheus sample. For cached readings and actual processing progress use stage timestamps and budgets. An exporter responding successfully does not establish end-to-end health.
+
+### Central receiver
+
+An optional dedicated namespace adds pod readiness, restarts, RSS, CPU, remaining space and an hourly trend to Resources. Select only mounted claims. The desired warning and critical percentages apply to the fraction unavailable to the workload, including reserved space.
+
+```json
+{"central":{"namespace":"receiver","volumes":[{"claim":"data-0","warning":60,"critical":75}]}}
+```
+
+Use kube-state-metrics, kubelet volume stats under kubernetes-nodes and cAdvisor under kubernetes-nodes-cadvisor. Missing volume samples have a separate shadow rule. The warning calls for review of new admissions. The critical Grafana incident requires explicit live activation. Neither changes traffic. Check consumer acknowledgements separately before declaring recovery.

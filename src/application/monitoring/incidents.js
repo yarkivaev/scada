@@ -1,3 +1,4 @@
+import { volumeIncident } from './central.js';
 import { monitoring } from './profile.js';
 import { select } from './queries.js';
 
@@ -26,6 +27,7 @@ function criteria(profile, observers) {
     checks.push(['disk', 'Критический остаток на диске', 'instance', '2m', '5m',
         `min by(instance) (${disk('avail')} / ${disk('size')}) < bool 0.05`,
         'На корневом томе осталось меньше 5%. Проверьте рост журналов и свободное место.']);
+    if (profile.central) { checks.push(volumeIncident(profile.central)); }
     if (devices.length) {
         if (!Array.isArray(observers) || new Set(observers).size !== 2 || observers.length !== 2 ||
             observers.some(id => { return typeof id !== 'string' || !/^[a-zA-Z0-9_.-]{1,96}$/u.test(id); })) {

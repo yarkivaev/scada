@@ -1,3 +1,4 @@
+import { central } from './central.js';
 import { coverage } from './coverage.js';
 import { inventory } from './stages.js';
 import { dashboards } from './views.js';
@@ -30,7 +31,7 @@ export function monitoring(input) {
         throw new TypeError('Expected a local Grafana path');
     }
     const profile = {
-        coverage: input.coverage ?? [],
+        central: central(input.central), coverage: input.coverage ?? [],
         journalInstances: roster(input.journalInstances ?? []),
         stages: inventory(input.stages ?? []),
         basePath, site: identifier(input.site ?? input.id),
