@@ -1,8 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { jsonDigest } from '../replication/canonicalJSON.js';
 
 const name = z.string().min(1).max(1024);
 const part = name.regex(/^[A-Za-z0-9_.:-]+$/u);
+const messageId = z.string().min(1).max(255);
 const positive = z.int().positive();
 const value = z.strictObject({
     machine:name,kind:name,occurred_at:z.iso.datetime({offset:true}),
@@ -14,12 +16,13 @@ const change = z.discriminatedUnion('op', [
 ]);
 const packetSchema = z.strictObject({
     domain:part,sourceId:part,incarnation:part,revision:positive,commandId:name,
-    eventId:z.string(),changes:z.array(change).min(1)
+    eventId:messageId,changes:z.array(change).min(1)
 });
-const receiptSchema = z.strictObject({eventId:name.max(2100),digest:z.string().regex(/^[0-9a-f]{64}$/u),revision:positive});
+const receiptSchema = z.strictObject({eventId:messageId,digest:z.string().regex(/^[0-9a-f]{64}$/u),revision:positive});
 
 export function operationPacket(input) {
     const packet = packetSchema.parse(input);
+    if (!isDeepStrictEqual(input,packet)) { throw new Error('LOSSY_OPERATION_PACKET'); }
     const {sourceId,incarnation,revision,eventId} = packet;
     if (eventId !== `${sourceId}/${incarnation}/${revision}`) { throw new Error('INVALID_OPERATION_ID'); }
     return packet;

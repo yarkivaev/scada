@@ -54,3 +54,18 @@ describe('committed operation packet', () => {
         assert.deepEqual(applied,[first]);
     });
 });
+
+describe('lossless packet identity',()=>{
+    it('rejects payload members silently discarded by validation',()=>{
+        const event = structuredClone(first);
+        event.changes[1].value.payload = JSON.parse('{"nested":[{"__proto__":1}]}');
+        assert.throws(()=>{ streams.operationPacket(event); });
+    });
+    it('requires the entire event ID to fit the AMQP short string',()=>{
+        const valid={...first,sourceId:'a'.repeat(250),eventId:`${'a'.repeat(250)}/v1/2`};
+        assert.equal(streams.operationReceipt(valid).eventId.length,255);
+        const sourceId='a'.repeat(251);
+        const event={...first,sourceId,eventId:`${sourceId}/v1/2`};
+        assert.throws(()=>{ streams.operationPacket(event); });
+    });
+});
