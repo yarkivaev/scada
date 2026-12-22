@@ -1,3 +1,4 @@
+import { coverage } from './coverage.js';
 import { inventory } from './stages.js';
 import { dashboards } from './views.js';
 import { rules } from './rules.js';
@@ -29,6 +30,7 @@ export function monitoring(input) {
         throw new TypeError('Expected a local Grafana path');
     }
     const profile = {
+        coverage: input.coverage ?? [],
         journalInstances: roster(input.journalInstances ?? []),
         stages: inventory(input.stages ?? []),
         basePath, site: identifier(input.site ?? input.id),
@@ -49,5 +51,5 @@ export function monitoring(input) {
     if (profile.journalInstances.some(id => { return !profile.nodes.includes(id); })) {
         throw new Error('Unknown journal instance');
     }
-    return { dashboards: dashboards(profile), rules: rules(profile) };
+    return { dashboards: coverage(dashboards(profile), profile), rules: rules(profile) };
 }

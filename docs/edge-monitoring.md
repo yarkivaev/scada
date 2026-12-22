@@ -58,3 +58,16 @@ Enable journal freshness checks only by listing both `journalInstances` and `dom
 Each listed instance must report each named domain. A failed checkpoint read, missing series, future
 timestamp or expired snapshot results in a shadow warning. Keep an intentionally closed export out
 of the receipt checks. A journal revision can be a local export counter, not a document version.
+
+### Signal coverage
+
+An optional `coverage` list adds a native Grafana alert list for the installation's live Edge P1 instances and named groups of instant observations. It creates no notification policies or additional scrapes.
+
+```json
+{"coverage":[{"view":"paths","title":"Terminal signals","items":[
+  {"name":"Station 1","metric":"tablet_ui_responsive","labels":{"device":"station-1"}},
+  {"name":"New sender","planned":true,"labels":{"job":"sender","instance":"sender:9818"}}
+]}]}
+```
+
+Use overview, paths or resources. Keep labels specific to one expected target. Use at most 12 groups of 12 named items. Active signals must be binary (default metric up). Every returned sample must be fresh and equal to one. Missing, stale or future timestamps give unknown. A planned target stays disconnected until admitted in the profile and unexpected visibility is flagged. Sample freshness measures the age of the Prometheus sample. For cached readings and actual processing progress use stage timestamps and budgets. An exporter responding successfully does not establish end-to-end health.
