@@ -3,6 +3,8 @@ import follow from './follow.js';
 import stompLifecycle from './stompLifecycle.js';
 import deadline from './deadline.js';
 import { acceptStomp, readStomp, stompSettings } from './stompBody.js';
+import { streamSubscription } from './streamSubscriptions.js';
+import amqpStreamSource from './amqpStreamSource.js';
 
 /**
  * Idle state for STOMP source.
@@ -154,7 +156,16 @@ function watchConnection(failover, lifecycle) {
   failover.on('error', (error) => { lifecycle.transition('degraded'); lifecycle.report(error); });
 }
 
-export default function stompSource(url, destination, collector, options = {}) {
+function mappedStreamSource(destination,collector,options,mapped) {
+  if (!mapped.url) { throw new Error('AMQP endpoint required for a migrated STOMP subscription'); }
+  const stream=amqpStreamSource(mapped.url,mapped.queue,{accept(record) {
+    return collector.accept({destination,payload:record.content.toString('utf8'),
+      settle:{ack(){ record.ack(); },nack(requeue=true){ record.reject(requeue); }}});
+  }},{...options,ackMode:options.manualAck?'manual':undefined,...mapped.options});
+  return {...stream,fail(error) { stream.fail(error);options.onFatal?.(error); }};
+}
+
+function stompQueueSource(url,destination,collector,options) {
   if (typeof url !== 'string' || url.length === 0) {
     throw new Error('URL must be a non-empty string');
   }
@@ -203,4 +214,9 @@ export default function stompSource(url, destination, collector, options = {}) {
       });
     }
   };
+}
+
+export default function stompSource(url,destination,collector,options={}) {
+  const mapped=streamSubscription('stomp',destination);
+  return mapped?mappedStreamSource(destination,collector,options,mapped):stompQueueSource(url,destination,collector,options);
 }

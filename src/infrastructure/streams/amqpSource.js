@@ -1,5 +1,7 @@
 /* eslint-disable no-await-in-loop */
 import amqpSession from './amqpSource/session.js';
+import amqpStreamSource from './amqpStreamSource.js';
+import { streamSubscription } from './streamSubscriptions.js';
 import budgetAccept from './budgetAccept.js';
 
 function capacity(options) {
@@ -96,8 +98,7 @@ async function topology(channel, queue, options) {
     return name;
 }
 /** Delivers AMQP records, acknowledging only after collector acceptance. */
-export default function amqpSource(url, queue, collector, options = {}) {
-    if (!collector || typeof collector.accept !== 'function') { throw new Error('Collector must have an accept() method'); }
+function queueSource(url, queue, collector, options) {
     const settings = capacity(options);
     if (settings.predeclared && (!queue || settings.exchanges?.length || settings.bindings?.length || settings.queueOptions)) {
         throw new TypeError('A predeclared AMQP source requires a queue name and forbids topology declarations');
@@ -123,4 +124,11 @@ export default function amqpSource(url, queue, collector, options = {}) {
     }, { ...settings, drain() { return Promise.all([...pending]); } });
     state.session = session;
     return session;
+}
+
+export default function amqpSource(url,queue,collector,options={}) {
+    if (!collector || typeof collector.accept!=='function') { throw new Error('Collector must have an accept() method'); }
+    const mapped=streamSubscription('amqp',queue);
+    if (mapped) { return amqpStreamSource(mapped.url??url,mapped.queue,collector,{...options,...mapped.options}); }
+    return options.streamCursor?amqpStreamSource(url,queue,collector,options):queueSource(url,queue,collector,options);
 }

@@ -11,6 +11,8 @@ export { default as mqttSink } from './mqttSink.js';
 export { default as sqliteSink } from './sqliteSink.js';
 export { default as amqpSink } from './amqpSink.js';
 export { default as amqpSource } from './amqpSource.js';
+export { default as amqpStreamSource } from './amqpStreamSource.js';
+export { configureStreamSubscriptions } from './streamSubscriptions.js';
 export { default as amqpSession } from './amqpSource/session.js';
 export { default as serialSource } from './serialSource.js';
 export { default as framedSerialSource } from './framedSerialSource.js';
