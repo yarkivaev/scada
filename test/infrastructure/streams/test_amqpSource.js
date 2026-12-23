@@ -226,3 +226,59 @@ it('disposes a late connection before opening its replacement consumer', async (
     await source.stop();
     assert.deepEqual(result, { closed: true, subscribed: true }, 'Late connection survived or replacement consumer was not subscribed');
 });
+
+describe('AMQP Stream checkpoints',()=>{
+    function delivery(offset,value) {
+        return {content:Buffer.from(value),fields:{routingKey:'sample'},properties:{headers:{'x-stream-offset':offset}}};
+    }
+
+    function streamBroker() {
+        const fake=broker();
+        fake.channel.checkQueue=async()=>{};
+        fake.channel.consume=async(queue,callback,options)=>{
+            fake.channel.deliver=callback;
+            fake.channel.offset=options.arguments['x-stream-offset'];
+            return {consumerTag:'stream'};
+        };
+        fake.channel.ack=record=>{ fake.events.push(record.properties.headers['x-stream-offset']); };
+        return fake;
+    }
+
+    it('commits only the contiguous applied prefix and resumes by confirming its anchor',async()=>{
+        const fake=streamBroker();
+        let current=null;
+        const checkpoint={
+            async load(){ return current; },
+            async commit(previous,next){ assert.deepEqual(previous,current);current=next; }
+        };
+        let release;
+        const first=delivery(0,'first');
+        const second=delivery(1,'second');
+        const source=amqpSource('amqp://test','stream',{accept(record){
+            if (record.content.toString()==='first') { return new Promise(resolve=>{ release=resolve; }); }
+            return Promise.resolve();
+        }},{streamCursor:checkpoint,connect:async()=>{ return fake.connection; }});
+        await source.start();
+        const pending=fake.channel.deliver(first);
+        await fake.channel.deliver(second);
+        assert.equal(current,null);
+        assert.deepEqual(fake.events,[]);
+        release();
+        await pending;
+        assert.equal(current.offset,1);
+        assert.deepEqual(fake.events,[0,1]);
+        await source.stop();
+
+        const replacement=streamBroker();
+        const applied=[];
+        const restored=amqpSource('amqp://test','stream',{accept(record){ applied.push(record.content.toString()); }},
+            {streamCursor:checkpoint,connect:async()=>{ return replacement.connection; }});
+        await restored.start();
+        assert.equal(replacement.channel.offset,1);
+        await replacement.channel.deliver(second);
+        await replacement.channel.deliver(delivery(2,'third'));
+        assert.deepEqual(applied,['third']);
+        assert.equal(current.offset,2);
+        await restored.stop();
+    });
+});
