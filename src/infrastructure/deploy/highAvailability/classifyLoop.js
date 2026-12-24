@@ -142,11 +142,11 @@ export function reply(req, res, nodeId, state) {
 function failed(error) { process.stderr.write(`classify gate: ${error.name}\n`); }
 
 /** Read reports, publish one choice per group, and apply this node's steps. */
-export function openClassify(ctx) {
+export function openClassify(ctx, observe = (run) => { return run; }) {
     const state = { record: {}, ready: false };
     const local = ctx.rules.local?.[ctx.env.CONTROL_NODE_ID] ?? {};
     return serveReconciliation({
-        run() { return cycle(state, { ...ctx, local }); },
+        run: observe(() => { return cycle(state, { ...ctx, local }); }),
         respond(req, res) { reply(req, res, ctx.env.CONTROL_NODE_ID, state); },
         port: Number(ctx.env.CONTROL_CLASSIFY_PORT),
         onError: failed
