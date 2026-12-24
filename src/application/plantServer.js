@@ -132,7 +132,8 @@ export default async function plantServer(config) {
     const stomp = config.stomp && { ...config.stomp, ...siteSubscriptionDestinations(config.stomp) };
     const { alerts, userDecisions: decisions, segments: retags, closeAlerts } = await initStomp(stomp, config.translations, config.requirePool);
     const p = await config.plantFactory({ alerts, userDecisions: decisions, segments: retags });
-    const segments = wireTimelineSegments(stomp, p);
+    const external = process.env.SINK_DB_PROFILE === 'central' && process.env.EXTERNAL_SEGMENT_PROJECTION === 'true';
+    const segments = external ? undefined : wireTimelineSegments(stomp, p);
     const clock = virtualClock(() => {
         return new Date();
     });

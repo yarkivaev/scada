@@ -21,3 +21,4 @@ export { startEdgeReceivers, edgeHistoryEnvironment } from './edgeIngress.js';
 export { default as backfillOperationPayloads } from './backfillOperationPayloads.js';
 export { default as orderedRows } from '../../infrastructure/persistence/pg/orderedRows.js';
 export { default as segmentProjection } from './segmentProjection.js';
+export { default as decisionProjection } from './decisionProjection.js';

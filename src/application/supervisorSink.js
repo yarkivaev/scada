@@ -99,6 +99,7 @@ export function readDeploymentConfig(env) {
         retentionDays: parseInt(env.RETENTION_DAYS || '30', 10),
         migrationsDir: path.join(root, 'db', 'migrations'),
         requestTimeoutMs: parseRequestTimeoutMs(env.REQUEST_TIMEOUT_MS),
+        externalSegments: env.SINK_DB_PROFILE === 'central' && env.EXTERNAL_SEGMENT_PROJECTION === 'true',
         pipelines: env.COLLECTOR_MODE !== 'external' && env.SINK_PIPELINES !== 'false',
         pipeline: {
             acceptReplicaSegments: env.SINK_DB_PROFILE === 'central' || env.SEGMENT_REPLICA_WRITES === 'true',
@@ -128,7 +129,7 @@ export function readDeploymentConfig(env) {
 }
 
 function startPipelines(cfg, pool, health, recipient) {
-    const pipelines = [segmentPipeline(cfg.stomp, cfg.postgres, pool, cfg.pipeline, recipient),
+    const pipelines = cfg.externalSegments ? [alertPipeline(cfg.stomp, pool, cfg.pipeline)] : [segmentPipeline(cfg.stomp, cfg.postgres, pool, cfg.pipeline, recipient),
         decisionPipeline(cfg.stomp, pool, cfg.pipeline), alertPipeline(cfg.stomp, pool, cfg.pipeline)];
     health.track(pipelines);
     return Promise.all(pipelines.map((pipeline) => { return pipeline.start(); }));

@@ -106,5 +106,6 @@ export default async function runHistoryReceiver(env, { sinkOptions, history, de
         { prefetch: 16, predeclared });
     await source.start();
     await sink.run(http);
+    if (env.SINK_DB_PROFILE === 'central' && env.EXTERNAL_SEGMENT_PROJECTION === 'true') { return; }
     await abutSegments(sink.pool, silenceBudget(Number(env.SEGMENT_WINDOW || 15)));
 }
