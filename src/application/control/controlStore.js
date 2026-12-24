@@ -13,7 +13,22 @@ function cursor(call, root, range) {
         save(taskId, value) { return call('/v3/kv/put', put(`${root}/cursors/${taskId}`, value).request_put); }
     };
 }
-export default function controlStore(call, prefix = '/scada/control') {
+function snapshot(rows, root, assignmentsOnly) {
+    const view = { catalog: null, reports: [], assignments: {}, revisions: {} };
+    rows.forEach((row) => {
+        const key = decoded(row.key).slice(root.length + 1);
+        if (assignmentsOnly && key !== 'catalog' && key !== 'leader' && !key.startsWith('reports/') && !key.startsWith('assignments/')) {
+            return;
+        }
+        const value = JSON.parse(decoded(row.value));
+        view.revisions[key] = row.mod_revision;
+        if (key === 'catalog') { view.catalog = value; }
+        if (key.startsWith('reports/')) { view.reports.push(value); }
+        if (key.startsWith('assignments/')) { view.assignments[key.slice(12)] = value; }
+    });
+    return view;
+}
+export default function controlStore(call, prefix = '/scada/control', { assignmentsOnly = false } = {}) {
     const root = prefix.replace(/\/$/u, '');
     const lock = `${root}/leader`;
     const session = randomUUID();
@@ -29,16 +44,7 @@ export default function controlStore(call, prefix = '/scada/control') {
         },
         async read() {
             const result = await call('/v3/kv/range', { key: encoded(`${root}/`), range_end: encoded(`${root}0`) });
-            const view = { catalog: null, reports: [], assignments: {}, revisions: {} };
-            for (const row of result.kvs ?? []) {
-                const key = decoded(row.key).slice(root.length + 1);
-                const value = JSON.parse(decoded(row.value));
-                view.revisions[key] = row.mod_revision;
-                if (key === 'catalog') { view.catalog = value; }
-                if (key.startsWith('reports/')) { view.reports.push(value); }
-                if (key.startsWith('assignments/')) { view.assignments[key.slice(12)] = value; }
-            }
-            return view;
+            return snapshot(result.kvs ?? [], root, assignmentsOnly);
         },
         async commit(token, view, assignments) {
             const compare = [{ key: encoded(lock), target: 'VALUE', result: 'EQUAL', value: encoded(JSON.stringify(token.session)) },
