@@ -21,6 +21,31 @@ SCADA treats operation `kind` values as opaque strings and exposes generic ports
 
 Pin the released SCADA package in each downstream build. A classifier image can pin the engine sources independently of the Node.js application package.
 
+## Site telemetry
+
+Use `@yarkivaev/scada/site/runtime` for signed interval journals. The application
+supplies the authenticated broker connection, trusted keys and target grants,
+per-source SQLite handles, topic assignments and an `acceptsTopic(topic)`
+predicate. It owns storage preparation, memory limits, source placement and
+restart policy. No telemetry or per-record offsets are written to Control.
+
+- `telemetryIntervals` accepts all points at one input position in a single
+  `push(position, points)`. It flushes after one second, at 256 points, or
+  when the caller requests `flush()`. Acknowledge input only through
+  `cursor()`, after the supplied commit has succeeded. On an uncertain result
+  discard the writer and recover the durable cursor before starting another.
+- `telemetryJournal` opens an ordered session with a `telemetryReplica`.
+  Each source has a distinct index. The replica verifies owner revisions for
+  sources with `requireOwner` enabled. `packTelemetry` encodes the interval
+  body, while the ordered session authenticates the envelope.
+- For bounded recovery, `recoverTelemetry` verifies the oldest checkpoint
+  and every signed page before applying it. `recoverTelemetryStandby`
+  additionally verifies saved source boundaries. With a fresh in-memory index
+  use `validateTelemetryBootstrap` to check the trusted manifest against the
+  source profile. `telemetryStreamProof` checks each boundary during replay.
+  Set `bounded: true` and provide the manifest as `memory` for this path in
+  `telemetryJournal`. A copied index uses `memory: true` instead.
+
 ## Transport ownership
 
 `@yarkivaev/source-to-sink` 2.x contains only protocol-independent composition
