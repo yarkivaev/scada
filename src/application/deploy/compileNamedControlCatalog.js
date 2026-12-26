@@ -18,7 +18,6 @@ export default function compileNamedControlCatalog(document, config, { readerTas
     });
     const local = config.nodes.flatMap((node) => {
         return localTasks(node).map(({ taskId, spec, specVersion }) => {
-            observe?.(reader, taskId);
             return { taskId, spec, specVersion, copies: 1, cost: 1, eligibleNodes: [node.id], pinnedNode: node.id };
         });
     });
