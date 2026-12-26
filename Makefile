@@ -56,7 +56,7 @@ test-deep:
 test-functional:
 	npm run lint
 	./node_modules/.bin/mocha --exit 'test/**/test*.js' $(addprefix --exclude=,$(shell cat scripts/container-fixtures.txt))
-	node test/integration/controlEtcd.js
+	node test/integration/controlProtocol.js
 	node test/integration/fleetEtcd.js
 	node test/integration/indexedTimeline.js
 
