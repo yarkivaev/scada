@@ -21,7 +21,7 @@ test-fast:
 		test/application/control/testSchedulerCoverage.js \
 		test/application/runtime/testModbusDelivery.js \
 		test/application/control/testTopologyLifecycle.js \
-		test/infrastructure/deploy/test_highAvailability.js \
+		test/infrastructure/deploy/test_highAvailability.js test/infrastructure/deploy/test_queueInventory.js \
 		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \
 		test/infrastructure/deploy/test_verifyCollectorCoverage.js \
 		test/infrastructure/deploy/test_edgeTelemetryApplication.js \
