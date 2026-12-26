@@ -22,3 +22,10 @@ export { default as backfillOperationPayloads } from './backfillOperationPayload
 export { default as orderedRows } from '../../infrastructure/persistence/pg/orderedRows.js';
 export { default as segmentProjection } from './segmentProjection.js';
 export { default as decisionProjection } from './decisionProjection.js';
+export { default as telemetryIntervals } from './telemetryIntervals.js';
+export { default as telemetryJournal } from './telemetryJournal.js';
+export { telemetryReplica } from './telemetryReplica.js';
+export { packed as packTelemetry } from './measurementCommit.js';
+export { default as recoverTelemetry } from './measurementRecovery.js';
+export { recoverStandby as recoverTelemetryStandby } from './telemetryStandby.js';
+export { streamProof as telemetryStreamProof, validateBootstrap as validateTelemetryBootstrap } from './telemetryBootstrap.js';

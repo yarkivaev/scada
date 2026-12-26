@@ -96,3 +96,5 @@ export { secretEnvironment } from './configuredSiteAssets.js';
 export { default as configuredBundleCapabilities } from './configuredBundleCapabilities.js';
 export { default as installVerifiedTools } from './installVerifiedTools.js';
 export { branchRevision, checkoutRevision, downloadReleaseArtifact, requireCurrentReleaseRevision, stableImageTag, verifyReleaseArtifact } from './ci/releaseArtifacts.js';
+
+export { applyQueueInventory, compileQueueInventory, retireQueueResources } from './queueInventory.js';

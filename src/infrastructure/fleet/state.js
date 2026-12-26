@@ -1,6 +1,6 @@
 import { reconcile as converge } from '@yarkivaev/fleet';
 
-function fresh(at, now, ttl) { return Number.isFinite(at) && at <= now + 5000 && now - at < ttl; }
+export function fresh(at, now, ttl) { return Number.isFinite(at) && at <= now + 5000 && now - at < ttl; }
 
 export function status({ desired, mod, reports, assignments, collectors }, now = Date.now()) {
     if (!desired) { return []; }

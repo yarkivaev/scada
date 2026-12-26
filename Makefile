@@ -21,7 +21,7 @@ test-fast:
 		test/application/control/testSchedulerCoverage.js \
 		test/application/runtime/testModbusDelivery.js \
 		test/application/control/testTopologyLifecycle.js \
-		test/infrastructure/deploy/test_highAvailability.js \
+		test/infrastructure/deploy/test_highAvailability.js test/infrastructure/deploy/test_queueInventory.js \
 		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \
 		test/infrastructure/deploy/test_verifyCollectorCoverage.js \
 		test/infrastructure/deploy/test_edgeTelemetryApplication.js \
@@ -41,6 +41,7 @@ test-fast:
 		test/infrastructure/streams/testBrokerDeadlines.js \
 		test/infrastructure/deploy/test_segmentPublish.js \
 		test/infrastructure/sync/test_operationAmqp.js test/infrastructure/sync/test_telemetryBatch.js \
+		test/application/siteRuntime/testTelemetryIntervals.js \
 		test/infrastructure/sync/test_operationPacket.js test/infrastructure/sync/test_operationTransaction.js \
 		test/infrastructure/streams/test_amqpSource.js \
 		'test/infrastructure/messaging/stomp/**/test*.js'

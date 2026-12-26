@@ -39,3 +39,6 @@ export { default as orderedAssignments } from './orderedAssignments.js';
 export { default as orderedLeases } from '../../infrastructure/persistence/etcd/orderedLeases.js';
 export { restorePages } from './orderedRestore.js';
 export { streamRemapDigest } from './streamRemap.js';
+export { phaseDecision, signedPhaseRelay, verifiedPhase } from './phaseDelivery.js';
+export { default as phaseExport } from '../../infrastructure/persistence/sqlite/phaseExport.js';
+export { default as pgStreamProjection } from '../../infrastructure/persistence/pg/streamProjection.js';
