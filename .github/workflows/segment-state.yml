@@ -23,19 +23,15 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: sbt
-      - uses: sbt/setup-sbt@v1
       - run: npm ci
-      - uses: ./.github/actions/prepare-test-images
-        with:
-          images: >-
-            postgres:16-alpine rabbitmq:3.13-management rabbitmq:3.13-management-alpine
-            clickhouse/clickhouse-server:24 grafana/loki:2.9.0 eclipse-mosquitto:2
+      - name: Provision an isolated keyspace for the bounded functional suite
+        run: |
+          docker run -d --name functional-etcd -p 127.0.0.1:32379:2379 gcr.io/etcd-development/etcd:v3.5.17 /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:32379
+          for n in $(seq 1 30); do curl -fs http://127.0.0.1:32379/health && exit 0; sleep 1; done
+          exit 1
       - run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
           make test-deep
+        env:
+          ETCD_TEST_URL: http://127.0.0.1:32379
