@@ -13,7 +13,7 @@ test-fast:
 		test/infrastructure/http/plant/streams/test_timelineStream.js \
 		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/infrastructure/http/plant/routes/test_operationRoute.js \
-		test/application/control/testQueueMonitor.js \
+		test/infrastructure/fleet/testFleet.js test/application/control/testQueueMonitor.js \
 		test/application/control/testServices.js test/application/control/testEdgeController.js \
 		test/application/control/testMemberBudget.js \
 		test/charts/test_etcdMember.js \

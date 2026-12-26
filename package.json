@@ -1,6 +1,6 @@
 {
   "name": "@yarkivaev/scada",
-  "version": "2.40.17",
+  "version": "2.40.18",
   "description": "SCADA domain objects, state persistence, and plant monitoring",
   "repository": {
     "type": "git",
@@ -29,7 +29,8 @@
     "./deployment": "./src/infrastructure/deploy/index.js",
     "./deployment/high-availability": "./src/infrastructure/deploy/highAvailability/index.js",
     "./site/runtime": "./src/application/siteRuntime/index.js",
-    "./http/site-access": "./src/infrastructure/http/edge/siteAccess.js"
+    "./http/site-access": "./src/infrastructure/http/edge/siteAccess.js",
+    "./fleet": "./src/infrastructure/fleet/index.js"
   },
   "bin": {
     "modbus-to-mqtt": "./src/bin/modbus-to-mqtt.js",
@@ -50,6 +51,7 @@
   "dependencies": {
     "@clickhouse/client": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.24.3",
+    "@yarkivaev/fleet": "https://codeload.github.com/yarkivaev/fleet/tar.gz/c4aa6d8785fed859755a46c8fe70dc66f352574b",
     "@yarkivaev/simple-server": "1.0.2",
     "@yarkivaev/source-to-sink": "^2.0.1",
     "amqplib": "^0.10.9",
