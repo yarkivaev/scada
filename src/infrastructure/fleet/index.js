@@ -23,5 +23,5 @@ export { validateVolume, volumeRules, inspectVolume } from './volume.js';
 export { copy, verify, inspectWorker } from './volumeWorker.js';
 export { authorized } from './access.js';
 export { fleetCommand } from './command.js';
-export { streamCoverage } from './coverage.js';
+export { fleetStreamPlan, streamCoverage } from './coverage.js';
 export { siteReadings } from './readings.js';

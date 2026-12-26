@@ -60,6 +60,22 @@ describe('Fleet operator interface', () => {
         }
     });
 
+    it('binds only streams owned by an observed reader and distinguishes omitted tasks', async () => {
+        const { fleetStreamPlan } = await import('@yarkivaev/scada/fleet');
+        const input = { id: 'press', streams: [{ id: 'press.heat' }] };
+        const sources = [{ stream: 'press.heat', group: input.id, eligible: [node], maintenance: [] }];
+        function compile(observe) {
+            observe(input, 'reader-1');
+            return { revision: 'a', catalog: { tasks: [] } };
+        }
+        assert.equal(fleetStreamPlan(compile, sources).streams[0].taskId, null);
+        assert.throws(() => { fleetStreamPlan(compile, [{ ...sources[0], stream: 'foreign' }]); }, /Unresolved/u);
+        assert.throws(() => { fleetStreamPlan(observe => {
+            compile(observe);
+            return compile(observe);
+        }, sources); }, /Ambiguous/u);
+    });
+
     it('counts fresh distinct assignments in the matching epoch, never inferring storage receipts', async () => {
         const { streamCoverage } = await import('@yarkivaev/scada/fleet');
         const task = { taskId: 'press', generation: 3 };

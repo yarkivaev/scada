@@ -49,3 +49,21 @@ export function streamCoverage(plan, view, filter, now = Date.now()) {
     const streams = sources.map(row => { return diagnose(row, view, now, fallback); });
     return { at: now, revision, localRevision: plan.revision, nodes: view ? status(view, now) : [], streams };
 }
+
+// Observe real task identities before the application omits externally managed
+// readers. The observation must never enter the hashed deployment document.
+export function fleetStreamPlan(compile, sources) {
+    const bindings = new Map();
+    const desired = compile(({ id, streams }, taskId) => {
+        if (bindings.has(id)) { throw new Error(`Ambiguous task for ${id}`); }
+        bindings.set(id, { taskId, streams: new Set(streams.map(row => { return row.id; })) });
+    });
+    const scheduled = new Map(desired.catalog.tasks.map(task => { return [task.taskId, task]; }));
+    const streams = sources.map(({ stream, group, eligible, maintenance, centralInDelivery }) => {
+        const binding = bindings.get(group);
+        if (!binding?.streams.has(stream)) { throw new Error(`Unresolved reader ${group}/${stream}`); }
+        const task = scheduled.get(binding.taskId);
+        return { stream, group, eligible, maintenance, centralInDelivery, taskId: task?.taskId ?? null, copies: task?.copies ?? null };
+    });
+    return { revision: desired.revision, streams };
+}
