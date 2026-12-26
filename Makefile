@@ -1,4 +1,4 @@
-.PHONY: test-fast test-deep test-deep-node test-deep-persistence test-deep-tools test-deep-services
+.PHONY: test-fast test-deep test-deep-node test-deep-persistence test-deep-tools test-deep-services test-heavy test-functional
 
 # Keep local checks independent of the container-backed persistence and broker fixtures.
 test-fast:
@@ -13,7 +13,7 @@ test-fast:
 		test/infrastructure/http/plant/streams/test_timelineStream.js \
 		test/infrastructure/http/plant/routes/test_timelineRoute.js \
 		test/infrastructure/http/plant/routes/test_operationRoute.js \
-		test/application/control/testQueueMonitor.js \
+		test/infrastructure/fleet/testFleet.js test/application/control/testQueueMonitor.js \
 		test/application/control/testServices.js test/application/control/testEdgeController.js \
 		test/application/control/testMemberBudget.js \
 		test/charts/test_etcdMember.js \
@@ -48,7 +48,21 @@ test-fast:
 # Run in a clean checkout on the GitLab VM with the project test dependencies installed.
 test-deep:
 	@test "$$(uname -s)" = Linux || { echo 'Run test-deep on the Linux GitLab VM' >&2; exit 1; }
-	$(MAKE) -k test-fast test-deep-node test-deep-persistence test-deep-tools test-deep-services
+	@test -n "$$ETCD_TEST_URL" || { echo 'Supply a disposable etcd service' >&2; exit 1; }
+	timeout 300 $(MAKE) -k test-functional test-deep-tools
+
+# Run every Node test except the explicit slow fixture groups. The full Node
+# suite also remains mandatory in the main release workflow.
+test-functional:
+	npm run lint
+	./node_modules/.bin/mocha --exit 'test/**/test*.js' $(addprefix --exclude=,$(shell cat scripts/container-fixtures.txt))
+	node test/integration/controlProtocol.js
+	node test/integration/fleetEtcd.js
+	node test/integration/indexedTimeline.js
+
+test-heavy:
+	@test "$$GITHUB_REF" = refs/heads/main && test "$$GITHUB_REF_PROTECTED" = true && test "$$GITHUB_EVENT_NAME" = push
+	$(MAKE) -k test-deep-node test-deep-persistence test-deep-services
 
 test-deep-node:
 	env -u CONTIGUOUS_TEST_PG_URL npm test

@@ -1,0 +1,54 @@
+name: Detached Core fixtures
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: scada-main-heavy
+  cancel-in-progress: true
+jobs:
+  fixtures:
+    if: github.ref_protected && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GOMAXPROCS: '1'
+      npm_config_jobs: '1'
+      JDK_JAVA_OPTIONS: -XX:ActiveProcessorCount=1
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify tip and limit worker CPU
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          cpu=$(awk '/^Cpus_allowed_list:/ {split($2,a,/[-,]/);print a[1]}' /proc/self/status)
+          echo "CPU=$cpu" >> "$GITHUB_ENV"
+          echo "$GITHUB_SHA" > fixtures.log
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - run: taskset -c "$CPU" nice -n 15 npm ci
+      - uses: ./.github/actions/prepare-test-images
+        with:
+          images: >-
+            postgres:16 postgres:16-alpine rabbitmq:3.13-management rabbitmq:3.13-management-alpine
+            clickhouse/clickhouse-server:24 grafana/loki:2.9.0 eclipse-mosquitto:2 eclipse-temurin:21-jre
+      - name: Run the full fixture groups on the isolated runner
+        shell: bash
+        run: |
+          set -o pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          taskset -c "$CPU" nice -n 15 make test-heavy 2>&1 | tee -a fixtures.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: core-fixtures-${{ github.sha }}
+          path: fixtures.log
+          retention-days: 14
