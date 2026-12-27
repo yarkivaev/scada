@@ -1,3 +1,4 @@
+import dsl from './scripts/eslint-dsl.js';
 import js from '@eslint/js';
 import globals from 'globals';
 
@@ -156,15 +157,13 @@ export default [
             'src/infrastructure/ingest/telemetry/amqpMqttRelay.js', 'src/infrastructure/http/plant/inspect/cdpShot.js', 'src/infrastructure/sync/operationSyncIngest.js'
         ],
         rules: {
-            'require-atomic-updates': 'off',
-            'no-bitwise': 'off'
+            'require-atomic-updates': 'off', 'no-bitwise': 'off'
         }
     },
     {
         files: ['scripts/**'],
         rules: {
-            'no-console': 'off',
-            'no-continue': 'off',
+            'no-console': 'off', 'no-continue': 'off',
             'max-depth': 'off',
             'require-unicode-regexp': 'off'
         }
@@ -185,6 +184,7 @@ export default [
             'max-lines-per-function': ['error', { 'max': 160, 'skipBlankLines': true, 'skipComments': true }]
         }
     },
+    dsl,
     {
         files: ['test/**/*.js'],
         rules: {
