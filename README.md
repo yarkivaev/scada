@@ -82,3 +82,5 @@ Persist the returned changes and the new checkpoint atomically. Rebuild from
 an earlier checkpoint on corrections or changes to the host policy.
 Checkpoints identify the program text and parameters, not the host predicate.
 Use trusted programs and snapshots only. The interpreter is not a sandbox.
+
+See [shadow DSL release channels](docs/dsl-publication.md) for the MinIO adapter, publication API and node activation contract.
