@@ -52,8 +52,8 @@ describe('OPC UA connections', function () {
     });
     it('isolates two endpoints, reads fresh heartbeats, recovers outage and stops cleanly', async function () {
         const firstPort = await port();
-        const secondPort = await port();
         let first = await source(firstPort, 11);
+        const secondPort = await port();
         const second = await source(secondPort, 22);
         const events = [];
         let reads = 0;
@@ -270,9 +270,11 @@ describe('OPC UA connections', function () {
         }
     });
     it('starts a healthy endpoint while another is initially unavailable and cancels stop', async function () {
-        const unavailable = await port();
         const available = await port();
         const second = await source(available, 42);
+        // Bind the healthy endpoint before asking the OS for another ephemeral port.
+        const unavailable = await port();
+        assert.notEqual(unavailable, available);
         const events = [];
         const failures = [];
         const runtime = connections([config(unavailable, 'a'), config(available, 'b')], (spec, value) => {
