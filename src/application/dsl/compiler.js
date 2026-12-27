@@ -84,7 +84,8 @@ function block(nodes, scope, model) {
         const [, key, annotation, rhs] = matched;
         const type = scope.get(key);
         check(!type || model.mutable.has(key) || model.locals.has(key), `Cannot assign ${key}`);
-        const expr = evaluate(rhs, type || (annotation ? 'duration' : undefined));
+        const resetTime = type === 'instant' && model.mutable.has(key) && rhs === 'none';
+        const expr = evaluate(rhs, resetTime ? 'none' : type || (annotation ? 'duration' : undefined));
         if (!type) {
           declare(scope, key, annotation ? 'duration' : expr.type);
           model.locals.add(key);
@@ -133,6 +134,14 @@ function block(nodes, scope, model) {
       if ((matched = statement.match(/^emit (\w+)\((.+)\) at (.+) key (.+)$/u))) {
         const [, name, val, at, key] = matched;
         check(name === model.output && model.kind !== 'timeline', 'Unknown event output');
+        if (model.kind === 'number') {
+          const value = evaluate(val, 'number');
+          const time = evaluate(at, 'instant');
+          const id = evaluate(key, 'number');
+          return (x) => {
+            x.emit(value(x), time(x), id(x));
+          };
+        }
         const measure = model.kind === 'mass';
         const value = evaluate(val, measure ? 't' : '°C');
         const time = evaluate(at, 'instant');
@@ -190,6 +199,48 @@ function block(nodes, scope, model) {
   };
 }
 
+function validatePorts(model) {
+  const { inputs, operationType, handlers, params } = model;
+  if (model.kind === 'number') {
+    const hasSample = Object.keys(handlers).some((key) => {
+      return key.startsWith('sample:');
+    });
+    check(hasSample && (!model.timer || handlers.timer), 'Missing handler');
+    check(Object.values(inputs).every((port) => {
+      return ['series<number>', 'series<bit>'].includes(port);
+    }), 'Invalid numeric input');
+    return;
+  }
+  check(
+    { mass: handlers.event, temp: handlers.session, timeline: handlers.rise }[model.kind] &&
+      (!model.timer || handlers.timer),
+    'Missing handler',
+  );
+  if (params.minimum !== undefined) {
+    check(
+      Number.isInteger(params.minimum) &&
+        params.minimum >= (model.kind === 'timeline' ? 2 : 1) &&
+        params.minimum <= (params.size ?? 10000),
+      'Invalid minimum',
+    );
+  }
+  if (params.factor !== undefined) {
+    check(params.factor > 0, 'Invalid factor');
+  }
+  check(
+    Object.values(inputs).every((statement) => {
+      return {
+        mass: [operationType],
+        temp: ['series<°C>'],
+        timeline: ['series<bit>', 'series<mm>'],
+      }[model.kind].includes(statement);
+    }),
+    'Invalid input type for output',
+  );
+  check(new Set(Object.values(inputs)).size === Object.keys(inputs).length, 'Repeated input type');
+  check(model.kind === 'timeline' || !model.timer, 'Only timeline supports a timer');
+}
+
 export function compile(text, overrides = {}, operation = null) {
   const [head, ...nodes] = parse(text);
   const name = head?.text.match(/^source (\w+) per machine$/u)?.[1];
@@ -220,7 +271,7 @@ export function compile(text, overrides = {}, operation = null) {
       } else {
         check(!started, 'Declarations must precede handlers');
       }
-      if ((matched = statement.match(/^input (\w+): (events<\w+>|series<(?:°C|bit|mm)>)$/u))) {
+      if ((matched = statement.match(/^input (\w+): (events<\w+>|series<(?:°C|bit|mm|number)>)$/u))) {
         if (matched[2].startsWith('events')) {
           check(
             matched[2] === operationType &&
@@ -233,7 +284,7 @@ export function compile(text, overrides = {}, operation = null) {
         inputs[matched[1]] = matched[2];
       } else if (
         (matched = statement.match(
-          /^output (\w+): (series<t> hold|events<Temperature>|timeline<on, off>)$/u,
+          /^output (\w+): (series<t> hold|series<number> hold|events<Temperature>|timeline<on, off>)$/u,
         ))
       ) {
         check(!model.output, 'One output required');
@@ -241,17 +292,23 @@ export function compile(text, overrides = {}, operation = null) {
         model.output = matched[1];
         model.kind = {
           'series<t> hold': 'mass',
+          'series<number> hold': 'number',
           'events<Temperature>': 'temp',
           'timeline<on, off>': 'timeline',
         }[matched[2]];
       } else if (
         (matched = statement.match(
-          /^(state|param) (\w+)(?:: (\{time: instant, dn: mm\?, limit: duration\?\}\?))? = (.+)$/u,
+          /^(state|param) (\w+)(?:: (instant\?|\{time: instant, dn: mm\?, limit: duration\?\}\?))? = (.+)$/u,
         ))
       ) {
         const [, kind, k, record, sourceText] = matched;
         const w = sourceText.match(/^windows<mm, duration>\((\w+), keys=(\d+)\)$/u);
-        if (w) {
+        if (record === 'instant?') {
+          check(kind === 'state' && sourceText === 'none', 'Expected optional instant state');
+          declare(scope, k, 'instant');
+          model.mutable.add(k);
+          vars[k] = null;
+        } else if (w) {
           const size = params[w[1]] ?? Number(w[1]);
           const keys = Number(w[2]);
           check(
@@ -292,6 +349,10 @@ export function compile(text, overrides = {}, operation = null) {
         let type;
         if (event === model.timer && !arg) {
           signature = 'timer';
+        } else if (model.kind === 'number' && Object.hasOwn(inputs, event)) {
+          channel = event;
+          type = 'sample';
+          signature = `sample:${channel}`;
         } else if (operationType && scope.get(event) === operationType) {
           channel = event;
           type = 'op';
@@ -334,34 +395,7 @@ export function compile(text, overrides = {}, operation = null) {
     }),
     'Unknown override',
   );
-  check(
-    { mass: handlers.event, temp: handlers.session, timeline: handlers.rise }[model.kind] &&
-      (!model.timer || handlers.timer),
-    'Missing handler',
-  );
-  if (params.minimum !== undefined) {
-    check(
-      Number.isInteger(params.minimum) &&
-        params.minimum >= (model.kind === 'timeline' ? 2 : 1) &&
-        params.minimum <= (params.size ?? 10000),
-      'Invalid minimum',
-    );
-  }
-  if (params.factor !== undefined) {
-    check(params.factor > 0, 'Invalid factor');
-  }
-  check(
-    Object.values(inputs).every((statement) => {
-      return {
-        mass: [operationType],
-        temp: ['series<°C>'],
-        timeline: ['series<bit>', 'series<mm>'],
-      }[model.kind].includes(statement);
-    }),
-    'Invalid input type for output',
-  );
-  check(new Set(Object.values(inputs)).size === Object.keys(inputs).length, 'Repeated input type');
-  check(model.kind === 'timeline' || !model.timer, 'Only timeline supports a timer');
+  validatePorts(model);
   model.initial = {
     vars,
     inputs: {},

@@ -1,5 +1,6 @@
 // Recursive descent. No host expression evaluation or arbitrary property access.
 const fields = {
+  sample: { time: 'instant', value: 'number', offset: 'number' },
   op: { action: 'action', amount: 't', time: 'instant', id: 'string' },
   point: { time: 'instant', value: '°C' },
   edge: { time: 'instant' },
@@ -52,6 +53,8 @@ function binary(left, op, right) {
     type = 'duration';
   } else if (a === 'instant' && op === '+' && b === 'duration') {
     type = 'instant';
+  } else if (op === '/' && a === 'duration' && b === 'duration') {
+    type = 'number';
   } else if (op === '*' || op === '/') {
     requireThat(b === 'number' && ['number', 'duration', 't'].includes(a), 'Expected scalar factor');
   } else {
@@ -162,23 +165,41 @@ export function expression(text, scope, expected) {
       };
     } else if (peek() === '(') {
       take();
-      if (k === 'latest') {
+      if (k === 'now') {
+        requireThat(scope.size > 0, 'now requires a handler');
+        z = {
+          type: 'instant',
+          get: (x) => {
+            return x.time;
+          },
+        };
+      } else if (k === 'latest') {
         const channel = take();
-        requireThat(scope.get(channel) === 'series<mm>', 'Expected diameter series');
+        const series = scope.get(channel);
+        requireThat(['series<mm>', 'series<number>', 'series<bit>'].includes(series), 'Expected series');
         want(',');
         want('at');
         want('=');
         const at = checked(read(), 'instant');
         z = {
-          type: 'mm',
+          type: series === 'series<mm>' ? 'mm' : 'number',
           get: (x) => {
             requireThat(at.get(x) === x.time, 'Only current as-of lookup supported');
-            return x.state.inputs[channel] ?? null;
+            return Object.hasOwn(x.state.inputs, channel) ? x.state.inputs[channel] : null;
           },
         };
       } else {
         const arg = read();
-        if (k === 'argmax') {
+        if (['floor', 'abs', 'millis'].includes(k)) {
+          checked(arg, k === 'millis' ? 'instant' : 'number');
+          z = {
+            type: 'number',
+            get: (x) => {
+              const value = numeric(arg.get(x));
+              return k === 'millis' ? value : Math[k](value);
+            },
+          };
+        } else if (k === 'argmax') {
           checked(arg, 'batch');
           for (const sym of [',', 'by', '=', 'value', ',', 'ties', '=', 'first']) {
             want(sym);
@@ -211,7 +232,7 @@ export function expression(text, scope, expected) {
           z = {
             type: arg.type,
             get: (x) => {
-              return numeric(Math[k](arg.get(x), other.get(x)));
+              return numeric(Math[k](numeric(arg.get(x)), numeric(other.get(x))));
             },
           };
         } else {
