@@ -52,8 +52,8 @@ describe('OPC UA connections', function () {
     });
     it('isolates two endpoints, reads fresh heartbeats, recovers outage and stops cleanly', async function () {
         const firstPort = await port();
-        const secondPort = await port();
         let first = await source(firstPort, 11);
+        const secondPort = await port();
         const second = await source(secondPort, 22);
         const events = [];
         let reads = 0;
