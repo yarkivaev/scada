@@ -24,6 +24,9 @@ function validate(model, event) {
         'Invalid operation',
       );
       break;
+    case 'series<number>':
+      check(Number.isFinite(value), 'Expected finite number');
+      break;
     case 'series<bit>':
       check(value === 0 || value === 1, 'Expected bit');
       break;
@@ -92,7 +95,10 @@ export function create(model, machine, snapshot) {
     }
     function emit(resultValue, at, id) {
       check(Number.isFinite(resultValue) && Number.isSafeInteger(at), 'Invalid output');
-      if (model.kind === 'temp') {
+      if (model.kind === 'number') {
+        check(Number.isSafeInteger(id), 'Invalid numeric key');
+        send({ kind: 'number', key: `number:${machine}:${id}`, time: at, value: resultValue, unit: '1' });
+      } else if (model.kind === 'temp') {
         send({ kind: 'temp', key: `temp:${machine}:${id}`, time: at, value: resultValue, unit: 'C' });
       } else {
         send({ kind: 'mass', key: id, time: at, value: resultValue, unit: 't' });
@@ -123,6 +129,10 @@ export function create(model, machine, snapshot) {
         invoke('event', event, time);
       } else {
         state.inputs[input] = value;
+      }
+      const sample = `sample:${input}`;
+      if (model.handlers[sample]) {
+        invoke(sample, { time, offset, value }, time);
       }
       if (model.handlers.session?.channel === input) {
         state.batch ??= { length: 0, peak: { value, time } };
