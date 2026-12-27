@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { compile, create, replay, shadowStep } from '@yarkivaev/scada/dsl';
+import { compile, create, replay, revision, shadowStep } from '@yarkivaev/scada/dsl';
 
 // Integrate excess absolute deviation from a changing reference, reset on silence.
 const exposure = `source exposure per machine
@@ -84,5 +84,34 @@ describe('Numeric stream programs', () => {
       }, /finite number|numeric key/u);
       assert.deepEqual(worker.checkpoint(), before);
     }
+  });
+});
+
+// An unrelated algorithm delivered solely as source, with the same host API.
+describe('One-sided cumulative sum', () => {
+  it('detects sustained drift and retracts it after a historic correction', () => {
+    const model = compile(`source drift per machine
+input reading: series<number>
+output crossing: series<number> hold
+param target = 10
+param slack = 1
+param threshold = 5
+state score = 0
+on reading as p:
+    score = max(0, score + p.value - target - slack)
+    if score >= threshold:
+        emit crossing(score) at p.time key millis(p.time)
+        score = 0`);
+    const events = [14, 6, 13, 12, 13, 13].map((value, index) => {
+      return sample(index, index * 10, value, 'reading');
+    });
+    const { view } = revision(model, 'rack', events);
+    assert.equal(view.rows.length, 1);
+    assert.equal(view.rows[0].time, 40);
+    assert.equal(view.rows[0].value, 5);
+    events[3].value = 8;
+    const { changes } = revision(model, 'rack', events, { before: view });
+    assert.deepEqual(changes.remove, view.rows);
+    assert.deepEqual(changes.upsert, []);
   });
 });
