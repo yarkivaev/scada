@@ -65,3 +65,20 @@ A deployment document can declare equipment endpoints in `sources`, logical inpu
 SCADA owns the shared collection and processing engines, storage and APIs. Plant applications supply the deployment DSL, device mappings, business rules, routes and HMI. See the [package boundary](docs/architecture/package-boundary.md).
 
 [MIT license](LICENSE)
+
+### Experimental event DSL
+
+Import `compile`, `create`, `replay`, `revision`, `diff`, `digest` and
+`shadowStep` from `@yarkivaev/scada/dsl`. The host owns the input log,
+checkpoint storage, operation policy and publication. See
+[test programs](test/application/dsl/testDsl.js) for the supported subset.
+
+Use `compile(text, overrides, operation)` with a trusted operation descriptor
+`{name, actions, validate}` for mass events. The validator is a pure predicate.
+Create one worker per machine with `create(model, machine, checkpoint)`.
+Pass ordered events with increasing offsets and UTC milliseconds to `step`.
+Send a `$tick` at the worker deadline when the input stream is idle.
+Persist the returned changes and the new checkpoint atomically. Rebuild from
+an earlier checkpoint on corrections or changes to the host policy.
+Checkpoints identify the program text and parameters, not the host predicate.
+Use trusted programs and snapshots only. The interpreter is not a sandbox.

@@ -1,6 +1,6 @@
 {
   "name": "@yarkivaev/scada",
-  "version": "2.40.19",
+  "version": "2.40.20",
   "description": "SCADA domain objects, state persistence, and plant monitoring",
   "repository": {
     "type": "git",
@@ -10,6 +10,7 @@
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./dsl": "./src/application/dsl/index.js",
     "./client": "./src/infrastructure/client/index.js",
     "./stateDataFake": "./src/infrastructure/persistence/stateDataFromMemory.js",
     "./startTestEdgeApi": "./src/infrastructure/http/edge/startTestEdgeApi.js",
