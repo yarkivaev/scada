@@ -17,7 +17,7 @@ test-fast:
 		test/application/control/testServices.js test/application/control/testEdgeController.js \
 		test/application/control/testMemberBudget.js \
 		test/charts/test_etcdMember.js \
-		test/application/control/testScheduler.js test/application/control/testAssignmentHold.js \
+		test/application/control/testScheduler.js test/application/control/testAssignmentHold.js test/application/control/testSelectiveHold.js \
 		test/application/control/testSchedulerCoverage.js \
 		test/application/runtime/testModbusDelivery.js \
 		test/application/control/testTopologyLifecycle.js \
@@ -36,6 +36,7 @@ test-fast:
 		test/infrastructure/persistence/clickhouse/test_clickhouseLocalHistory.js \
 		test/infrastructure/persistence/pg/test_historyCheckpoint.js \
 		test/infrastructure/streams/test_lokiBounds.js \
+		test/infrastructure/streams/test_modbusDial.js \
 		test/infrastructure/streams/test_amqpSink.js \
 		test/infrastructure/streams/test_replayTLS.js \
 		test/infrastructure/streams/testBrokerDeadlines.js \
