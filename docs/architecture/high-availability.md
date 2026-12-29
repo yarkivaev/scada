@@ -135,3 +135,13 @@ Only the approved physical mapping and the generation change (plus one).
 The original rules, seed, watermark, source IDs and open phase survive.
 The signed proposal goes through normal ownership and prefix confirmation.
 Resolve ambiguous results with the same certificate and receipt.
+
+### Bounded collector maintenance
+
+Install the same hold-aware controller on **every** possible leader before using this option. The managed scheduler can read an optional operator-owned projected JSON file named by CONTROL_ASSIGNMENT_HOLD_FILE. Mount a dedicated read-only directory without subPath. Keep it empty by default. The file only requests a transition. A committed empty assignment holds the deadline across leadership changes. Keep legacy leaders disabled. Confirm clocks, quorum, source redundancy, clear shutdown semantics and an approved collection gap first.
+
+The request identifies one node by node, bootId, generation, controlEpoch (default initial), catalogVersion and digest (lowercase SHA-256 of the current remote assignment serialized by JSON.stringify). Use the control assignment generation, never a local task generation. start and until are absolute UTC milliseconds. A request is accepted only in the first 15 seconds, with 30 seconds or more remaining, and at most 180 seconds in total. Allow time for volume projection before start. Do not retry by extending deadlines. Remove the request after observing the new generation.
+
+The regular leader CAS publishes an empty assignment with holdUntil. No observations, spool progress, source values or credentials are added to control storage. Non-pinned tasks can be reassigned to eligible readers by normal scheduling. A sole eligible reader has no automatic replacement. A disconnected old collector can still be running until it receives the assignment. Confirm the same boot has applied the empty generation, stopped all inputs and completed local delivery before replacing anything. A hold does not prove this and does not authorize migration.
+
+At expiry the next connected leader schedules from the current catalog. If control quorum, the leader or agent connectivity is lost, restoration awaits recovery. An isolated agent cannot autonomously recover an assignment it no longer has. Budget for skew and the full replacement time. Abort before expiry if the window becomes too short. Never leave a pending asynchronous replacement that could restart the old collector after automatic resumption.

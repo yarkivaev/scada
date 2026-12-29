@@ -7,7 +7,7 @@ const modules = [
     '../deploymentPatch.js', '../reconcileDeployments.js',
     '../../management/kubeServiceAccount.js', '../../management/serveReconciliation.js',
     '../../messaging/rabbitmq/reconcile.js',
-    '../../../application/control/catalog.js', '../../../application/control/controlClient.js',
+    '../../../application/control/assignmentHold.js', '../../../application/control/catalog.js', '../../../application/control/controlClient.js',
     '../../../application/control/controller.js', '../../../application/control/controlStore.js',
     '../../../application/control/jsonAssignments.js', '../../../application/control/periodicReconciliation.js',
     '../../../application/control/reconcileStoredChoice.js', '../../../application/control/schedule.js'
