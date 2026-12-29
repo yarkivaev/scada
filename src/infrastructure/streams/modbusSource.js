@@ -62,11 +62,35 @@ function modbusPollingSource(options) {
       const { client } = bag;
       bag.client = undefined;
       bag.state = idle();
-      drop(client);
+      (bag.disconnect ?? drop)(client);
       bag.stopping = deadline(Promise.all([drained, bag.opened]), 5000, 'Modbus stop', (error) => { bag.fatal = error; }).then(() => {
         if (bag.fatal) { throw bag.fatal; }
       });
       return bag.stopping;
+    }
+  };
+}
+
+// modbus-serial.destroy() replaces the pending open callback. Abort the
+// socket instead, so the driver can reject connectTCP before the 5s fence.
+// An unresponsive driver still trips the original fatal deadline.
+function tcpDial(host, port) {
+  let pending;
+  return {
+    async connect(client) {
+      const controller = new AbortController();
+      pending = { client, controller };
+      const timer = setTimeout(() => { controller.abort(); }, 4000);
+      try {
+        await client.connectTCP(host, { port, socketOpts: { signal: controller.signal } });
+      } finally {
+        clearTimeout(timer);
+        if (pending?.controller === controller) { pending = undefined; }
+      }
+    },
+    disconnect(client) {
+      if (pending && pending.client === client) { pending.controller.abort(); }
+      else { drop(client); }
     }
   };
 }
@@ -107,12 +131,9 @@ export default function modbusSource(host, port, address, count, interval, colle
   if (typeof count !== 'number' || count <= 0) {
     throw new Error(`Count must be a positive number, got: ${count}`);
   }
-  function connect(modbusClient) {
-    return modbusClient.connectTCP(host, { port });
-  }
   return modbusPollingSource({
     create,
-    connect,
+    ...tcpDial(host, port),
     target: `${host}:${port}`,
     address,
     count,
