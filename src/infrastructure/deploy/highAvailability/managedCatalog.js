@@ -16,6 +16,17 @@ function observationPort(env) {
     return port;
 }
 
+function maintenance(path) {
+    if (!path) { return null; }
+    try {
+        const text = readFileSync(path, 'utf8');
+        return text.length <= 2048 ? JSON.parse(text) : null;
+    } catch {
+        // An absent or invalid request cannot interrupt normal scheduling or a committed hold.
+        return null;
+    }
+}
+
 /** Keep assignment and permit processing independent of broker management. */
 export function prepareCatalog(env) {
     const catalog = validateCatalog(JSON.parse(readFileSync(env.CONTROL_CATALOG_FILE, 'utf8')));
@@ -41,7 +52,7 @@ export function prepareCatalog(env) {
             onError(error) { process.stderr.write(`control observation: ${error.name}\n`); }
         }, env);
         const gate = openClassify({ env, call, rules, namespace: apply ? rules.namespace : undefined, read: raw.read, prefix: env.CONTROL_PREFIX }, classify);
-        const host = periodicReconciliation(schedule(() => { return reconcile(store, node, timing); }), {
+        const host = periodicReconciliation(schedule(() => { return reconcile(store, node, { ...timing, hold: maintenance(env.CONTROL_ASSIGNMENT_HOLD_FILE) }); }), {
             intervalMs: 5000, onError(error) { process.stderr.write(`catalog reconciler: ${error.name}\n`); }
         });
         return {

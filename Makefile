@@ -17,7 +17,7 @@ test-fast:
 		test/application/control/testServices.js test/application/control/testEdgeController.js \
 		test/application/control/testMemberBudget.js \
 		test/charts/test_etcdMember.js \
-		test/application/control/testScheduler.js \
+		test/application/control/testScheduler.js test/application/control/testAssignmentHold.js \
 		test/application/control/testSchedulerCoverage.js \
 		test/application/runtime/testModbusDelivery.js \
 		test/application/control/testTopologyLifecycle.js \
