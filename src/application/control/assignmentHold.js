@@ -17,6 +17,14 @@ function match(catalog, report, previous, request, now) {
 
 function hash(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 
+// Restrict retention to fixed owners so maintenance cannot add a duplicate.
+function fixedOwner(catalog, request) {
+    const task = catalog.tasks.find(row => { return row.taskId === request.keep; });
+    if (!task) { return false; }
+    const owners = task.pinnedNode ? [task.pinnedNode] : task.eligibleNodes;
+    return owners?.includes(request.node) && owners.length <= (task.copies ?? 2);
+}
+
 // A different digest field ensures older controllers cannot turn a selective
 // request into an empty assignment. No task may be added, edited or restarted.
 function retained(catalog, report, previous, request) {
@@ -24,13 +32,9 @@ function retained(catalog, report, previous, request) {
     if (keep === undefined && selectiveDigest === undefined) { return hash(previous) === digest ? [] : null; }
     if (digest !== undefined || typeof keep !== 'string' || previous.assignments.length < 2 ||
         selectiveDigest !== hash(['retain-idle-v1', previous, keep, request.node, request.bootId, request.start, request.until])) { return null; }
-    const task = catalog.tasks.find(row => { return row.taskId === keep; });
     const kept = previous.assignments.filter(row => { return row.taskId === keep; });
     const live = report.tasks?.filter(row => { return row.taskId === keep; });
-    if (!task || kept.length !== 1 || live?.length !== 1) { return null; }
-    // Restrict retention to fixed owners so maintenance cannot add a duplicate.
-    const owners = task.pinnedNode ? [task.pinnedNode] : task.eligibleNodes;
-    if (!owners?.includes(request.node) || owners.length > (task.copies ?? 2)) { return null; }
+    if (!fixedOwner(catalog, request) || kept.length !== 1 || live?.length !== 1) { return null; }
     const [input] = kept;
     const [slot] = live;
     if (input.generation !== slot.generation || slot.state !== 'running' || slot.health !== 'unknown'
