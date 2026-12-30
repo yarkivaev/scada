@@ -83,3 +83,29 @@ Read confirmation is valid only for the assigned task generation and current con
 ---
 
 ← [OPC UA collection](opc-ua.md) · [Durable delivery](durable-delivery.md) →
+
+## Trusted in-process snapshots
+
+A controller build can supply an optional `onAssignmentSnapshot` function alongside
+`queues` and `scheduler` in the internal `edgeController` dependencies. The standard
+binary leaves it disabled. There is no environment switch, dynamically loaded
+module, network endpoint or new Control permission.
+
+The managed classifier offers at most the first completed assignments-only read
+of each serial cycle, including on followers. The callback receives
+`{revision, startedAt, at, view: {assignments, reports}}`. The revision is the
+decimal string from that exact range response. Timestamps are Unix milliseconds
+before the request and at response receipt. The local clone excludes the catalog,
+leader, revision map, unrelated keys, credentials of the client and the client itself.
+Assignment records can contain confidential configuration and independent
+coordination metadata. Keep them inside the trusted controller. Validate application
+schemas, epoch, elapsed time and freshness there. Never log or forward the view.
+
+This interface samples current state. It can skip cycles and repeat a revision.
+It issues no extra range or write. The controller checks response structure and
+copies the filtered data in memory before returning the read. It schedules the
+callback on a later event-loop turn without awaiting it in reconciliation.
+Busy samples are dropped. Errors in this optional callback do not affect readiness.
+Use bounded asynchronous work, avoid synchronous blocking and handle any
+application diagnostics locally. Shutdown discards queued work and waits for
+a running callback to settle. Consumers must bound their own completion time.

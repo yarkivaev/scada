@@ -6,6 +6,7 @@ import controlStore from '../../../application/control/controlStore.js';
 import periodicReconciliation from '../../../application/control/periodicReconciliation.js';
 import { withCatalog } from './catalogReconciler.js';
 import { openControlObservation } from '../../management/controlObservation.js';
+import { assignmentProjection } from './assignmentProjection.js';
 import { openClassify } from './classifyLoop.js';
 
 function observationPort(env) {
@@ -46,19 +47,21 @@ export function prepareCatalog(env) {
     const raw = controlStore(call, env.CONTROL_PREFIX, { assignmentsOnly: true });
     const store = withCatalog(raw, catalog, rules.managedAdapter);
     const timing = { clockSkewMs: Number(env.CONTROL_CLOCK_SKEW_MS ?? 5000), replacementDelayMs: Number(env.CONTROL_REPLACEMENT_DELAY_MS ?? 30000) };
-    return function start({ schedule, classify }) {
+    return function start({ schedule, classify, onAssignmentSnapshot }) {
         const observer = port && openControlObservation({
             port, keyPrefix: env.CONTROL_PREFIX,
             onError(error) { process.stderr.write(`control observation: ${error.name}\n`); }
         }, env);
-        const gate = openClassify({ env, call, rules, namespace: apply ? rules.namespace : undefined, read: raw.read, prefix: env.CONTROL_PREFIX }, classify);
+        const prefix = env.CONTROL_PREFIX;
+        const projection = assignmentProjection({ call, prefix, read: raw.read, classify, onAssignmentSnapshot });
+        const gate = openClassify({ env, call, rules, namespace: apply ? rules.namespace : undefined, read: projection.read, prefix }, projection.classify);
         const host = periodicReconciliation(schedule(() => { return reconcile(store, node, { ...timing, hold: maintenance(env.CONTROL_ASSIGNMENT_HOLD_FILE) }); }), {
             intervalMs: 5000, onError(error) { process.stderr.write(`catalog reconciler: ${error.name}\n`); }
         });
         return {
             stop() {
                 const closed = observer && new Promise((resolve) => { observer.close(resolve); });
-                return Promise.all([closed, host.stop(), gate.stop()]);
+                return Promise.all([closed, host.stop(), gate.stop(), projection.stop?.()]);
             }
         };
     };

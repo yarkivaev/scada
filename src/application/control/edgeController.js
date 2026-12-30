@@ -33,14 +33,15 @@ function observations() {
     return { track, metrics };
 }
 
-export async function edgeController(env, settings, { queues, scheduler }) {
+export async function edgeController(env, settings, { queues, scheduler, onAssignmentSnapshot }) {
     const control = schedulerEnvironment(env, settings);
     const start = control && scheduler(control);
     const { track, metrics } = observations();
     const queueEnv = Object.fromEntries(Object.entries(env).filter(([key]) => { return !key.startsWith('CONTROL_'); }));
     const broker = await queues(queueEnv, { settings, metrics, observe: track('queues') });
     try {
-        const catalog = start && start({ schedule: track('scheduler'), classify: track('classify') });
+        const catalog = start && start({ schedule: track('scheduler'), classify: track('classify'),
+            ...(onAssignmentSnapshot && { onAssignmentSnapshot }) });
         let stopped;
         return {
             stop() {
