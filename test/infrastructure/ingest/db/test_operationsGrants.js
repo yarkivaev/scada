@@ -95,4 +95,23 @@ describe('operations table grants for supervisor_sink', function() {
         const rows = await store.listForMachine('m1', 'chem', {});
         assert.strictEqual(rows.length, 1, 'supervisor_sink must read and write operations after grant migration');
     });
+
+    it('preserves the tuple on redelivery and still applies a correction', async function() {
+        const store = operationStatePg(sinkPool, { skipUnchanged: true });
+        const item = { machine: 'm2', occurred_at: new Date('2025-01-02T04:00:00Z'),
+            kind: 'reading', key: 'same-event', payload: { value: 12, unit: 'V' } };
+        async function version() {
+            const { rows } = await adminPool.query('SELECT xmin::text AS revision, payload FROM operations WHERE key=$1', [item.key]);
+            assert.strictEqual(rows.length, 1);
+            return rows[0];
+        }
+        await store.upsert(item);
+        const first = await version();
+        await store.upsert({ ...item, payload: { unit: 'V', value: 12 } });
+        assert.deepStrictEqual(await version(), first);
+        await store.upsert({ ...item, payload: { value: 13, unit: 'V' } });
+        const changed = await version();
+        assert.notStrictEqual(changed.revision, first.revision);
+        assert.strictEqual(changed.payload.value, 13);
+    });
 });

@@ -1,4 +1,9 @@
-async function upsertOperation(pool, item) {
+// Federated deliveries can be replayed through distinct routes after a lost confirmation.
+const changed = `
+        WHERE (operations.machine, operations.occurred_at, operations.kind, operations.payload)
+            IS DISTINCT FROM (EXCLUDED.machine, EXCLUDED.occurred_at, EXCLUDED.kind, EXCLUDED.payload)`;
+
+async function upsertOperation(pool, item, skipUnchanged = false) {
     const existing = await pool.query('SELECT 1 FROM operations WHERE key = $1', [item.key]);
     await pool.query(
         `INSERT INTO operations (
@@ -8,7 +13,7 @@ async function upsertOperation(pool, item) {
             machine = EXCLUDED.machine,
             occurred_at = EXCLUDED.occurred_at,
             kind = EXCLUDED.kind,
-            payload = EXCLUDED.payload`,
+            payload = EXCLUDED.payload${skipUnchanged ? changed : ''}`,
         [
             item.machine,
             item.occurred_at,
@@ -148,10 +153,10 @@ function dropOperation(pool, machineId, key) {
  *   await store.remove('m1', 'nb-1');
  *   await store.drop('m1', 'nb-1');
  */
-export default function operationStatePg(pool) {
+export default function operationStatePg(pool, { skipUnchanged = false } = {}) {
     return {
         upsert(item) {
-            return upsertOperation(pool, item);
+            return upsertOperation(pool, item, skipUnchanged);
         },
         get(machineId, key) {
             return getOperation(pool, machineId, key);
