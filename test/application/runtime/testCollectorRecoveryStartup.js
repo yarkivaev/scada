@@ -16,6 +16,33 @@ function registry(events = []) {
 }
 
 describe('collector recovery startup', function() {
+    it('scopes delivery progress to each collector and excludes application data', async () => {
+        async function sample(deliveryQueue) {
+            const port = await freePort();
+            const collector = await runCollector({ registry: registry(), argv: [], signals: false, deliveryQueue,
+                env: { COLLECTOR_HEALTH_PORT: String(port), COLLECTOR_MANIFEST: '{"assignments":[]}' } });
+            try {
+                const read = async () => {
+                    const response = await fetch(`http://127.0.0.1:${port}/status`);
+                    return (await response.json()).delivery.progress;
+                };
+                const first = await read();
+                assert.equal(first?.instance, (await read())?.instance);
+                return first;
+            } finally { await collector.stop(); }
+        }
+        const a = await sample();
+        assert.ok(a.instance);
+        assert.equal(a.pendingPairs, 0);
+        assert.notEqual(a.instance, (await sample()).instance);
+        const custom = { async open() {}, async drain() {}, async close() {}, status() { return { ready: true }; } };
+        assert.equal(await sample(custom), null);
+        assert.equal(await sample({ ...custom, progress() { throw new Error('unavailable'); } }), null);
+        assert.equal(await sample({ ...custom, progress() { return { ...a, admittedPairs: 1 }; } }), null);
+        const extra = await sample({ ...custom, progress() { return { ...a, extra: 'private' }; } });
+        assert.ok(extra.instance !== a.instance && !('extra' in extra));
+    });
+
     it('opens the process-local startup probe only after recovery and closes it on shutdown', async function() {
         let entered; let release;
         const opening = new Promise(resolve => { entered = resolve; });

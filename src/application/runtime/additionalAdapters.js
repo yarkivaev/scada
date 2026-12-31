@@ -161,7 +161,7 @@ function descriptor(factory, keys, validate = () => { return undefined; }, resou
 export default function additionalAdapters() {
     return new Map([
         ['operation-sync', descriptor((spec, pool, context) => {
-            return operationSyncIngest(spec.amqp, spec.queue, operationsFromPg(pool), { ...boundedOptions(spec), budget: context.budget });
+            return operationSyncIngest(spec.amqp, spec.queue, operationsFromPg(pool, { skipUnchanged: true }), { ...boundedOptions(spec), budget: context.budget });
         }, ['amqp', 'queue', 'postgres'])],
         ['amqp-pg-metrics', descriptor(metrics, ['amqp', 'queue'], silentConfigStorage)],
         ['mqtt-pg-metrics', descriptor(mqttPostgres, ['mqtt', 'topic'], silentConfigStorage)],

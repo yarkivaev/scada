@@ -1,7 +1,30 @@
+import Database from 'better-sqlite3';
 import assert from 'assert';
 import operationStatePg from '../../../../src/infrastructure/persistence/pg/operations.js';
 
 describe('pgOperations upsert', function() {
+    it('skips an identical sync replay but updates changed values and preserves ordinary upserts', async function() {
+        const db = new Database(':memory:');
+        try {
+            db.exec('CREATE TABLE operations(machine TEXT, occurred_at TEXT, kind TEXT, key TEXT UNIQUE, payload TEXT)');
+            const changes = [];
+            const pool = { async query(sql, params) {
+                const stmt = db.prepare(sql.replace(/\$\d+/gu, '?'));
+                if (stmt.reader) { return { rows: stmt.all(...params) }; }
+                const { changes: rowCount } = stmt.run(...params);
+                changes.push(rowCount);
+                return { rows: [], rowCount };
+            } };
+            const sync = operationStatePg(pool, { skipUnchanged: true });
+            const row = { machine: 'm1', occurred_at: '2026-03-01T00:00:00Z', kind: 'sample', key: 'k', payload: '{"v":10}' };
+            assert.deepStrictEqual(await sync.upsert(row), { created: true });
+            assert.deepStrictEqual(await sync.upsert(row), { created: false });
+            await sync.upsert({ ...row, payload: '{"v":11}' });
+            await operationStatePg(pool).upsert({ ...row, payload: '{"v":11}' });
+            assert.deepStrictEqual(changes, [1, 0, 1, 1]);
+        } finally { db.close(); }
+    });
+
     it('uses key conflict target for idempotent write', async function() {
         const queries = [];
         const pool = {
@@ -10,7 +33,7 @@ describe('pgOperations upsert', function() {
                 return { rows: [] };
             }
         };
-        const store = operationStatePg(pool);
+        const store = operationStatePg(pool, { skipUnchanged: true });
         const key = `id-${Math.random()}`;
         const occurred = new Date('2024-06-01T10:00:00.000Z');
         await store.upsert({
@@ -24,6 +47,10 @@ describe('pgOperations upsert', function() {
             return entry.sql.includes('INSERT INTO operations');
         });
         assert(insert.sql.includes('ON CONFLICT (key)'), 'upsert must target key');
+        const columns = ['machine', 'occurred_at', 'kind', 'payload'];
+        function tuple(prefix) { return columns.map(field => { return `${prefix}.${field}`; }).join(', '); }
+        const guard = `WHERE (${tuple('operations')}) IS DISTINCT FROM (${tuple('EXCLUDED')})`;
+        assert(insert.sql.replace(/\s+/gu, ' ').endsWith(guard), 'skip unchanged rows in the same atomic upsert');
     });
 });
 

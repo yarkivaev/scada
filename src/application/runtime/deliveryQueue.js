@@ -95,6 +95,13 @@ export default function deliveryQueue(options, spool = memoryDeliveryStore(optio
             if (state.closed) { return Promise.reject(new Error('Delivery queue closed')); }
             return commands.barrier(() => { return spool.peek(limit); });
         },
+        progress() {
+            const pairs = !state.closed && spool.accounting?.();
+            if (!pairs) { return null; }
+            const usage = commands.status();
+            return { ...pairs, inFlight: publications.inFlight(), draining: state.draining,
+                queuedOperations: usage.operations, queuedBytes: usage.bytes };
+        },
         status() {
             const usage = commands.status();
             return { ...spool.status(), queuedOperations: usage.operations, queuedBytes: usage.bytes, drainFull: state.full };

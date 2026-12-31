@@ -19,7 +19,7 @@ test-fast:
 		test/charts/test_etcdMember.js \
 		test/application/control/testScheduler.js test/application/control/testAssignmentHold.js test/application/control/testSelectiveHold.js \
 		test/application/control/testSchedulerCoverage.js \
-		test/application/runtime/testModbusDelivery.js \
+		test/application/runtime/testModbusDelivery.js test/application/runtime/testDeliveryProgress.js test/application/runtime/testAdmissionAccounting.js test/infrastructure/persistence/pg/test_pgOperations.js \
 		test/application/control/testTopologyLifecycle.js \
 		test/infrastructure/deploy/test_highAvailability.js test/infrastructure/deploy/test_queueInventory.js \
 		test/infrastructure/deploy/test_stagingClassifyCheckpoint.js \

@@ -34,5 +34,10 @@ export default function deliveryPublications(commands, sessions, options) {
             throw error;
         });
     }
-    return { publish, limit, available(record, id) { return active.size < limit && !active.has(keyOf(record, id)); } };
+    return {
+        publish,
+        limit,
+        inFlight() { return active.size; },
+        available(record, id) { return active.size < limit && !active.has(keyOf(record, id)); }
+    };
 }
