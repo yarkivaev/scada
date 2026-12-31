@@ -50,6 +50,50 @@ describe('amqpSink', function() {
     assert.equal(fixture.sent.length, 1);
     await sink.stop();
   });
+  it('retires the confirm channel when publish throws after registering a callback', async function() {
+    const lost = broker();
+    const recovered = broker();
+    const publish = lost.channel.publish;
+    const failure = new TypeError('frame encoding failed');
+    let attempts = 0;
+    let closed = false;
+    lost.connection.once('close', () => { closed = true; });
+    lost.channel.publish = (...args) => {
+      if (args[1] === 'invalid') {
+        lost.confirmations.push(args.at(-1));
+        throw failure;
+      }
+      return publish(...args);
+    };
+    const sink = amqpSink('amqp://test', {
+      retryMs: 10000,
+      async connect() { attempts += 1; return attempts === 1 ? lost.connection : recovered.connection; }
+    });
+    try {
+      await sink.start();
+      const pending = ['first', 'second'].map((routingKey) => {
+        return assert.rejects(sink.write([{ ...record, routingKey }]), { code: 'AMQP_DISCONNECTED' });
+      });
+      const batch = sink.write([{ ...record, routingKey: 'invalid' }, record]);
+      await Promise.all([...pending, assert.rejects(batch, { code: 'AMQP_CONFIRM_FAILED', cause: failure })]);
+      assert.equal(sink.active(), false);
+      await assert.rejects(sink.write([record]), { code: 'AMQP_DISCONNECTED' });
+      await new Promise((resolve) => { setImmediate(resolve); });
+      assert.equal(closed, true);
+      assert.deepEqual(lost.sent.map((row) => { return row[2]; }), ['first', 'second']);
+      await sink.start();
+      assert.equal(attempts, 2);
+      assert.equal(recovered.sent.length, 0);
+      let confirmed = false;
+      const retry = sink.write([{ ...record, routingKey: 'first' }]).then(() => { confirmed = true; });
+      for (const callback of lost.confirmations) { callback(null); }
+      await new Promise((resolve) => { setImmediate(resolve); });
+      assert.equal(confirmed, false);
+      recovered.confirmations[0](null);
+      await retry;
+      assert.equal(confirmed, true);
+    } finally { await sink.stop(); }
+  });
   it('rejects offline writes and does not open duplicate sessions on repeated start', async function() {
     const fixture = broker();
     let connects = 0;

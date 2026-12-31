@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readManifest, validateManifest } from './manifest.js';
 import collectorStartup from './collectorStartup.js';
 import collectorSignals from './collectorSignals.js';
@@ -22,11 +23,26 @@ async function apply(runtime, document) {
         await runtime.apply(input);
     }
 }
+// Local diagnostics only. Never copy queue observations into control reports.
+function boundedProgress(sample, instance) {
+    if (!sample) { return null; }
+    const { admittedPairs, acknowledgedPairs, droppedPairs, pendingPairs, inFlight, queuedOperations, queuedBytes, draining } = sample;
+    const values = [admittedPairs, acknowledgedPairs, droppedPairs, pendingPairs, inFlight, queuedOperations, queuedBytes];
+    if (!values.every(value => { return Number.isSafeInteger(value) && value >= 0; }) ||
+        admittedPairs - acknowledgedPairs - droppedPairs !== pendingPairs || typeof draining !== 'boolean') { return null; }
+    return { instance, admittedPairs, acknowledgedPairs, droppedPairs, pendingPairs, inFlight, queuedOperations, queuedBytes, draining };
+}
+function deliveryProgress(queue, instance) {
+    try { return boundedProgress(queue?.progress?.(), instance); }
+    catch { return null; }
+}
 function healthView(runtime, state, queue) {
+    const instance = randomUUID();
     return { status() {
         const status = runtime.status();
         const { pending, bytes, maxBytes, recordLimit, droppedRecords, droppedBytes } = queue?.status?.() ?? {};
-        return { ...status, delivery: { pending, bytes, maxBytes, recordLimit, droppedRecords, droppedBytes }, stopping: status.stopping || state.stopped, fatal: status.fatal || state.failed,
+        return { ...status, delivery: { pending, bytes, maxBytes, recordLimit, droppedRecords, droppedBytes,
+            progress: deliveryProgress(queue, instance) }, stopping: status.stopping || state.stopped, fatal: status.fatal || state.failed,
             initialized: state.initialized && (!state.agent || state.agent.status().appliedGeneration !== null) };
     } };
 }

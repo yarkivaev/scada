@@ -73,6 +73,11 @@ function visibleRecords(records, limit) {
     return output;
 }
 
+function snapshotOf(ready, totals) {
+    // Admissions only increase and bound every other counter for this store's lifetime.
+    return ready && Number.isSafeInteger(totals.admittedPairs) ? { ...totals } : null;
+}
+
 /** The FIFO is independent of per-target replay order. Accepted observations live only in this process. */
 export default function memoryDeliveryStore({ maxBytes, maxRecords = 100000 } = {}) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) { throw new TypeError('Explicit positive spool maxBytes required'); }
@@ -80,9 +85,11 @@ export default function memoryDeliveryStore({ maxBytes, maxRecords = 100000 } = 
     const records = new Map();
     const targets = new Map();
     const state = { ready: false, bytes: 0, sequence: 0n, droppedRecords: 0, droppedBytes: 0 };
+    const totals = { admittedPairs: 0, acknowledgedPairs: 0, droppedPairs: 0, pendingPairs: 0 };
     function forget(pair) {
         const { recipient, record, target } = pair;
         record.pending.delete(recipient);
+        totals.pendingPairs -= 1;
         const group = targets.get(target);
         group.delete(pair);
         if (!group.size) { targets.delete(target); }
@@ -96,6 +103,7 @@ export default function memoryDeliveryStore({ maxBytes, maxRecords = 100000 } = 
         const oldest = records.values().next().value;
         state.droppedRecords += 1;
         state.droppedBytes += oldest.bytes;
+        totals.droppedPairs += oldest.pending.size;
         remove(oldest);
     }
     function append(event, recipients) {
@@ -118,6 +126,8 @@ export default function memoryDeliveryStore({ maxBytes, maxRecords = 100000 } = 
         }
         records.set(incoming.id, incoming);
         state.bytes += incoming.bytes;
+        totals.admittedPairs += incoming.pending.size;
+        totals.pendingPairs += incoming.pending.size;
     }
     function acknowledge({ eventId, recipient, admission }) {
         const record = records.get(eventId);
@@ -125,6 +135,7 @@ export default function memoryDeliveryStore({ maxBytes, maxRecords = 100000 } = 
         if (!record.destinations.has(recipient)) { throw new Error('Unknown recipient'); }
         const pair = record.pending.get(recipient);
         if (!pair) { return; }
+        totals.acknowledgedPairs += 1;
         if (record.pending.size === 1) { remove(record); return; }
         forget(pair);
         const removedBytes = Buffer.byteLength(JSON.stringify(recipient)) + 1;
@@ -174,10 +185,13 @@ export default function memoryDeliveryStore({ maxBytes, maxRecords = 100000 } = 
         },
         peek(limit = 1000) { return ready(() => { return visibleRecords(records, limit); }); },
         close() {
+            totals.droppedPairs += totals.pendingPairs;
+            totals.pendingPairs = 0;
             records.clear(); targets.clear();
             Object.assign(state, { ready: false, bytes: 0 });
             return Promise.resolve();
         },
+        accounting() { return snapshotOf(state.ready, totals); },
         status() {
             return { bytes: state.bytes, maxBytes, recordLimit: maxRecords, pending: records.size, ready: state.ready,
                 droppedRecords: state.droppedRecords, droppedBytes: state.droppedBytes };
