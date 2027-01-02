@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import runCollector from '../../../src/application/runtime/runCollector.js';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { runCollector } from '@yarkivaev/scada/runtime';
 
 function options(controlObserver) {
     // Only the in-memory assignment and report below are invoked.
@@ -8,6 +10,47 @@ function options(controlObserver) {
 }
 
 describe('collector control observer', () => {
+    it('keeps a single assignment read and unmodified report when no observer is installed', async () => {
+        const calls = [];
+        const reported = Promise.withResolvers();
+        const value = Buffer.from(JSON.stringify({ generation: 3, assignments: [] })).toString('base64');
+        const gateway = createServer(async (request, response) => {
+            const chunks = [];
+            for await (const chunk of request) { chunks.push(chunk); }
+            const body = JSON.parse(Buffer.concat(chunks).toString());
+            calls.push([request.url, Buffer.from(body.key, 'base64').toString()]);
+            if (request.url === '/v3/kv/range') {
+                response.end(JSON.stringify({ kvs: [{ value }] }));
+            } else {
+                response.end('{}');
+                reported.resolve(JSON.parse(Buffer.from(body.value, 'base64').toString()));
+            }
+        });
+        gateway.listen(0, '127.0.0.1');
+        await once(gateway, 'listening');
+        let collector;
+        let timer;
+        try {
+            const env = { COLLECTOR_NODE_ID: 'worker-a',
+                COLLECTOR_CONTROL_ENDPOINTS: `http://127.0.0.1:${gateway.address().port}` };
+            collector = await runCollector({ registry: new Map(), env, signals: false });
+            const timeout = new Promise((resolve, reject) => {
+                timer = setTimeout(() => { reject(Error('Missing report')); }, 1500);
+            });
+            const report = await Promise.race([reported.promise, timeout]);
+            assert.equal(report.nodeId, 'worker-a');
+            assert.equal(report.appliedGeneration, 3);
+            assert.equal(report.sequence, 1);
+            assert.equal(Object.hasOwn(report, 'proof'), false);
+            assert.deepEqual(calls, [['/v3/kv/range', '/scada/control/assignments/worker-a'],
+                ['/v3/kv/put', '/scada/control/reports/worker-a']]);
+        } finally {
+            clearTimeout(timer);
+            try { await collector?.stop(); }
+            finally { await new Promise(resolve => { gateway.close(resolve); }); }
+        }
+    });
+
     it('wraps the existing store and waits for the pending report before closing once', async () => {
         const events = [];
         const entered = Promise.withResolvers();
