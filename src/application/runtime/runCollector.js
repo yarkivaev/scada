@@ -46,13 +46,27 @@ function healthView(runtime, state, queue) {
             initialized: state.initialized && (!state.agent || state.agent.status().appliedGeneration !== null) };
     } };
 }
-async function initialize(collector, owned, state, { env, registry, store }) {
+// A trusted synchronous decorator observes the existing assignment/report pair.
+// It must preserve both calls and keep any extra state outside Control.
+function agentStore(state, store, nodeId, controlObserver) {
+    if (controlObserver === undefined) { return store; }
+    const observer = controlObserver({ store, nodeId });
+    if (typeof observer?.close !== 'function') { throw new TypeError('Control observer must provide close'); }
+    Object.assign(state, { observer });
+    const { store: wrapped } = observer;
+    if (typeof wrapped?.assignment !== 'function' || typeof wrapped.report !== 'function') {
+        throw new TypeError('Control observer must provide assignment and report');
+    }
+    return wrapped;
+}
+async function initialize(collector, owned, state, { env, registry, store, controlObserver }) {
     const { runtime } = collector;
     if (state.stopped) { throw new Error('Collector stopped during recovery'); }
     await owned.open?.();
     if (state.stopped) { throw new Error('Collector stopped during recovery'); }
     if (store) {
-        state.agent = assignmentAgent({ nodeId: env.COLLECTOR_NODE_ID, store, runtime,
+        const nodeId = env.COLLECTOR_NODE_ID;
+        state.agent = assignmentAgent({ nodeId, store: agentStore(state, store, nodeId, controlObserver), runtime,
             validate(document) { return validateManifest(document, registry); },
             onError(error) { process.stderr.write(`collector control: ${error.name}\n`); } });
         await state.agent.start({ waitForInitialTick: false });
@@ -80,7 +94,10 @@ async function stopListener(listener) {
 async function shutdown(runtime, state, owned) {
     state.stopped = true;
     state.detach?.();
-    try { await state.agent?.stop(); } finally {
+    try {
+        try { await state.agent?.stop(); }
+        finally { if (state.observer) { await state.observer.close(); } }
+    } finally {
         try { await runtime.stop(); } finally {
             await Promise.all([owned.close(), stopListener(state.health), stopListener(state.startup)]);
         }
@@ -88,7 +105,7 @@ async function shutdown(runtime, state, owned) {
 }
 /** Local executable host. The external agent can instead use createRuntime directly. */
 // eslint-disable-next-line max-statements
-export default async function runCollector({ registry, env = process.env, argv = process.argv.slice(2), signals = true, manifestReader = readManifest, ...services }) {
+export default async function runCollector({ registry, env = process.env, argv = process.argv.slice(2), signals = true, manifestReader = readManifest, controlObserver, ...services }) {
     const probePort = startupPort(env);
     const host = env.COLLECTOR_HEALTH_HOST ?? '127.0.0.1';
     const store = env.COLLECTOR_CONTROL_ENDPOINTS
@@ -129,7 +146,7 @@ export default async function runCollector({ registry, env = process.env, argv =
         }
         const recoveryMs = Number(env.COLLECTOR_RECOVERY_TIMEOUT_MS ?? 900000);
         if (!Number.isSafeInteger(recoveryMs) || recoveryMs < 1) { throw new TypeError('Positive collector recovery timeout required'); }
-        await deadline(() => { return initialize(collector, owned, state, { env, registry, store }); }, recoveryMs);
+        await deadline(() => { return initialize(collector, owned, state, { env, registry, store, controlObserver }); }, recoveryMs);
         await startProbe(runtime, state, probePort, host);
     } catch (error) {
         Object.assign(state, { failed: true });
